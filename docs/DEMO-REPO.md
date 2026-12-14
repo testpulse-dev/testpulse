@@ -14,7 +14,7 @@ This guide explains how to turn [`examples/demo-repo/`](../examples/demo-repo/) 
 | --- | --- |
 | `README.md` | Overview and local CLI commands for visitors |
 | `package.json` | Minimal Playwright + Testpulse manifest |
-| `.github/workflows/testpulse.yml` | PR workflow running `testpulse-dev/testpulse@v0.5.0` with `openapi`, `upload-sarif: true`, `comment-on-pr: true`, `changed-since: origin/main` |
+| `.github/workflows/testpulse.yml` | PR workflow running `testpulse-dev/testpulse@v0.5.1` with `openapi`, `upload-sarif: true`, `comment-on-pr: true`, `changed-since: origin/main` |
 | `openapi.yaml` | OpenAPI 3.0.3 Booking & Invoicing API with `bearerAuth`, public endpoints (`/health`, `/auth/login`), and authenticated endpoints (`/users/me`, `/bookings`, `/bookings/{bookingId}`, `/invoices/{invoiceId}`, `/invoices/{invoiceId}/pay`) |
 | `tests/bookings.spec.ts` | Playwright API tests with intentional `status-only-success` warnings and missing `401`, `403`, `BOLA/IDOR`, and `400` checks |
 | `tests/invoices.spec.ts` | Playwright API tests with intentional `status-only-success` warning and missing `401`, `403`, `BOLA/IDOR`, and `422` checks |

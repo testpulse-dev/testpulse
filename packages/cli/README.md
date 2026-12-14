@@ -44,7 +44,7 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: testpulse-dev/testpulse@v0.5.0
+  - uses: testpulse-dev/testpulse@v0.5.1
     with:
       path: ./e2e
       min-score: 60

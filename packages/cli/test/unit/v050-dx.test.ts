@@ -186,7 +186,7 @@ test('testpulse init detects Playwright + OpenAPI, creates config & optional bas
     assert.equal(res.code, 0, res.err)
     assert.match(res.out, /playwright/)
     assert.match(res.out, /openapi\.yaml/)
-    assert.match(res.out, /testpulse-dev\/testpulse@v0\.5\.0/)
+    assert.match(res.out, /testpulse-dev\/testpulse@v0\.5\.1/)
     assert.match(res.out, /path: tests/)
     assert.match(res.out, /openapi: openapi\.yaml/)
 
