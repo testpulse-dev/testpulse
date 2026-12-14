@@ -7,14 +7,18 @@ export const REDACTED = '[REDACTED]'
 
 /** Credentials recognisable by shape alone. Shared with the hardcoded-secret rule. */
 export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
-  { name: 'AWS access key', re: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/ },
-  { name: 'GitHub token', re: /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/ },
-  { name: 'GitHub fine-grained token', re: /\bgithub_pat_[A-Za-z0-9_]{50,}\b/ },
-  { name: 'Stripe live key', re: /\b(sk|rk)_live_[A-Za-z0-9]{16,}\b/ },
-  { name: 'Slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
-  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { name: 'Anthropic API key', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
-  { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ }
+  { name: 'AWS access key', re: /(?<![A-Za-z0-9_-])(AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/ },
+  { name: 'GitHub token', re: /(?<![A-Za-z0-9_-])(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}(?![A-Za-z0-9_-])/ },
+  { name: 'GitHub fine-grained token', re: /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{50,}(?![A-Za-z0-9_-])/ },
+  { name: 'Stripe live key', re: /(?<![A-Za-z0-9_-])(sk|rk)_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/ },
+  { name: 'Slack token', re: /(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])/ },
+  { name: 'Google API key', re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/ },
+  { name: 'Anthropic API key', re: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
+  { name: 'OpenAI API key', re: /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
+  { name: 'GitLab token', re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
+  { name: 'npm token', re: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
+  { name: 'HuggingFace token', re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
+  { name: 'JWT', re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/ }
 ]
 
 const PEM_BLOCK = /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z ]{0,30}PRIVATE KEY-----/g
@@ -25,18 +29,18 @@ const PEM_OPEN = /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----(?:(?:\s|\\[nr])*[A-Za-
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^/\s'"`]{1,200})@/gi
 
 /** `Bearer …`, `Basic …`: the value must look random, so prose such as "Basic authentication" is left alone. */
-const AUTH_SCHEME = /\b(Bearer|Basic|ApiKey|Token)([ \t]+)([A-Za-z0-9._~+/=-]{12,})/g
+const AUTH_SCHEME = /\b(Bearer|Basic|ApiKey|Token)([ \t]+)([A-Za-z0-9._~+/=-]{12,})/gi
 const looksRandom = (v: string) => /[0-9+/=]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v.slice(1)))
 
 const SECRET_KEY = '(?:password|passwd|pwd|secret|api[_-]?key|token|private[_-]?key|credentials?)'
 /** `password = '…'`, `"apiKey": "…"`, `const accessToken: string = "…"`, `'x-api-key': '…'` */
 const QUOTED_ASSIGNMENT = new RegExp(
   // a "value" starting with punctuation is the closing quote of `'password=' + x`, not an opening one
-  `(${SECRET_KEY}[\\w-]{0,40}["']?(?:\\s{0,5}:\\s{0,5}string(?:\\s{0,5}\\|\\s{0,5}\\w{1,20}){0,3})?\\s{0,5}[:=]\\s{0,5})(["'\`])(?![\\s,)}\\]+;])((?:(?!\\2)[^\\n]){4,500})\\2`,
+  `(${SECRET_KEY}[\\w-]{0,40}["']?(?:\\s{0,5}:\\s{0,5}string(?:\\s{0,5}\\|\\s{0,5}\\w{1,20}){0,3})?\\s{0,5}[:=]\\s{0,5})(["'\`])(?![\\s,)}\\]+;])((?:\\\\[^\\n]|(?!\\2)[^\\\\\\n]){4,500})\\2`,
   'gi'
 )
 /** `.env` and `.properties` lines: `API_KEY=…`, `spring.datasource.password=…`. Repetitions are bounded: this runs on large client input. */
-const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key))[ \t]*[=:][ \t]*)(?![ \t'"`$#<{[])([^\s;,()]{6,})[ \t]*$/gm
+const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key))[ \t]*[=:][ \t]*)(?![ \t'"`<{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
 
 /** Values that point at a secret kept elsewhere, or are plainly not one. */
 const NOT_A_SECRET = /^(?:\$\{|#\(|<|\{\{|process\.env|\/|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i

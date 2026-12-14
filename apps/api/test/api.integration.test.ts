@@ -137,15 +137,15 @@ test('a token cannot delete another project\'s document through its own project 
 })
 
 test('MFA codes cannot be guessed without limit, even with a session', { skip }, async () => {
-  const { loginLimiter } = await import('../src/limiter.js')
-  loginLimiter.reset()
+  const { mfaLimiter } = await import('../src/limiter.js')
+  mfaLimiter.reset()
   try {
     const guess = () => call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })
     await call('POST', '/api/admin/mfa/setup', { token: adminToken })
     for (let i = 0; i < 5; i++) assert.equal((await guess()).status, 403)
     assert.equal((await guess()).status, 429)
     assert.equal((await call('POST', '/api/admin/mfa/disable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })).status, 429)
-  } finally { loginLimiter.reset() }
+  } finally { mfaLimiter.reset() }
 })
 
 test('outbound and clone targets are validated server-side', { skip }, async () => {
@@ -178,26 +178,41 @@ test('stored secrets are encrypted at rest', { skip }, async () => {
 
 test('MFA: setup, enable, login needs a code, codes are single-use, setup is refused while enabled', { skip }, async () => {
   const OTPAuth = await import('otpauth')
+  const { mfaLimiter } = await import('../src/limiter.js')
+  mfaLimiter.reset()
+  const otherSession = (await call('POST', '/api/admin/login', { body: { password: PASSWORD } })).body.token
   const setup = await call('POST', '/api/admin/mfa/setup', { token: adminToken })
   assert.equal(setup.status, 200)
+  assert.equal(setup.headers['cache-control'], 'no-store')
   const totp = OTPAuth.URI.parse(setup.body.otpUri) as import('otpauth').TOTP
   const at = (steps: number) => totp.generate({ timestamp: Date.now() + steps * 30_000 })
 
+  assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: 'bad' } })).status, 400)
   assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: '000000' } })).status, 403)
-  assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: at(0) } })).status, 200)
+  assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: at(-1) } })).status, 200)
   assert.equal((await call('POST', '/api/admin/mfa/setup', { token: adminToken })).status, 409, 'must not be able to reset MFA with a session alone')
+  assert.equal((await call('GET', '/api/admin/projects', { token: otherSession })).status, 401, 'enabling MFA must revoke other sessions')
 
   const noCode = await call('POST', '/api/admin/login', { body: { password: PASSWORD } })
   assert.equal(noCode.status, 401); assert.equal(noCode.body.mfaRequired, true)
+  // Code used for enable must not be accepted again at login
+  assert.equal((await call('POST', '/api/admin/login', { body: { password: PASSWORD, code: at(-1) } })).status, 403, 'enable code cannot be replayed at login')
+
   const code = at(0)
   const ok = await call('POST', '/api/admin/login', { body: { password: PASSWORD, code } })
   assert.equal(ok.status, 200)
   assert.equal((await call('POST', '/api/admin/login', { body: { password: PASSWORD, code } })).status, 403, 'replayed code')
 
-  assert.equal((await call('POST', '/api/admin/mfa/disable', { token: ok.body.token, body: {} })).status, 403)
+  assert.equal((await call('POST', '/api/admin/mfa/disable', { token: ok.body.token, body: {} })).status, 400)
   assert.equal((await call('POST', '/api/admin/mfa/disable', { token: ok.body.token, body: { code: at(1) } })).status, 200)
   adminToken = (await call('POST', '/api/admin/login', { body: { password: PASSWORD } })).body.token
   assert.ok(adminToken)
+
+  // Verify admin_settings singleton holds a single row even after repeated setups
+  const { db } = await import('../src/db/index.js')
+  const { adminSettings } = await import('../src/db/schema.js')
+  const rows = await db.select().from(adminSettings)
+  assert.equal(rows.length, 1)
 })
 
 test('brute force: 5 failures lock the address, even for the right password', { skip }, async () => {

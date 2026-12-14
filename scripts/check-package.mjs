@@ -11,8 +11,24 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const pkgDir = path.join(root, 'packages', 'cli')
 const failures = []
 const check = (ok, msg) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) failures.push(msg) }
-// npm is npm.cmd on Windows, which Node only spawns through a shell
-const sh = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' && cmd === 'npm', ...opts })
+// Resolve npm-cli.js so npm runs directly through node (shell: false on Windows — avoids cmd.exe escaping/spaces bugs).
+function resolveNpmCli() {
+  const nodeDir = path.dirname(process.execPath)
+  for (const candidate of [
+    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.resolve(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  ]) {
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+}
+const npmCli = resolveNpmCli()
+const sh = (cmd, args, opts = {}) => {
+  if (cmd === 'npm' && npmCli) {
+    return execFileSync(process.execPath, [npmCli, ...args], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], shell: false, ...opts })
+  }
+  return execFileSync(cmd, args, { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], shell: false, ...opts })
+}
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'tp-pack-'))
 try {
@@ -44,17 +60,19 @@ try {
   sh('npm', ['install', '--no-audit', '--no-fund', path.join(tmp, packed.filename)], { cwd: proj })
   const binPath = path.join(proj, 'node_modules', '.bin', process.platform === 'win32' ? 'testpulse.cmd' : 'testpulse')
   check(existsSync(binPath), 'npm created the testpulse executable')
-  const entry = readFileSync(path.join(proj, 'node_modules', 'testpulse', 'dist', 'index.js'), 'utf-8')
+  const entryPath = path.join(proj, 'node_modules', 'testpulse', 'dist', 'index.js')
+  const entry = readFileSync(entryPath, 'utf-8')
   check(entry.startsWith('#!/usr/bin/env node'), 'entry point has a node shebang')
 
-  const v = spawnSync(binPath, ['--version'], { cwd: proj, encoding: 'utf-8', shell: process.platform === 'win32' })
+  // Run via node directly (shell: false on Windows — safe even when TMPDIR contains spaces or special chars)
+  const v = spawnSync(process.execPath, [entryPath, '--version'], { cwd: proj, encoding: 'utf-8', shell: false })
   check(v.status === 0 && v.stdout.trim() === src.version, `installed binary reports version ${src.version}`)
 
   mkdirSync(path.join(proj, 'e2e'))
   writeFileSync(path.join(proj, 'e2e', 'a.spec.ts'), "import { test } from '@playwright/test'\ntest('does nothing useful', async () => {})\n")
-  const a = spawnSync(binPath, ['e2e'], { cwd: proj, encoding: 'utf-8', shell: process.platform === 'win32' })
+  const a = spawnSync(process.execPath, [entryPath, 'e2e'], { cwd: proj, encoding: 'utf-8', shell: false })
   check(a.status === 1 && /no-assertion/.test(a.stdout), 'installed binary analyses a file and exits 1 on a critical issue')
-  const j = spawnSync(binPath, ['e2e', '--format', 'json', '--no-exit'], { cwd: proj, encoding: 'utf-8', shell: process.platform === 'win32' })
+  const j = spawnSync(process.execPath, [entryPath, 'e2e', '--format', 'json', '--no-exit'], { cwd: proj, encoding: 'utf-8', shell: false })
   let parsed = null; try { parsed = JSON.parse(j.stdout) } catch { /* reported below */ }
   check(parsed && parsed.files?.length === 1, 'installed binary emits valid JSON')
   const docx = spawnSync(process.execPath, ['-e', "import('mammoth').then(()=>process.exit(0),()=>process.exit(1))"], { cwd: path.join(proj, 'node_modules', 'testpulse') })

@@ -52,9 +52,10 @@ const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** A test path matches a spec path exactly, or after a known base prefix (server base path, /api, /v1, /api/v1). */
 function matches(testPath: string, specPath: string, basePath = ''): boolean {
-  if (testPath === specPath) return true
+  const cleanSpec = specPath.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
+  if (testPath === cleanSpec) return true
   const prefixes = [basePath ? esc(basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
-  return prefixes.some(pre => new RegExp(`^${pre}${esc(specPath)}$`).test(testPath))
+  return prefixes.some(pre => new RegExp(`^${pre}${esc(cleanSpec)}$`).test(testPath))
 }
 
 export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: EndpointCoverage[]): SecurityCoverageReport {

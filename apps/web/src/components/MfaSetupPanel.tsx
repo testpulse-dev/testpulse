@@ -14,66 +14,88 @@ export function MfaSetupPanel() {
   }
 
   async function loadStatus() {
-    const res = await fetch('/api/admin/mfa/status')
-    if (res.ok) {
-      const d = await res.json() as { enabled: boolean }
-      setEnabled(d.enabled)
+    try {
+      const res = await fetch('/api/admin/mfa/status')
+      if (res.ok) {
+        const d = await res.json().catch(() => null) as { enabled?: boolean } | null
+        if (d && typeof d.enabled === 'boolean') setEnabled(d.enabled)
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load MFA status')
     }
   }
 
-  useEffect(() => { loadStatus() }, [])
+  useEffect(() => { void loadStatus() }, [])
 
   async function setup() {
     setBusy(true); setError(null); setMessage(null); setQrPng(null); setOtpUri(null)
-    const res = await fetch('/api/admin/mfa/setup', { method: 'POST', headers: baseHeaders() })
-    if (!res.ok) {
-      const b = await res.json().catch(() => ({})) as { error?: string }
-      setError(b.error ?? 'Setup failed')
-    } else {
-      const d = await res.json() as { qrPng: string; otpUri: string }
-      setQrPng(d.qrPng)
-      setOtpUri(d.otpUri)
-      setMessage('Scan the QR in Google Authenticator / Authy, then enter a 6-digit code below to activate.')
+    try {
+      const res = await fetch('/api/admin/mfa/setup', { method: 'POST', headers: baseHeaders() })
+      const b = await res.json().catch(() => ({})) as { qrPng?: string; otpUri?: string; error?: string }
+      if (!res.ok) {
+        setError(b.error ?? `Setup failed (API ${res.status})`)
+      } else if (b.qrPng && b.otpUri) {
+        setQrPng(b.qrPng)
+        setOtpUri(b.otpUri)
+        setMessage('Scan the QR in Google Authenticator / Authy, then enter a 6-digit code below to activate.')
+      } else {
+        setError('Invalid MFA setup response')
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Setup failed')
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
   }
 
   async function enable() {
-    if (verifyCode.length !== 6) { setError('Enter 6-digit code'); return }
+    if (!/^\d{6}$/.test(verifyCode)) { setError('Enter 6-digit code'); return }
     setBusy(true); setError(null); setMessage(null)
-    const res = await fetch('/api/admin/mfa/enable', {
-      method: 'POST',
-      headers: baseHeaders(),
-      body: JSON.stringify({ code: verifyCode })
-    })
-    if (!res.ok) {
-      const b = await res.json().catch(() => ({})) as { error?: string }
-      setError(b.error ?? 'Verification failed')
-    } else {
-      setMessage('MFA enabled. You will need this code on every future login.')
-      setQrPng(null); setOtpUri(null); setVerifyCode('')
-      await loadStatus()
+    try {
+      const res = await fetch('/api/admin/mfa/enable', {
+        method: 'POST',
+        headers: baseHeaders(),
+        body: JSON.stringify({ code: verifyCode })
+      })
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({})) as { error?: string }
+        setError(b.error ?? `Verification failed (API ${res.status})`)
+      } else {
+        setMessage('MFA enabled. You will need this code on every future login.')
+        setQrPng(null); setOtpUri(null); setVerifyCode('')
+        await loadStatus()
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Verification failed')
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
   }
 
   async function disable() {
-    const code = prompt('Enter current MFA code to disable:')
-    if (!code) return
+    const raw = prompt('Enter current 6-digit MFA code to disable:')
+    if (raw === null) return
+    const code = raw.trim()
+    if (!/^\d{6}$/.test(code)) { setError('Enter a valid 6-digit code'); return }
     setBusy(true); setError(null); setMessage(null)
-    const res = await fetch('/api/admin/mfa/disable', {
-      method: 'POST',
-      headers: baseHeaders(),
-      body: JSON.stringify({ code })
-    })
-    if (!res.ok) {
-      const b = await res.json().catch(() => ({})) as { error?: string }
-      setError(b.error ?? 'Disable failed')
-    } else {
-      setMessage('MFA disabled.')
-      await loadStatus()
+    try {
+      const res = await fetch('/api/admin/mfa/disable', {
+        method: 'POST',
+        headers: baseHeaders(),
+        body: JSON.stringify({ code })
+      })
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({})) as { error?: string }
+        setError(b.error ?? `Disable failed (API ${res.status})`)
+      } else {
+        setMessage('MFA disabled.')
+        await loadStatus()
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Disable failed')
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
   }
 
   return (

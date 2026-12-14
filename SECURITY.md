@@ -13,6 +13,7 @@ will be looked at as soon as possible and credited if you wish.
 - **The CLI (`testpulse` on npm)** runs locally and analyses files without executing them. Relevant issues include command execution via crafted input,
   unexpected network access, credentials leaking into output, and unsafe handling of the opt-in features
   (`judge` sends redacted test code to the Anthropic API; `audit-mcp --stdio` starts the command you give it).
+- **The GitHub Action (`action.yml`, `action/run.mjs`)**: workflow-command injection, secret leakage into child processes, input validation, and PR comment / SARIF handling.
 - **The self-hosted dashboard (`apps/api`, `apps/web`)**: authentication, project-token scoping, SSRF in repo scans and webhooks, XSS. The security model and its
   known limits are in [docs/SECURITY.md](docs/SECURITY.md).
 

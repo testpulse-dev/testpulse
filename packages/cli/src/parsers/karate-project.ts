@@ -2,7 +2,7 @@ import { readFile } from 'fs/promises'
 import path from 'path'
 import { isHelperNamespace } from '../helper-names.js'
 import { classifyCall, type TestKind } from '../security/classify.js'
-import { parseFeature, type KarateScenario, type KarateFeature } from './karate.js'
+import { isIgnored, parseFeature, type KarateScenario, type KarateFeature } from './karate.js'
 
 export const ASSERTION_TOKENS = /\b(match|status|assert|responseStatus)\b|\bretry\s+until\b/
 const CLASSPATH_CALL = /call\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
@@ -46,6 +46,7 @@ export interface KarateProjectContext {
   findDataVariationsFor: (filePath: string, line: number) => DuplicateRef[]
   findEndpointOverlapsFor: (filePath: string, line: number) => EndpointOverlap[]
   collectAllEndpoints: () => EndpointUsage[]
+  getFeature?: (filePath: string) => KarateFeature | undefined
 }
 
 function scenarioAsserts(scenario: KarateScenario): boolean {
@@ -160,6 +161,7 @@ interface ScenarioRecord {
   line: number
   name: string
   tags: string[]
+  ignored: boolean
   exactSig: string
   dataSig: string
   endpoints: EndpointTuple[]
@@ -168,7 +170,7 @@ interface ScenarioRecord {
 }
 
 export async function buildKarateContext(featurePaths: string[]): Promise<KarateProjectContext> {
-  const featuresByPath = new Map<string, { asserts: boolean; classpathRoot: string | null }>()
+  const featuresByPath = new Map<string, { asserts: boolean; classpathRoot: string | null; feature?: KarateFeature }>()
   const helperMap = new Map<string, string>()
   const aliasesByFile = new Map<string, Map<string, string>>()
   const classpathRoots = new Set<string>()
@@ -181,7 +183,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
       const feature = parseFeature(source)
       const anyAsserts = feature.scenarios.some(scenarioAsserts)
       const root = findClasspathRoot(fp)
-      featuresByPath.set(fp, { asserts: anyAsserts, classpathRoot: root })
+      featuresByPath.set(fp, { asserts: anyAsserts, classpathRoot: root, feature })
       if (root) classpathRoots.add(root)
 
       const fileAliases = new Map<string, string>()
@@ -220,6 +222,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
           line: scenario.line,
           name: scenario.name,
           tags: scenario.tags,
+          ignored: isIgnored(scenario, feature),
           exactSig: scenarioSignature(scenario, normaliseExact),
           dataSig: scenarioSignature(scenario, normaliseForDataVariation),
           endpoints: extractEndpoints(scenario),
@@ -408,7 +411,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
   const collectAllEndpoints = (): EndpointUsage[] => {
     const seen = new Map<string, EndpointUsage>()
     for (const rec of records) {
-      if (rec.tags.includes('@ignore')) continue
+      if (rec.ignored) continue
       const featureInfo = featuresByPath.get(rec.file)
       if (!featureInfo) continue
 
@@ -433,6 +436,10 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
     return Array.from(seen.values())
   }
 
+  const getFeature = (filePath: string): KarateFeature | undefined => {
+    return featuresByPath.get(filePath)?.feature
+  }
+
   return {
     isFeatureAsserting,
     resolveClasspath,
@@ -442,7 +449,8 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
     findDuplicatesFor,
     findDataVariationsFor,
     findEndpointOverlapsFor,
-    collectAllEndpoints
+    collectAllEndpoints,
+    getFeature
   }
 }
 

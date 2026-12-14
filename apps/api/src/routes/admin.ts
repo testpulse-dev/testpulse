@@ -38,19 +38,18 @@ export async function adminRoutes(app: FastifyInstance) {
   })
 
   app.post('/api/admin/projects', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
     const body = z.object({
       slug: z.string().min(1).max(100).regex(/^[a-z0-9_-]+$/),
       name: z.string().min(1).max(200)
     }).safeParse(req.body)
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
 
-    const existing = await db.select().from(projects).where(eq(projects.slug, body.data.slug))
-    if (existing.length > 0) { reply.code(409); return { error: 'project slug already exists' } }
-
     const [project] = await db.insert(projects).values({
       slug: body.data.slug,
       name: body.data.name
-    }).returning()
+    }).onConflictDoNothing({ target: projects.slug }).returning()
+    if (!project) { reply.code(409); return { error: 'project slug already exists' } }
 
     const raw = generateToken(project.slug)
     await db.insert(apiTokens).values({
@@ -97,6 +96,7 @@ export async function adminRoutes(app: FastifyInstance) {
   })
 
   app.post('/api/admin/projects/:slug/tokens', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
     const { slug } = req.params as { slug: string }
     const [project] = await db.select().from(projects).where(eq(projects.slug, slug))
     if (!project) { reply.code(404); return { error: 'not found' } }

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises'
+import os from 'os'
 import path from 'path'
 import { corpus, repoRoot, rulesByFile } from './helpers.js'
 import { analyzeDirectory } from '../../src/analyzer.js'
@@ -41,7 +43,20 @@ test('.testpulse/ignores.json suppresses by fingerprint and reports stale entrie
   const total = (o: typeof all) => o.results.reduce((n, r) => n + r.issues.length, 0)
   assert.ok(total(filtered) < total(all), 'at least one issue is suppressed by the repo ignore file')
   assert.ok(filtered.suppressed >= 1)
-  assert.ok(filtered.staleIgnoreFingerprints.includes('deadbeefdead'), 'the intentionally stale fingerprint is reported')
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'tp-stale-'))
+  try {
+    await mkdir(path.join(tmp, '.testpulse'), { recursive: true })
+    await writeFile(path.join(tmp, 'a.spec.ts'), "import { test } from '@playwright/test'\ntest('empty', async () => {})\n")
+    await writeFile(path.join(tmp, '.testpulse', 'ignores.json'), JSON.stringify({
+      version: 1,
+      ignores: [{ fingerprint: 'deadbeefdead', rule: 'nonexistent-rule', reason: 'stale test entry' }]
+    }))
+    const res = await analyzeDirectory(tmp, { skipIgnores: false })
+    assert.ok(res.staleIgnoreFingerprints.includes('deadbeefdead'), 'stale fingerprint in fixture is reported')
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
 })
 
 test('fingerprints are stable across line moves and change with the flagged code', async () => {

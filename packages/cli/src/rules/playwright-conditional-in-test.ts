@@ -1,5 +1,6 @@
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
+import { getTestCallback } from '../parsers/playwright-model.js'
 
 function isTestCall(node: TSESTree.Node): boolean {
   if (node.type !== 'CallExpression') return false
@@ -51,9 +52,7 @@ function collectTopLevelBranches(body: TSESTree.BlockStatement): Issue[] {
 
 export function playwrightConditionalInTest(node: TSESTree.Node): Issue[] {
   if (!isTestCall(node)) return []
-  const call = node as TSESTree.CallExpression
-  const fn = call.arguments[1]
-  if (!fn || (fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionExpression')) return []
-  if (fn.body.type !== 'BlockStatement') return []
+  const fn = getTestCallback(node as TSESTree.CallExpression)
+  if (!fn) return []
   return collectTopLevelBranches(fn.body)
 }

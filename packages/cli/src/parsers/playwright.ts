@@ -1,5 +1,5 @@
 import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
-import type { Issue } from '../types.js'
+import type { EndpointCoverage, Issue } from '../types.js'
 import { noHardWait } from '../rules/no-hard-wait.js'
 import { noAssertion } from '../rules/no-assertion.js'
 import { noCssSelector } from '../rules/no-css-selector.js'
@@ -18,11 +18,17 @@ import { nameBodyMismatch } from '../rules/name-body-mismatch.js'
 import { statusOnlySuccess } from '../rules/status-only-success.js'
 import { vacuousLoopAssertion } from '../rules/vacuous-loop-assertion.js'
 import { copyPasteVariant } from '../rules/copy-paste-variant.js'
-import { extractTestCases } from './playwright-model.js'
+import { countPlaywrightTests, extractTestCases } from './playwright-model.js'
 import { extractPlaywrightEndpoints } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
 
-export function parsePlaywright(source: string, filePath: string): Issue[] {
+export interface PlaywrightParseOutput {
+  issues: Issue[]
+  endpoints: EndpointCoverage[]
+  testCount: number
+}
+
+export function parsePlaywrightDetailed(source: string, filePath: string): PlaywrightParseOutput {
   const ast = parse(source, {
     loc: true,
     range: true,
@@ -50,9 +56,9 @@ export function parsePlaywright(source: string, filePath: string): Issue[] {
   // Source-level rules (regex on raw text)
   issues.push(...commentedOutAssertion(source))
 
-  // Test-level rules — need TestCase model
+  // Test-level rules — need TestCase model (reuse single AST)
   const testCases = extractTestCases(ast, source)
-  const apiCalls = extractPlaywrightEndpoints(source, filePath)
+  const apiCalls = extractPlaywrightEndpoints(source, filePath, ast)
   for (const tc of testCases) {
     issues.push(...weakAssertionOnly(tc))
     issues.push(...snapshotOnly(tc))
@@ -67,5 +73,9 @@ export function parsePlaywright(source: string, filePath: string): Issue[] {
     issues.push(...copyPasteVariant(testCases, filePath))
   }
 
-  return issues
+  return { issues, endpoints: apiCalls, testCount: countPlaywrightTests(ast) }
+}
+
+export function parsePlaywright(source: string, filePath: string): Issue[] {
+  return parsePlaywrightDetailed(source, filePath).issues
 }

@@ -23,6 +23,7 @@ function adminOnly(method: string, route: string): boolean {
   if (route === '/api/projects') return true // lists every project
   if (route === '/api/projects/:slug' && method !== 'GET') return true // rename / Slack webhook
   if (route === '/api/projects/:slug/repo' || route === '/api/projects/:slug/scan') return true // repo credentials, server-side clone
+  if (route === '/api/projects/:slug/codebase-scan') return true // LLM extraction over source code
   if (route === '/api/projects/:slug/digest/send') return true // outbound Slack message
   return false
 }

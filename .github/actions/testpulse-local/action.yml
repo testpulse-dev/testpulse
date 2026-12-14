@@ -40,12 +40,12 @@ runs:
   using: composite
   steps:
     - name: Setup Node
-      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: '20'
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       with:
         version: 10
         run_install: false
@@ -56,90 +56,26 @@ runs:
       run: |
         if [ ! -f packages/cli/dist/index.js ]; then
           pnpm install --frozen-lockfile
-          pnpm --filter testpulse exec tsc
+          pnpm --filter testpulse run build
         fi
 
-    - name: Run analyzer
+    - name: Run Testpulse (local checkout)
       id: run
       shell: bash
       working-directory: ${{ github.workspace }}
       env:
-        IN_PATH: ${{ inputs.path }}
-        IN_CHANGED_SINCE: ${{ inputs.changed-since }}
-        IN_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
-        ACTION_PATH: ${{ github.workspace }}
-      run: |
-        set +e
-        EXTRA=()
-        if [ -n "$IN_CHANGED_SINCE" ]; then
-          EXTRA+=(--changed-since "$IN_CHANGED_SINCE")
-        fi
-        if [ "$IN_UPLOAD_SARIF" = "true" ]; then
-          node "$ACTION_PATH/packages/cli/dist/index.js" "$IN_PATH" "${EXTRA[@]}" --format sarif --output testpulse.sarif --no-exit > /dev/null || true
-        fi
-        # the output quotes the code under test: stop the runner from reading ::commands out of it
-        resume=$(cat /proc/sys/kernel/random/uuid)
-        echo "::stop-commands::$resume"
-        node "$ACTION_PATH/packages/cli/dist/index.js" "$IN_PATH" "${EXTRA[@]}" | tee testpulse.out
-        rc=${PIPESTATUS[0]}
-        echo "::$resume::"
-        set -e
-
-        score=$(grep -oP 'Quality score: \K[0-9]+' testpulse.out || echo 0)
-        critical=$(grep -oP 'Critical issues: \K[0-9]+' testpulse.out || echo 0)
-        echo "score=$score"       >> "$GITHUB_OUTPUT"
-        echo "critical=$critical" >> "$GITHUB_OUTPUT"
-        echo "rc=$rc"             >> "$GITHUB_OUTPUT"
+        TP_LOCAL_CLI: ${{ github.workspace }}/packages/cli/dist/index.js
+        TP_PATH: ${{ inputs.path }}
+        TP_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        TP_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
+        TP_CHANGED_SINCE: ${{ inputs.changed-since }}
+        TP_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: node "$GITHUB_WORKSPACE/action/run.mjs"
 
     - name: Upload SARIF
-      if: ${{ !cancelled() && inputs.upload-sarif == 'true' }}
-      uses: github/codeql-action/upload-sarif@d2aacf54c2fbc910db8d7ec338fdb54ea48c692d # v3
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-file != '' }}
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v3
       with:
-        sarif_file: ${{ github.workspace }}/testpulse.sarif
+        sarif_file: ${{ steps.run.outputs.sarif-file }}
         category: testpulse
-
-    - name: Comment on PR
-      if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request'
-      shell: bash
-      working-directory: ${{ github.workspace }}
-      env:
-        GH_TOKEN: ${{ github.token }}
-        SCORE: ${{ steps.run.outputs.score }}
-        CRITICAL: ${{ steps.run.outputs.critical }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        REPO: ${{ github.repository }}
-      run: |
-        score="$SCORE"
-        critical="$CRITICAL"
-
-        {
-          echo "### Testpulse report"
-          echo ""
-          echo "**Quality score: ${score}/100** · **Critical issues: ${critical}**"
-          echo ""
-          echo '<details><summary>Full output</summary>'
-          echo ""
-          echo '``````````'
-          cat testpulse.out
-          echo '``````````'
-          echo ""
-          echo '</details>'
-        } > comment.md
-
-        echo '<!-- testpulse-report -->' | cat - comment.md > comment.tmp && mv comment.tmp comment.md
-        existing=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
-          --jq '[.[] | select(.body | startswith("<!-- testpulse-report -->"))][0].id // empty')
-        if [ -n "$existing" ]; then
-          gh api --method PATCH "repos/$REPO/issues/comments/$existing" -F body=@comment.md >/dev/null
-        else
-          gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file comment.md
-        fi
-
-    - name: Exit with analyzer status
-      if: inputs.fail-on-critical == 'true'
-      shell: bash
-      env:
-        RC: ${{ steps.run.outputs.rc }}
-      run: |
-        [[ "$RC" =~ ^[0-9]+$ ]] || RC=1
-        exit "$RC"

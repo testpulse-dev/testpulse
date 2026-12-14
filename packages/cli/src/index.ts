@@ -8,10 +8,9 @@ import { analyseTools, listToolsHttp, listToolsStdio } from './mcp/audit.js'
 import { judgeFile, type JudgedFile, defaultCacheDir } from './judge/index.js'
 import { toSarif, toJson } from './reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from './security/coverage.js'
-import { analyzeDirectory as analyzeForCoverage } from './analyzer.js'
 import { analyzeDirectory } from './analyzer.js'
 import { reporter } from './reporter/index.js'
-import { pushRun } from './pusher.js'
+import { assertSafeUploadUrl, HTTP_TIMEOUT_MS, pushRun } from './pusher.js'
 import { parseOpenApiFile } from './openapi.js'
 import { loadJunitResults } from './junit.js'
 import { findDocFiles, parseDocFile } from './docs.js'
@@ -71,13 +70,16 @@ async function runIngestOpenApi(args: string[]): Promise<void> {
   console.log(`Found ${targets.length} operations.`)
 
   const endpoint = pushUrl.replace(/\/$/, '') + `/api/projects/${encodeURIComponent(project)}/coverage-targets`
+  const tok = token ?? process.env.TESTPULSE_TOKEN
+  assertSafeUploadUrl(endpoint, Boolean(tok))
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      ...((token ?? process.env.TESTPULSE_TOKEN) ? { authorization: `Bearer ${token ?? process.env.TESTPULSE_TOKEN}` } : {})
+      ...(tok ? { authorization: `Bearer ${tok}` } : {})
     },
-    body: JSON.stringify({ source: path.basename(file), targets })
+    body: JSON.stringify({ source: path.basename(file), targets }),
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
   })
   if (!res.ok) {
     const body = await res.text()
@@ -148,7 +150,7 @@ async function runSecurityCoverage(args: string[]): Promise<void> {
   }
 
   const targets = await parseOpenApiFile(path.resolve(process.cwd(), spec))
-  const outcome = await analyzeForCoverage(path.resolve(process.cwd(), dir), { skipIgnores: true })
+  const outcome = await analyzeDirectory(path.resolve(process.cwd(), dir), { skipIgnores: true })
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
   if (format === 'json') {
@@ -183,7 +185,7 @@ function judgeSetup(label: string): { apiKey: string; model: string; baseUrl?: s
     console.error(`${label} needs ANTHROPIC_API_KEY (bring your own key). Test code is sent to the Anthropic API with secrets redacted.`)
     process.exit(2)
   }
-  return { apiKey, model: process.env.TESTPULSE_JUDGE_MODEL ?? 'claude-haiku-5-5', baseUrl: process.env.TESTPULSE_JUDGE_BASE_URL }
+  return { apiKey, model: process.env.TESTPULSE_JUDGE_MODEL ?? 'claude-haiku-4-5-20251001', baseUrl: process.env.TESTPULSE_JUDGE_BASE_URL }
 }
 
 const JUDGEABLE = /\.(spec|test)\.[tj]sx?$|\.feature$/
@@ -393,6 +395,8 @@ async function runIngestDocs(args: string[]): Promise<void> {
 
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   const tok = token ?? process.env.TESTPULSE_TOKEN
+  const endpoint = pushUrl.replace(/\/$/, '') + `/api/projects/${encodeURIComponent(project)}/docs`
+  assertSafeUploadUrl(endpoint, Boolean(tok))
   if (tok) headers['authorization'] = `Bearer ${tok}`
 
   let uploaded = 0
@@ -400,7 +404,6 @@ async function runIngestDocs(args: string[]): Promise<void> {
     const parsed = await parseDocFile(file)
     console.log(`  ${parsed.filename} — ${parsed.charCount} chars, ${parsed.chunks.length} chunks`)
 
-    const endpoint = pushUrl.replace(/\/$/, '') + `/api/projects/${encodeURIComponent(project)}/docs`
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -410,7 +413,8 @@ async function runIngestDocs(args: string[]): Promise<void> {
         chunks: parsed.chunks,
         charCount: parsed.charCount,
         source: 'cli-ingest'
-      })
+      }),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
     })
     if (!res.ok) {
       const body = await res.text()
@@ -420,6 +424,7 @@ async function runIngestDocs(args: string[]): Promise<void> {
     uploaded++
   }
   console.log(`\nUploaded ${uploaded}/${files.length} document(s)`)
+  if (uploaded < files.length) process.exitCode = 2
 }
 
 async function runScanCodebase(args: string[]): Promise<void> {
@@ -459,8 +464,9 @@ async function runScanCodebase(args: string[]): Promise<void> {
 
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   const tok = token ?? process.env.TESTPULSE_TOKEN
-  if (tok) headers['authorization'] = `Bearer ${tok}`
   const baseUrl = pushUrl.replace(/\/$/, '')
+  assertSafeUploadUrl(baseUrl, Boolean(tok))
+  if (tok) headers['authorization'] = `Bearer ${tok}`
 
   if (extract) {
     console.log('Running LLM extraction…')
@@ -468,7 +474,8 @@ async function runScanCodebase(args: string[]): Promise<void> {
     const res = await fetch(`${baseUrl}/api/projects/${encodeURIComponent(project)}/codebase-scan`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ codebaseSummary: summary, fileCount: files.length })
+      body: JSON.stringify({ codebaseSummary: summary, fileCount: files.length }),
+      signal: AbortSignal.timeout(120_000)
     })
     if (!res.ok) {
       const body = await res.text()
@@ -495,11 +502,21 @@ async function runScanCodebase(args: string[]): Promise<void> {
           chunks,
           charCount: f.content.length,
           source: 'codebase-scan'
-        })
+        }),
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
       })
-      if (res.ok) uploaded++
+      if (!res.ok) {
+        const body = await res.text()
+        console.error(`  ✗ upload failed for ${f.relativePath}: ${res.status} — ${body}`)
+        continue
+      }
+      uploaded++
     }
     console.log(`Uploaded ${uploaded}/${files.length} files as project docs`)
+    if (uploaded < files.length) {
+      process.exitCode = 2
+      return
+    }
   }
 
   console.log(`\nDone. Gap analysis will now use this code as context.`)
@@ -565,98 +582,108 @@ async function runAnalyse(argv: string[]): Promise<void> {
   const realLog = console.log
   if (machine && !args.output) console.log = console.error
 
-  log(`\nTestpulse — analyzing ${absolutePath}\n`)
+  try {
+    log(`\nTestpulse — analyzing ${absolutePath}\n`)
 
-  const outcome = await analyzeDirectory(absolutePath, { skipIgnores: args.skipIgnores })
+    const outcome = await analyzeDirectory(absolutePath, { skipIgnores: args.skipIgnores })
 
-  if (args.changedSince) {
-    const isChanged = changedSinceFilter(args.changedSince, absolutePath)
-    outcome.results = outcome.results.filter(r => isChanged(r.file))
-    log(`Changed since ${args.changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
-  }
-
-  const summary = reporter(outcome.results, {
-    suppressed: outcome.suppressed,
-    staleIgnoreFingerprints: outcome.staleIgnoreFingerprints,
-    showFingerprints: args.printFingerprints
-  })
-  // NOTE: console.log stays redirected to stderr until the end so JUnit/push messages cannot corrupt a JSON document on stdout.
-
-  if (machine) {
-    const base = reportRoot(absolutePath)
-    const doc = args.format === 'sarif'
-      ? toSarif(outcome.results, base)
-      : toJson(outcome.results, base, summary.score, summary.details)
-    const text = JSON.stringify(doc, null, 2)
-    if (args.output) {
-      writeFileSync(args.output, text)
-      realLog(`Wrote ${args.format} report to ${args.output}`)
-    } else {
-      process.stdout.write(text + '\n')
+    if (args.changedSince) {
+      const isChanged = changedSinceFilter(args.changedSince, absolutePath)
+      outcome.results = outcome.results.filter(r => isChanged(r.file))
+      log(`Changed since ${args.changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
     }
-  }
 
-  let scenarioResults: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []
-  if (args.junit) {
-    const junit = await loadJunitResults(process.cwd(), args.junit)
-    scenarioResults = junit.results
-    const passed = scenarioResults.filter(s => s.status === 'pass').length
-    const failed = scenarioResults.filter(s => s.status === 'fail' || s.status === 'error').length
-    const skipped = scenarioResults.filter(s => s.status === 'skip').length
-    console.log(`JUnit: ${junit.files.length} file(s) parsed — ${scenarioResults.length} scenarios (${passed} pass, ${failed} fail, ${skipped} skip)\n`)
-  }
+    const summary = reporter(outcome.results, {
+      suppressed: outcome.suppressed,
+      staleIgnoreFingerprints: outcome.staleIgnoreFingerprints,
+      showFingerprints: args.printFingerprints
+    })
+    // NOTE: console.log stays redirected to stderr until finally so JUnit/push messages cannot corrupt a JSON document on stdout.
 
-  if (args.pushUrl) {
-    if (!args.project) {
-      console.error('--push requires --project <slug>')
-      process.exit(2)
+    if (machine) {
+      const base = reportRoot(absolutePath)
+      const doc = args.format === 'sarif'
+        ? toSarif(outcome.results, base)
+        : toJson(outcome.results, base, summary.score, summary.details)
+      const text = JSON.stringify(doc, null, 2)
+      if (args.output) {
+        writeFileSync(args.output, text)
+        realLog(`Wrote ${args.format} report to ${args.output}`)
+      } else {
+        process.stdout.write(text + '\n')
+      }
     }
-    try {
-      await pushRun(outcome.results, summary, {
-        url: args.pushUrl,
-        projectSlug: args.project,
-        endpoints: outcome.endpoints,
-        scenarioResults,
-        rootDir: reportRoot(absolutePath),
-        token: args.token
-      })
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : err)
-      process.exitCode = 2
-      return
+
+    let scenarioResults: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []
+    if (args.junit) {
+      const junit = await loadJunitResults(process.cwd(), args.junit)
+      scenarioResults = junit.results
+      const passed = scenarioResults.filter(s => s.status === 'pass').length
+      const failed = scenarioResults.filter(s => s.status === 'fail' || s.status === 'error').length
+      const skipped = scenarioResults.filter(s => s.status === 'skip').length
+      console.log(`JUnit: ${junit.files.length} file(s) parsed — ${scenarioResults.length} scenarios (${passed} pass, ${failed} fail, ${skipped} skip)\n`)
     }
+
+    if (args.pushUrl) {
+      if (!args.project) {
+        console.error('--push requires --project <slug>')
+        process.exit(2)
+      }
+      try {
+        await pushRun(outcome.results, summary, {
+          url: args.pushUrl,
+          projectSlug: args.project,
+          endpoints: outcome.endpoints,
+          scenarioResults,
+          rootDir: reportRoot(absolutePath),
+          token: args.token
+        })
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : err)
+        process.exitCode = 2
+        return
+      }
+    }
+
+    if (summary.critical > 0 && !args.noExit) process.exitCode = 1
+  } finally {
+    console.log = realLog
   }
-
-  console.log = realLog
-  if (summary.critical > 0 && !args.noExit) process.exitCode = 1
 }
 
-const raw = process.argv.slice(2)
-if (raw[0] === '--version' || raw[0] === '-v') {
-  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf-8')) as { version: string }
-  console.log(pkg.version)
-  process.exit(0)
+async function main(): Promise<void> {
+  const raw = process.argv.slice(2)
+  if (raw[0] === '--version' || raw[0] === '-v') {
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf-8')) as { version: string }
+    console.log(pkg.version)
+    process.exit(0)
+  }
+  if (raw[0] === '--help' || raw[0] === '-h') {
+    console.log(USAGE)
+    process.exit(0)
+  }
+  if (raw[0] === 'ai-coverage') {
+    await runAiCoverage(raw.slice(1))
+  } else if (raw[0] === 'audit-mcp') {
+    await runAuditMcp(raw.slice(1))
+  } else if (raw[0] === 'judge') {
+    await runJudge(raw.slice(1))
+  } else if (raw[0] === 'judge-eval') {
+    await runJudgeEval(raw.slice(1))
+  } else if (raw[0] === 'security-coverage') {
+    await runSecurityCoverage(raw.slice(1))
+  } else if (raw[0] === 'ingest-openapi') {
+    await runIngestOpenApi(raw.slice(1))
+  } else if (raw[0] === 'ingest-docs') {
+    await runIngestDocs(raw.slice(1))
+  } else if (raw[0] === 'scan-codebase') {
+    await runScanCodebase(raw.slice(1))
+  } else {
+    await runAnalyse(raw)
+  }
 }
-if (raw[0] === '--help' || raw[0] === '-h') {
-  console.log(USAGE)
-  process.exit(0)
-}
-if (raw[0] === 'ai-coverage') {
-  await runAiCoverage(raw.slice(1))
-} else if (raw[0] === 'audit-mcp') {
-  await runAuditMcp(raw.slice(1))
-} else if (raw[0] === 'judge') {
-  await runJudge(raw.slice(1))
-} else if (raw[0] === 'judge-eval') {
-  await runJudgeEval(raw.slice(1))
-} else if (raw[0] === 'security-coverage') {
-  await runSecurityCoverage(raw.slice(1))
-} else if (raw[0] === 'ingest-openapi') {
-  await runIngestOpenApi(raw.slice(1))
-} else if (raw[0] === 'ingest-docs') {
-  await runIngestDocs(raw.slice(1))
-} else if (raw[0] === 'scan-codebase') {
-  await runScanCodebase(raw.slice(1))
-} else {
-  await runAnalyse(raw)
-}
+
+main().catch(err => {
+  console.error(err instanceof Error ? err.message : err)
+  process.exitCode = 2
+})

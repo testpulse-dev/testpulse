@@ -1,6 +1,8 @@
-import { readFile, readdir, stat } from 'fs/promises'
+import { lstat, readFile, readdir } from 'fs/promises'
 import path from 'path'
 import { redactSecrets } from './utils/redact.js'
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024
 
 export interface CodebaseFile {
   relativePath: string
@@ -142,10 +144,12 @@ async function* walkCodebase(dir: string): AsyncGenerator<string> {
     if (entry.startsWith('.')) continue
     const full = path.join(dir, entry)
     let s
-    try { s = await stat(full) } catch { continue }
+    try { s = await lstat(full) } catch { continue }
+    if (s.isSymbolicLink()) continue
     if (s.isDirectory()) {
       yield* walkCodebase(full)
     } else if (s.isFile()) {
+      if (s.size > MAX_FILE_BYTES) continue
       const ext = path.extname(entry).toLowerCase()
       if (SKIP_EXTENSIONS.has(ext)) continue
       if (!CODE_EXTENSIONS.has(ext)) continue
@@ -160,11 +164,12 @@ export async function scanCodebase(rootDir: string): Promise<CodebaseFile[]> {
     const content = await readFile(filePath, 'utf-8')
     const lineCount = content.split('\n').length
     if (lineCount > 2000) continue
-    const layer = classifyLayer(filePath, content)
+    const relPath = path.relative(rootDir, filePath).replace(/\\/g, '/')
+    const layer = classifyLayer(relPath, content)
     if (layer === 'other') continue
 
     results.push({
-      relativePath: path.relative(rootDir, filePath),
+      relativePath: relPath,
       absolutePath: filePath,
       layer,
       language: detectLanguage(filePath),

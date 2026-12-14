@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { main, parseInputs } from './run.mjs'
+import { escapeWorkflowCommand, main, parseInputs, withoutSecrets } from './run.mjs'
 
 const report = (score, criticals) => ({ score, files: [{ file: 'a.spec.ts', issues: [...Array(criticals).fill({ rule: 'no-assertion', severity: 'critical' }), { rule: 'x', severity: 'warning' }] }] })
 
@@ -122,11 +122,78 @@ test('npm install runs without scripts, and neither it nor the CLI sees the repo
   const f = fakes()
   const seen = []
   process.env.GITHUB_TOKEN = 'ghs-test'
+  process.env.AWS_SECRET_ACCESS_KEY = 'aws-super-secret'
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-secret'
   try {
     await main({ TP_TOKEN: 'push-token' }, { ...f.deps, run: (cmd, args, opts) => { seen.push({ cmd, args, env: opts.env }); return f.deps.run(cmd, args) } })
-  } finally { delete process.env.GITHUB_TOKEN }
+  } finally {
+    delete process.env.GITHUB_TOKEN
+    delete process.env.AWS_SECRET_ACCESS_KEY
+    delete process.env.ANTHROPIC_API_KEY
+  }
   assert.ok(seen[0].args.includes('--ignore-scripts'))
-  for (const c of seen) assert.equal(c.env.GITHUB_TOKEN, undefined)
+  for (const c of seen) {
+    assert.equal(c.env.GITHUB_TOKEN, undefined)
+    assert.equal(c.env.AWS_SECRET_ACCESS_KEY, undefined)
+    assert.equal(c.env.ANTHROPIC_API_KEY, undefined)
+  }
   assert.equal(seen[0].env.TESTPULSE_TOKEN, undefined)
   assert.equal(seen[1].env.TESTPULSE_TOKEN, 'push-token')
+  assert.equal(withoutSecrets({ PATH: '/bin', MY_SECRET: 'x', GITHUB_SHA: 'abc' }).MY_SECRET, undefined)
+  assert.equal(withoutSecrets({ PATH: '/bin', MY_SECRET: 'x', GITHUB_SHA: 'abc' }).GITHUB_SHA, 'abc')
+})
+
+test('path rejects CLI subcommand collisions, workflow commands are escaped, and TP_LOCAL_CLI skips npm install', async () => {
+  assert.throws(() => parseInputs({ TP_PATH: 'judge' }), /collides with a CLI subcommand/)
+  assert.throws(() => parseInputs({ TP_PATH: 'audit-mcp' }), /collides with a CLI subcommand/)
+  assert.equal(parseInputs({ TP_PATH: './judge' }).path, './judge')
+
+  assert.equal(escapeWorkflowCommand('100%\r\n::error::bad'), '100%25%0D%0A::error::bad')
+
+  const f = fakes({ score: 95, criticals: 0 })
+  const s = await main({ TP_LOCAL_CLI: '/local/dist/index.js', TP_PATH: 'examples' }, f.deps)
+  assert.equal(s.exitCode, 0)
+  assert.ok(f.calls.every(c => c.cmd !== 'npm'), 'TP_LOCAL_CLI must skip npm install')
+  assert.equal(f.calls[0].args[0], '/local/dist/index.js')
+})
+
+test('PR comments support GITHUB_API_URL and pagination via Link header', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-ev-page-'))
+  const event = path.join(dir, 'event.json')
+  writeFileSync(event, JSON.stringify({ pull_request: { number: 42 } }))
+  const env = {
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_EVENT_PATH: event,
+    GITHUB_TOKEN: 't',
+    GITHUB_REPOSITORY: 'org/repo',
+    GITHUB_API_URL: 'https://ghe.example/api/v3'
+  }
+  const calls = []
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method ?? 'GET' })
+    if (!opts.method && !url.includes('page=2')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ link: '<https://ghe.example/api/v3/repos/org/repo/issues/42/comments?per_page=100&page=2>; rel="next"' }),
+        json: async () => [{ id: 1, user: { type: 'User' }, body: 'hi' }]
+      }
+    }
+    if (!opts.method && url.includes('page=2')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => [{ id: 77, user: { type: 'Bot' }, body: '<!-- testpulse-report -->\nold' }]
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  const f = fakes({ score: 90, criticals: 0 })
+  await main(env, { ...f.deps, fetch })
+  assert.deepEqual(calls, [
+    { url: 'https://ghe.example/api/v3/repos/org/repo/issues/42/comments?per_page=100', method: 'GET' },
+    { url: 'https://ghe.example/api/v3/repos/org/repo/issues/42/comments?per_page=100&page=2', method: 'GET' },
+    { url: 'https://ghe.example/api/v3/repos/org/repo/issues/comments/77', method: 'PATCH' }
+  ])
 })

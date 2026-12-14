@@ -22,23 +22,43 @@ export function purgeLegacyCredentials(): void {
 
 export const AUTH_EXPIRED_EVENT = 'tp-auth-expired'
 
-/** Attach the session token to same-origin /api calls and surface expired sessions to the UI. */
+const AUTH_FETCH_PATCHED = Symbol.for('testpulse.authFetchPatched')
+
+/** True only when `input` resolves to the exact same origin and an `/api/` pathname. */
+export function isSameOriginApiRequest(input: RequestInfo | URL, origin: string): { match: boolean; pathname: string } {
+  const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  try {
+    const parsed = new URL(raw, origin)
+    return {
+      match: parsed.origin === origin && parsed.pathname.startsWith('/api/'),
+      pathname: parsed.pathname
+    }
+  } catch {
+    return { match: false, pathname: '' }
+  }
+}
+
+/** Attach the session token to same-origin /api calls and surface expired sessions to the UI. Idempotent. */
 export function installAuthFetch(): void {
-  const original = window.fetch.bind(window)
-  window.fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url
-    if (!url.startsWith('/api/')) return original(input, init)
+  const current = window.fetch as typeof window.fetch & { [AUTH_FETCH_PATCHED]?: boolean }
+  if (current[AUTH_FETCH_PATCHED]) return
+  const original = current.bind(window)
+  const wrapped: typeof window.fetch & { [AUTH_FETCH_PATCHED]?: boolean } = async (input, init) => {
+    const { match, pathname } = isSameOriginApiRequest(input, window.location.origin)
+    if (!match) return original(input, init)
 
     const token = getSessionToken()
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
     if (token && !headers.has('authorization')) headers.set('authorization', `Bearer ${token}`)
     const res = await original(input, { ...init, headers })
-    if (res.status === 401 && !url.startsWith('/api/admin/login') && !url.startsWith('/api/admin/session')) {
+    if (res.status === 401 && !pathname.startsWith('/api/admin/login') && !pathname.startsWith('/api/admin/session')) {
       setSessionToken(null)
       window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
     }
     return res
   }
+  wrapped[AUTH_FETCH_PATCHED] = true
+  window.fetch = wrapped
 }
 
 export interface LoginResult { ok: boolean; mfaRequired?: boolean; error?: string }

@@ -2,6 +2,40 @@ import path from 'path'
 import type { AnalysisResult, EndpointCoverage, ScenarioRunResult } from './types.js'
 import type { Summary } from './reporter/index.js'
 
+export const HTTP_TIMEOUT_MS = 30_000
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+}
+
+/**
+ * Validates an upload URL before sending data (and especially bearer tokens).
+ * Refuses non-HTTP(S) protocols and blocks sending tokens over plain http:// to non-loopback hosts
+ * unless TESTPULSE_ALLOW_INSECURE_HTTP=1 is explicitly set.
+ */
+export function assertSafeUploadUrl(rawUrl: string, hasToken: boolean): void {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error(`Invalid API URL: ${rawUrl}`)
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported API URL protocol "${parsed.protocol}" — use https://`)
+  }
+  if (parsed.protocol === 'http:' && hasToken && !isLoopbackHost(parsed.hostname)) {
+    if (process.env.TESTPULSE_ALLOW_INSECURE_HTTP === '1') {
+      console.error(`Warning: sending authentication token over unencrypted http:// to ${parsed.hostname}`)
+      return
+    }
+    throw new Error(
+      `Refusing to send authentication token over unencrypted http:// to ${parsed.hostname}. ` +
+      `Use https:// (or set TESTPULSE_ALLOW_INSECURE_HTTP=1 to override on a trusted private network).`
+    )
+  }
+}
+
 export interface PushOptions {
   url: string
   projectSlug: string
@@ -44,12 +78,14 @@ export async function pushRun(
   const endpoint = opts.url.replace(/\/$/, '') + '/api/runs'
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   const token = opts.token ?? process.env.TESTPULSE_TOKEN
+  assertSafeUploadUrl(endpoint, Boolean(token))
   if (token) headers['authorization'] = `Bearer ${token}`
 
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
   })
 
   if (!res.ok) {

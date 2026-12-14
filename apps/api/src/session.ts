@@ -27,7 +27,7 @@ export class SessionStore {
     return token.startsWith(PREFIX)
   }
 
-  validate(token: string): boolean {
+  validate(token: string, opts?: { touch?: boolean }): boolean {
     const k = this.key(token)
     const s = this.sessions.get(k)
     if (!s) return false
@@ -36,12 +36,23 @@ export class SessionStore {
       this.sessions.delete(k)
       return false
     }
-    s.lastSeen = t
+    if (opts?.touch !== false) s.lastSeen = t
     return true
   }
 
   revoke(token: string): void {
     this.sessions.delete(this.key(token))
+  }
+
+  revokeOthers(keepToken: string | null): void {
+    if (!keepToken) {
+      this.sessions.clear()
+      return
+    }
+    const keepKey = this.key(keepToken)
+    for (const k of this.sessions.keys()) {
+      if (k !== keepKey) this.sessions.delete(k)
+    }
   }
 
   revokeAll(): void {

@@ -77,7 +77,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
   'copy-paste-variant': {
     id: 'copy-paste-variant', category: 'ai-slop', frameworks: ['playwright'],
-    severity: 'warning', description: 'Several tests differ only in data values: candidate for test.each'
+    severity: 'warning', description: 'Several tests differ only in data values: consolidate with a for (const ... of ...) loop'
   },
 
   // ── Karate: existing ────────────────────────────────────────────────────
@@ -159,6 +159,18 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   'cucumber-console-in-step': {
     id: 'cucumber-console-in-step', category: 'ai-slop', frameworks: ['cucumber'],
     severity: 'info', description: 'console.log left in a step definition'
+  },
+  'cucumber-java-empty-step-body': {
+    id: 'cucumber-java-empty-step-body', category: 'ai-slop', frameworks: ['cucumber'],
+    severity: 'critical', description: 'Cucumber Java step method body is empty — silently passes'
+  },
+  'cucumber-java-explicit-sleep': {
+    id: 'cucumber-java-explicit-sleep', category: 'ai-slop', frameworks: ['cucumber'],
+    severity: 'warning', description: 'Thread.sleep / TimeUnit.sleep / helper sleep inside a Cucumber Java step — use explicit waits or retry'
+  },
+  'cucumber-java-print-in-step': {
+    id: 'cucumber-java-print-in-step', category: 'ai-slop', frameworks: ['cucumber'],
+    severity: 'info', description: 'System.out / System.err print left in a Cucumber Java step'
   },
 
   // ── Security hygiene (all frameworks) ───────────────────────────────────

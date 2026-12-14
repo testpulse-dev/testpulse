@@ -5,11 +5,12 @@ function allowedHosts(): string[] {
   return [...DEFAULT_HOSTS, ...extra]
 }
 
-/** Outbound webhooks may only target an allow-listed https host (prevents SSRF and data exfiltration to arbitrary URLs). */
+/** Outbound webhooks may only target an allow-listed https host on port 443 (prevents SSRF and data exfiltration to arbitrary URLs). */
 export function isAllowedWebhookUrl(raw: string): boolean {
   try {
     const u = new URL(raw)
-    return u.protocol === 'https:' && !u.username && !u.password && allowedHosts().includes(u.hostname.toLowerCase())
+    const allowedPort = u.port === '' || u.port === '443'
+    return u.protocol === 'https:' && allowedPort && !u.username && !u.password && allowedHosts().includes(u.hostname.toLowerCase())
   } catch {
     return false
   }

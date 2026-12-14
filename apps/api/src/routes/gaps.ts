@@ -15,6 +15,35 @@ const MODEL = 'claude-haiku-4-5-20251001'
 /** Routes that spend LLM credit get a tighter rate limit than the rest of the API. */
 const LLM_ROUTE = { config: { rateLimit: { max: 6, timeWindow: '1 minute' } } }
 const analysing = new Set<string>()
+const scanningCodebase = new Set<string>()
+
+const codebaseScanBodySchema = z.object({
+  codebaseSummary: z.string().min(1).max(5_000_000),
+  fileCount: z.number().int().min(0).max(100_000).optional()
+})
+
+const suggestionOutputSchema = z.object({
+  suggestions: z.array(z.object({
+    title: z.string().min(1).max(500),
+    rationale: z.string().max(2000).default(''),
+    severity: z.enum(['critical', 'warning', 'info']).catch('warning'),
+    steps: z.array(z.string().max(1000)).max(20).default([])
+  })).max(20).default([])
+})
+
+const codebaseOutputSchema = z.object({
+  endpoints: z.array(z.object({
+    verb: z.string().min(1).max(20),
+    path: z.string().min(1).max(500),
+    operationId: z.string().max(200).optional(),
+    summary: z.string().max(1000).optional(),
+    domain: z.string().max(100).optional()
+  })).max(500).default([]),
+  businessRules: z.array(z.object({
+    context: z.string().max(300),
+    rule: z.string().max(2000)
+  })).max(200).default([])
+})
 
 const SYSTEM_PROMPT = `You are a senior QA engineer auditing API test coverage for a production backend.
 Your job: given an endpoint that has little or no test coverage, identify the specific test scenarios that SHOULD exist but are missing.
@@ -122,7 +151,7 @@ ${docBlock}
 List the missing tests via the suggest_missing_tests tool.`
 }
 
-async function analyseEndpoint(client: Anthropic, message: string): Promise<Suggestion[]> {
+async function analyseEndpoint(client: Anthropic, message: string, signal?: AbortSignal): Promise<Suggestion[]> {
   const res = await client.messages.create({
     model: MODEL,
     max_tokens: 2048,
@@ -130,12 +159,13 @@ async function analyseEndpoint(client: Anthropic, message: string): Promise<Sugg
     tools: [SUGGEST_TOOL],
     tool_choice: { type: 'tool', name: 'suggest_missing_tests' },
     messages: [{ role: 'user', content: message }]
-  })
+  }, signal ? { signal } : undefined)
 
   for (const block of res.content) {
     if (block.type === 'tool_use' && block.name === 'suggest_missing_tests') {
-      const input = block.input as { suggestions?: Suggestion[] }
-      return input.suggestions ?? []
+      const parsed = suggestionOutputSchema.safeParse(block.input)
+      if (!parsed.success) return []
+      return parsed.data.suggestions
     }
   }
   return []
@@ -186,83 +216,94 @@ export async function gapsRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth)
 
   app.post('/api/projects/:slug/codebase-scan', { ...LLM_ROUTE, bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
-    const body = (req.body ?? {}) as { codebaseSummary?: string; fileCount?: number }
-    if (!body.codebaseSummary) { reply.code(400); return { error: 'codebaseSummary required' } }
+    const parsedBody = codebaseScanBodySchema.safeParse(req.body ?? {})
+    if (!parsedBody.success) { reply.code(400); return { error: 'invalid payload', details: parsedBody.error.flatten() } }
+    const body = parsedBody.data
 
     const apiKey = process.env.ANTHROPIC_API_KEY
     if (!apiKey) { reply.code(503); return { error: 'ANTHROPIC_API_KEY not configured' } }
 
-    const project = await db.transaction(async (tx) => {
-      const existing = await tx.select().from(projects).where(eq(projects.slug, slug))
-      if (existing.length > 0) return existing[0]
-      const [created] = await tx.insert(projects).values({ slug, name: slug }).returning()
-      return created
-    })
+    const [createdProject] = await db
+      .insert(projects)
+      .values({ slug, name: slug })
+      .onConflictDoNothing({ target: projects.slug })
+      .returning()
+    const project = createdProject ?? await findProjectBySlug(slug)
+    if (!project) { reply.code(500); return { error: 'could not resolve project' } }
 
-    // redacted here as well as in the CLI: older clients and hand-written requests send raw source
-    const { redactSecrets } = await loadCli()
-    // cut generously before redacting (bounded work on a large body), then to the prompt size
-    const source = redactSecrets(String(body.codebaseSummary).slice(0, 200_000)).slice(0, 120_000)
+    if (scanningCodebase.has(project.id)) { reply.code(429); return { error: 'a codebase scan for this project is already running' } }
+    scanningCodebase.add(project.id)
 
-    const client = new Anthropic({ apiKey })
-    const res = await client.messages.create({
-      model: MODEL,
-      max_tokens: 8192,
-      system: `You are analysing application source code to extract API endpoints and business rules. Extract ALL HTTP endpoints (verb, path, handler name, description, domain). Also extract business rules and validation constraints visible in the code. Return via the extract_codebase_knowledge tool.`,
-      tools: [CODEBASE_TOOL],
-      tool_choice: { type: 'tool', name: 'extract_codebase_knowledge' },
-      messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${source}\n\nExtract all endpoints and business rules.` }]
-    })
+    const ac = new AbortController()
+    const onClose = () => { if (!reply.sent) ac.abort() }
+    req.raw.on('close', onClose)
 
-    let endpoints: Array<{ verb: string; path: string; operationId?: string; summary?: string; domain?: string }> = []
-    let businessRules: Array<{ context: string; rule: string }> = []
+    try {
+      // redacted here as well as in the CLI: older clients and hand-written requests send raw source
+      const { redactSecrets } = await loadCli()
+      // cut generously before redacting (bounded work on a large body), then to the prompt size
+      const source = redactSecrets(body.codebaseSummary.slice(0, 200_000)).slice(0, 120_000)
 
-    for (const block of res.content) {
-      if (block.type === 'tool_use' && block.name === 'extract_codebase_knowledge') {
-        const input = block.input as { endpoints?: typeof endpoints; businessRules?: typeof businessRules }
-        endpoints = input.endpoints ?? []
-        businessRules = input.businessRules ?? []
+      const client = new Anthropic({ apiKey })
+      const res = await client.messages.create({
+        model: MODEL,
+        max_tokens: 8192,
+        system: `You are analysing application source code to extract API endpoints and business rules. Extract ALL HTTP endpoints (verb, path, handler name, description, domain). Also extract business rules and validation constraints visible in the code. Return via the extract_codebase_knowledge tool.`,
+        tools: [CODEBASE_TOOL],
+        tool_choice: { type: 'tool', name: 'extract_codebase_knowledge' },
+        messages: [{ role: 'user', content: `Here is the application source code (${body.fileCount ?? '?'} files):\n\n${source}\n\nExtract all endpoints and business rules.` }]
+      }, { signal: ac.signal })
+
+      let endpoints: Array<{ verb: string; path: string; operationId?: string; summary?: string; domain?: string }> = []
+      let businessRules: Array<{ context: string; rule: string }> = []
+
+      for (const block of res.content) {
+        if (block.type === 'tool_use' && block.name === 'extract_codebase_knowledge') {
+          const parsedOut = codebaseOutputSchema.safeParse(block.input)
+          if (parsedOut.success) {
+            endpoints = parsedOut.data.endpoints
+            businessRules = parsedOut.data.businessRules
+          }
+        }
       }
-    }
 
-    let endpointsInserted = 0
-    if (endpoints.length > 0) {
-      const existing = await db
-        .select({ verb: coverageTargets.verb, path: coverageTargets.path })
-        .from(coverageTargets)
-        .where(eq(coverageTargets.projectId, project.id))
-      const existingKeys = new Set(existing.map(e => `${e.verb.toUpperCase()} ${e.path}`))
-
-      const toInsert = endpoints.filter(e => {
-        const normPath = e.path.replace(/\{[^}]+\}/g, ':id')
-        return !existingKeys.has(`${e.verb.toUpperCase()} ${normPath}`)
-      })
-
-      if (toInsert.length > 0) {
-        await db.insert(coverageTargets).values(toInsert.map(e => ({
+      let endpointsInserted = 0
+      if (endpoints.length > 0) {
+        const deduped = new Map<string, { verb: string; path: string; operationId: string | null; summary: string | null; domain: string | null }>()
+        for (const e of endpoints) {
+          const verb = e.verb.toUpperCase()
+          const normPath = e.path.replace(/\{[^}]+\}/g, ':id')
+          const key = `${verb} ${normPath}`
+          if (!deduped.has(key)) {
+            deduped.set(key, {
+              verb,
+              path: normPath,
+              operationId: e.operationId ?? null,
+              summary: e.summary ?? null,
+              domain: e.domain ?? null
+            })
+          }
+        }
+        const inserted = await db.insert(coverageTargets).values([...deduped.values()].map(e => ({
           projectId: project.id,
-          verb: e.verb.toUpperCase(),
-          path: e.path.replace(/\{[^}]+\}/g, ':id'),
-          operationId: e.operationId ?? null,
-          summary: e.summary ?? null,
-          domain: e.domain ?? null,
+          verb: e.verb,
+          path: e.path,
+          operationId: e.operationId,
+          summary: e.summary,
+          domain: e.domain,
           source: 'codebase-scan'
-        })))
-        endpointsInserted = toInsert.length
+        }))).onConflictDoNothing({
+          target: [coverageTargets.projectId, coverageTargets.verb, coverageTargets.path]
+        }).returning({ id: coverageTargets.id })
+        endpointsInserted = inserted.length
       }
-    }
 
-    let docsStored = 0
-    if (businessRules.length > 0) {
-      const ruleText = businessRules.map(r => `[${r.context}] ${r.rule}`).join('\n')
-      const chunks = [{ index: 0, heading: 'Business rules (extracted from codebase)', text: ruleText }]
-      const existingDoc = await db.select().from(projectDocs)
-        .where(and(eq(projectDocs.projectId, project.id), eq(projectDocs.filename, '[codebase-rules]')))
-      if (existingDoc.length > 0) {
-        await db.update(projectDocs).set({ contentText: ruleText, chunks, charCount: ruleText.length })
-          .where(eq(projectDocs.id, existingDoc[0].id))
-      } else {
+      let docsStored = 0
+      if (businessRules.length > 0) {
+        const ruleText = businessRules.map(r => `[${r.context}] ${r.rule}`).join('\n')
+        const chunks = [{ index: 0, heading: 'Business rules (extracted from codebase)', text: ruleText }]
         await db.insert(projectDocs).values({
           projectId: project.id,
           filename: '[codebase-rules]',
@@ -270,17 +311,23 @@ export async function gapsRoutes(app: FastifyInstance) {
           chunks,
           charCount: ruleText.length,
           source: 'codebase-scan-extract'
+        }).onConflictDoUpdate({
+          target: [projectDocs.projectId, projectDocs.filename],
+          set: { contentText: ruleText, chunks, charCount: ruleText.length, source: 'codebase-scan-extract' }
         })
+        docsStored = businessRules.length
       }
-      docsStored = businessRules.length
-    }
 
-    return {
-      endpointsFound: endpoints.length,
-      endpointsInserted,
-      businessRulesExtracted: businessRules.length,
-      docsStored,
-      model: MODEL
+      return {
+        endpointsFound: endpoints.length,
+        endpointsInserted,
+        businessRulesExtracted: businessRules.length,
+        docsStored,
+        model: MODEL
+      }
+    } finally {
+      req.raw.off('close', onClose)
+      scanningCodebase.delete(project.id)
     }
   })
 
@@ -454,6 +501,10 @@ export async function gapsRoutes(app: FastifyInstance) {
     if (analysing.has(project.id)) { reply.code(429); return { error: 'a gap analysis for this project is already running' } }
     analysing.add(project.id)
 
+    const ac = new AbortController()
+    const onClose = () => { if (!reply.sent) ac.abort() }
+    req.raw.on('close', onClose)
+
     const client = new Anthropic({ apiKey: apiKey! })
     let generated = 0
     let failed = 0
@@ -461,8 +512,9 @@ export async function gapsRoutes(app: FastifyInstance) {
 
     try {
       for (const ctx of plan.selected) {
+        if (ac.signal.aborted) break
         try {
-          const suggestions = await analyseEndpoint(client, promptFor(ctx))
+          const suggestions = await analyseEndpoint(client, promptFor(ctx), ac.signal)
           if (suggestions.length === 0) continue
 
           // old suggestions are replaced only once new ones exist, so a failed call loses nothing
@@ -483,11 +535,13 @@ export async function gapsRoutes(app: FastifyInstance) {
 
           generated += suggestions.length
         } catch (err) {
+          if (ac.signal.aborted) break
           failed++
           errors.push(`${ctx.verb} ${ctx.path}: ${err instanceof Error ? err.message : String(err)}`)
         }
       }
     } finally {
+      req.raw.off('close', onClose)
       analysing.delete(project.id)
     }
 

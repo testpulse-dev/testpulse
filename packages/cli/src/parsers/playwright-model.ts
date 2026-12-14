@@ -80,6 +80,61 @@ function findExpectArg(node: TSESTree.Node): TSESTree.Node | null {
   return null
 }
 
+export type TestCallbackNode = (TSESTree.ArrowFunctionExpression | TSESTree.FunctionExpression) & {
+  body: TSESTree.BlockStatement
+}
+
+/**
+ * Extract the test body callback from a Playwright/Jest `test(...)` or `it(...)` call,
+ * supporting both the 2-arg `test(title, fn)` and Playwright 3-arg `test(title, details, fn)` overloads.
+ */
+export function getTestCallback(call: TSESTree.CallExpression): TestCallbackNode | null {
+  for (const idx of [1, 2]) {
+    const arg = call.arguments[idx]
+    if (
+      arg &&
+      (arg.type === 'ArrowFunctionExpression' || arg.type === 'FunctionExpression') &&
+      arg.body.type === 'BlockStatement'
+    ) {
+      return arg as TestCallbackNode
+    }
+  }
+  return null
+}
+
+const TEST_MODIFIERS = new Set(['only', 'skip', 'fixme', 'fail', 'slow'])
+
+/** Count Playwright/Jest test declarations from an already-parsed AST. */
+export function countPlaywrightTests(ast: TSESTree.Program): number {
+  let count = 0
+  simpleTraverse(ast as TSESTree.Node, {
+    enter(node) {
+      if (node.type !== 'CallExpression') return
+      const callee = node.callee
+      let isTest = false
+      if (callee.type === 'Identifier') {
+        isTest = callee.name === 'test' || callee.name === 'it'
+      } else if (
+        callee.type === 'MemberExpression' &&
+        callee.object.type === 'Identifier' &&
+        (callee.object.name === 'test' || callee.object.name === 'it') &&
+        callee.property.type === 'Identifier' &&
+        TEST_MODIFIERS.has(callee.property.name)
+      ) {
+        isTest = true
+      }
+      if (!isTest) return
+      const first = node.arguments[0]
+      if (!first) return
+      const isTitle =
+        (first.type === 'Literal' && typeof first.value === 'string') ||
+        first.type === 'TemplateLiteral'
+      if (isTitle) count++
+    }
+  })
+  return count
+}
+
 export function extractTestCases(ast: TSESTree.Program, source: string): PlaywrightTestCase[] {
   const cases: PlaywrightTestCase[] = []
 
@@ -94,12 +149,8 @@ export function extractTestCases(ast: TSESTree.Program, source: string): Playwri
       const nameArg = node.arguments[0]
       if (!nameArg || nameArg.type !== 'Literal' || typeof nameArg.value !== 'string') return
 
-      const callback = node.arguments[1]
-      if (
-        !callback ||
-        (callback.type !== 'ArrowFunctionExpression' && callback.type !== 'FunctionExpression') ||
-        callback.body.type !== 'BlockStatement'
-      ) return
+      const callback = getTestCallback(node)
+      if (!callback) return
 
       const tc: PlaywrightTestCase = {
         name: nameArg.value,
@@ -129,17 +180,19 @@ export function extractTestCases(ast: TSESTree.Program, source: string): Playwri
               let chain: TSESTree.Node = inner.callee.object as TSESTree.Node
               let negated = false
               while (chain.type === 'MemberExpression') {
-                if (chain.property.type === 'Identifier' && chain.property.name === 'not') negated = true
+                if (chain.property.type === 'Identifier' && chain.property.name === 'not') negated = !negated
                 chain = chain.object as TSESTree.Node
               }
               const firstArg = inner.arguments[0]
               const numArg = firstArg && firstArg.type === 'Literal' && typeof firstArg.value === 'number' ? firstArg.value : undefined
               const subjectCode = bestEffortCode(subject)
               if (negated || NEGATIVE_MATCHERS.has(matcher) && !(matcher === 'toHaveCount' && numArg !== 0)) tc.hasNegativeAssertion = true
-              if ((matcher === 'toBeOK' && !negated) || (/status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher))) {
+              if (!negated && (matcher === 'toBeOK' || (/status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)))) {
                 tc.hasSuccessStatusAssertion = true
               }
-              if (/status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) tc.hasErrorStatusAssertion = true
+              if (!negated && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
+                tc.hasErrorStatusAssertion = true
+              }
               tc.asserts.push({
                 matcher,
                 subjectExpr: bestEffortCode(subject),

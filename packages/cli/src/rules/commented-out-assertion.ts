@@ -1,7 +1,7 @@
 import type { Issue } from '../types.js'
 
-const LINE_COMMENT_RE = /^\s*\/\/+\s*expect\s*\(/
-const BLOCK_COMMENT_RE = /\/\*[^*]*expect\s*\(/
+const LINE_COMMENT_RE = /^\s*\/\/+\s*(?:await\s+)?expect\s*\(/
+const BLOCK_COMMENT_RE = /\/\*[^*]*\b(?:await\s+)?expect\s*\(/
 
 export function commentedOutAssertion(source: string): Issue[] {
   const issues: Issue[] = []

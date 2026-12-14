@@ -5,6 +5,7 @@ import { db } from '../db/index.js'
 import { projects, runs, issues, ignores, runEndpoints, coverageTargets, scenarioRuns, gapSuggestions, projectDocs } from '../db/schema.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
 import { isAllowedWebhookUrl, postWebhook, slackText } from '../webhook.js'
+import { sanitizeError } from '../scan-safety.js'
 import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { storeRun } from '../db/store-run.js'
@@ -73,6 +74,35 @@ async function findProjectBySlug(slug: string) {
   return rows[0] ?? null
 }
 
+async function upsertProjectBySlug(slug: string, name?: string) {
+  const [created] = await db
+    .insert(projects)
+    .values({ slug, name: name ?? slug })
+    .onConflictDoNothing({ target: projects.slug })
+    .returning()
+  if (created) return created
+  const existing = await findProjectBySlug(slug)
+  if (!existing) throw new Error(`project ${slug} unavailable`)
+  return existing
+}
+
+/** Find the most recent prior run for a project that actually recorded scenario results (single indexed EXISTS query). */
+async function findPreviousScenarios(projectId: string, before: Date) {
+  const [prevRun] = await db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(and(
+      eq(runs.projectId, projectId),
+      lt(runs.createdAt, before),
+      sql`EXISTS (SELECT 1 FROM ${scenarioRuns} WHERE ${scenarioRuns.runId} = ${runs.id})`
+    ))
+    .orderBy(desc(runs.createdAt))
+    .limit(1)
+  if (!prevRun) return null
+  const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, prevRun.id))
+  return { runId: prevRun.id, scenarios: rows }
+}
+
 export async function computeHealthForRun(projectId: string, thisRunId: string, thisRunCreatedAt: Date, thisRunScore: number, thisRunCriticals: number): Promise<{ score: number; components: Array<{ name: string; raw: string; score: number; weight: number }> }> {
   const targets = await db
     .select({ verb: coverageTargets.verb, path: coverageTargets.path })
@@ -84,8 +114,7 @@ export async function computeHealthForRun(projectId: string, thisRunId: string, 
     const coveredRows = await db
       .selectDistinct({ verb: runEndpoints.verb, path: runEndpoints.path })
       .from(runEndpoints)
-      .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, new Date(thisRunCreatedAt.getTime() + 1))))
+      .where(inArray(runEndpoints.runId, recentRunIds(projectId, new Date(thisRunCreatedAt.getTime() + 1))))
     coveragePercent = Math.round((indexTargets(targets).covered(coveredRows).size / targets.length) * 100)
   }
 
@@ -107,24 +136,16 @@ export async function computeHealthForRun(projectId: string, thisRunId: string, 
   const thisScenarios = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, thisRunId))
   let regressionCount = 0
   if (thisScenarios.length > 0) {
-    const prevRuns = await db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(eq(runs.projectId, projectId), lt(runs.createdAt, thisRunCreatedAt)))
-      .orderBy(desc(runs.createdAt))
-      .limit(10)
-    for (const pr of prevRuns) {
-      const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, pr.id))
-      if (rows.length === 0) continue
-      const prevMap = new Map<string, typeof rows[number]>()
+    const prev = await findPreviousScenarios(projectId, thisRunCreatedAt)
+    if (prev) {
+      const prevMap = new Map<string, typeof prev.scenarios[number]>()
       const keyOf = (s: { suite: string; classname: string | null; name: string }) => `${s.suite}::${s.classname ?? ''}::${s.name}`
-      for (const r of rows) prevMap.set(keyOf(r), r)
+      for (const r of prev.scenarios) prevMap.set(keyOf(r), r)
       for (const c of thisScenarios) {
         if (!(c.status === 'fail' || c.status === 'error')) continue
         const p = prevMap.get(keyOf(c))
         if (!p || !(p.status === 'fail' || p.status === 'error')) regressionCount += 1
       }
-      break
     }
   }
 
@@ -159,20 +180,12 @@ async function fireSlackWebhookIfNeeded(
 
   if (currentScenarios.length > 0) {
     const createdAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
-    const prevRuns = await db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(eq(runs.projectId, project.id), lt(runs.createdAt, createdAt)))
-      .orderBy(desc(runs.createdAt))
-      .limit(10)
-
-    for (const pr of prevRuns) {
-      const prev = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, pr.id))
-      if (prev.length === 0) continue
-      const prevByKey = new Map<string, typeof prev[number]>()
+    const prev = await findPreviousScenarios(project.id, createdAt)
+    if (prev) {
+      const prevByKey = new Map<string, typeof prev.scenarios[number]>()
       const keyOf = (s: { suite: string; classname: string | null; name: string }) =>
         `${s.suite}::${s.classname ?? ''}::${s.name}`
-      for (const s of prev) prevByKey.set(keyOf(s), s)
+      for (const s of prev.scenarios) prevByKey.set(keyOf(s), s)
 
       for (const c of currentScenarios) {
         const wasFail = (c.status === 'fail' || c.status === 'error')
@@ -182,7 +195,6 @@ async function fireSlackWebhookIfNeeded(
           newFailures.push({ suite: c.suite, classname: c.classname, name: c.name })
         }
       }
-      break
     }
   }
 
@@ -216,9 +228,13 @@ async function fireSlackWebhookIfNeeded(
   }
 
   try {
-    await postWebhook(webhookUrl, body)
+    const res = await postWebhook(webhookUrl, body)
+    await res.body?.cancel().catch(() => {})
+    if (!res.ok) {
+      console.error(`slack webhook rejected: HTTP ${res.status}`)
+    }
   } catch (err) {
-    console.error('slack webhook failed', err)
+    console.error('slack webhook failed:', sanitizeError(err, [webhookUrl]))
   }
 }
 
@@ -334,15 +350,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const body = parsed.data
 
 
-    const project = await db.transaction(async (tx) => {
-      const existing = await tx.select().from(projects).where(eq(projects.slug, body.projectSlug))
-      if (existing.length > 0) return existing[0]
-      const [created] = await tx.insert(projects).values({
-        slug: body.projectSlug,
-        name: body.projectName ?? body.projectSlug
-      }).returning()
-      return created
-    })
+    const project = await upsertProjectBySlug(body.projectSlug, body.projectName)
 
     const critical = body.issues.filter(i => i.severity === 'critical').length
 
@@ -377,12 +385,7 @@ export async function runsRoutes(app: FastifyInstance) {
 
   app.post('/api/projects/:slug/docs', { bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await db.transaction(async (tx) => {
-      const existing = await tx.select().from(projects).where(eq(projects.slug, slug))
-      if (existing.length > 0) return existing[0]
-      const [created] = await tx.insert(projects).values({ slug, name: slug }).returning()
-      return created
-    })
+    const project = await upsertProjectBySlug(slug)
 
     const body = z.object({
       filename: z.string().min(1),
@@ -398,26 +401,32 @@ export async function runsRoutes(app: FastifyInstance) {
 
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
 
-    const existing = await db.select().from(projectDocs)
-      .where(and(eq(projectDocs.projectId, project.id), eq(projectDocs.filename, body.data.filename)))
-    if (existing.length > 0) {
-      await db.update(projectDocs)
-        .set({ contentText: body.data.contentText, chunks: body.data.chunks, charCount: body.data.charCount, source: body.data.source })
-        .where(eq(projectDocs.id, existing[0].id))
-      return { updated: true, id: existing[0].id }
+    const [row] = await db
+      .insert(projectDocs)
+      .values({
+        projectId: project.id,
+        filename: body.data.filename,
+        contentText: body.data.contentText,
+        chunks: body.data.chunks,
+        charCount: body.data.charCount,
+        source: body.data.source
+      })
+      .onConflictDoUpdate({
+        target: [projectDocs.projectId, projectDocs.filename],
+        set: {
+          contentText: body.data.contentText,
+          chunks: body.data.chunks,
+          charCount: body.data.charCount,
+          source: body.data.source
+        }
+      })
+      .returning({ id: projectDocs.id, inserted: sql<boolean>`(xmax = 0)` })
+
+    if (row.inserted) {
+      reply.code(201)
+      return { created: true, id: row.id }
     }
-
-    const [row] = await db.insert(projectDocs).values({
-      projectId: project.id,
-      filename: body.data.filename,
-      contentText: body.data.contentText,
-      chunks: body.data.chunks,
-      charCount: body.data.charCount,
-      source: body.data.source
-    }).returning()
-
-    reply.code(201)
-    return { created: true, id: row.id }
+    return { updated: true, id: row.id }
   })
 
   app.get('/api/projects/:slug/docs', async (req, reply) => {
@@ -458,27 +467,12 @@ export async function runsRoutes(app: FastifyInstance) {
       return { newFailures: [], fixed: [], previousRunId: null, totalComparedAgainst: 0, note: 'no scenario results in this run' }
     }
 
-    const prevRuns = await db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(eq(runs.projectId, run.projectId), lt(runs.createdAt, run.createdAt)))
-      .orderBy(desc(runs.createdAt))
-      .limit(10)
-
-    let previousRunId: string | null = null
-    let prevScenarios: typeof current = []
-    for (const pr of prevRuns) {
-      const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, pr.id))
-      if (rows.length > 0) {
-        previousRunId = pr.id
-        prevScenarios = rows
-        break
-      }
-    }
-
-    if (!previousRunId) {
+    const prev = await findPreviousScenarios(run.projectId, run.createdAt)
+    if (!prev) {
       return { newFailures: [], fixed: [], previousRunId: null, totalComparedAgainst: 0, note: 'no previous run with scenarios' }
     }
+    const previousRunId = prev.runId
+    const prevScenarios = prev.scenarios
 
     const keyOf = (s: { suite: string; classname: string | null; name: string }) =>
       `${s.suite}::${s.classname ?? ''}::${s.name}`
@@ -720,20 +714,21 @@ export async function runsRoutes(app: FastifyInstance) {
     ]
 
     const flakyNames = flaky.map(f => f.name).filter((n): n is string => !!n)
-    const scenarioIssueRows = flakyNames.length > 0
-      ? await db
+    const scenarioIssueRows: Array<{ scenarioName: string | null; rule: string }> = []
+    for (const batch of chunked(flakyNames)) {
+      const batchRows = await db
         .select({
           scenarioName: issues.scenarioName,
           rule: issues.rule
         })
         .from(issues)
-        .innerJoin(runs, eq(issues.runId, runs.id))
         .where(and(
-          eq(runs.projectId, project.id),
-          inArray(issues.scenarioName, flakyNames),
+          inArray(issues.runId, recentRunIds(project.id)),
+          inArray(issues.scenarioName, batch),
           inArray(issues.rule, RETRY_RULES)
         ))
-      : []
+      scenarioIssueRows.push(...batchRows)
+    }
 
     const hintsByScenario = new Map<string, Set<string>>()
     for (const row of scenarioIssueRows) {
@@ -786,7 +781,7 @@ export async function runsRoutes(app: FastifyInstance) {
     const rows = await db
       .select({ id: runs.id, createdAt: runs.createdAt, score: runs.score, healthScore: runs.healthScore })
       .from(runs)
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runs.id, recentRunIds(project.id)))
       .orderBy(runs.createdAt)
 
     return {
@@ -847,13 +842,14 @@ export async function runsRoutes(app: FastifyInstance) {
 
     try {
       const webhookRes = await postWebhook(digestWebhookUrl, body)
+      await webhookRes.body?.cancel().catch(() => {})
       if (!webhookRes.ok) {
         reply.code(502)
         return { error: `Slack rejected: ${webhookRes.status}` }
       }
     } catch (err) {
       reply.code(502)
-      return { error: `Slack delivery failed: ${err instanceof Error ? err.message : String(err)}` }
+      return { error: `Slack delivery failed: ${sanitizeError(err, [digestWebhookUrl])}` }
     }
 
     return { delivered: true, preview: lines.join('\n') }
@@ -980,27 +976,12 @@ export async function runsRoutes(app: FastifyInstance) {
       return { slower: [], faster: [], previousRunId: null, note: 'no scenario results in this run' }
     }
 
-    const prevRuns = await db
-      .select({ id: runs.id })
-      .from(runs)
-      .where(and(eq(runs.projectId, run.projectId), lt(runs.createdAt, run.createdAt)))
-      .orderBy(desc(runs.createdAt))
-      .limit(10)
-
-    let previousRunId: string | null = null
-    let prevScenarios: typeof current = []
-    for (const pr of prevRuns) {
-      const rows = await db.select().from(scenarioRuns).where(eq(scenarioRuns.runId, pr.id))
-      if (rows.length > 0) {
-        previousRunId = pr.id
-        prevScenarios = rows
-        break
-      }
-    }
-
-    if (!previousRunId) {
+    const prev = await findPreviousScenarios(run.projectId, run.createdAt)
+    if (!prev) {
       return { slower: [], faster: [], previousRunId: null, note: 'no previous run with scenarios' }
     }
+    const previousRunId = prev.runId
+    const prevScenarios = prev.scenarios
 
     const DELTA_PERCENT_THRESHOLD = 30
     const DELTA_ABS_MS_THRESHOLD = 250
@@ -1053,28 +1034,20 @@ export async function runsRoutes(app: FastifyInstance) {
     const parsed = coverageTargetsSchema.safeParse(req.body)
     if (!parsed.success) { reply.code(400); return { error: 'invalid payload', details: parsed.error.flatten() } }
 
-    const project = await db.transaction(async (tx) => {
-      const existing = await tx.select().from(projects).where(eq(projects.slug, slug))
-      if (existing.length > 0) return existing[0]
-      const [created] = await tx.insert(projects).values({ slug, name: slug }).returning()
-      return created
-    })
+    const project = await upsertProjectBySlug(slug)
 
-    const existing = await db
-      .select({ verb: coverageTargets.verb, path: coverageTargets.path })
-      .from(coverageTargets)
-      .where(eq(coverageTargets.projectId, project.id))
-    const existingKeys = new Set(existing.map(e => `${e.verb} ${e.path}`))
-
-    // one entry per verb and path, also within this upload
-    const toInsert = parsed.data.targets.filter(t => {
+    // Deduplicate within this upload before atomic ON CONFLICT DO NOTHING inserts
+    const seen = new Set<string>()
+    const deduped = parsed.data.targets.filter(t => {
       const key = `${t.verb.toUpperCase()} ${t.path}`
-      if (existingKeys.has(key)) return false
-      existingKeys.add(key)
+      if (seen.has(key)) return false
+      seen.add(key)
       return true
     })
-    for (const batch of chunked(toInsert)) {
-      await db.insert(coverageTargets).values(batch.map(t => ({
+
+    let inserted = 0
+    for (const batch of chunked(deduped)) {
+      const rows = await db.insert(coverageTargets).values(batch.map(t => ({
         projectId: project.id,
         verb: t.verb.toUpperCase(),
         path: t.path,
@@ -1082,12 +1055,18 @@ export async function runsRoutes(app: FastifyInstance) {
         summary: t.summary,
         domain: t.domain,
         source: parsed.data.source ?? 'manual'
-      })))
+      }))).onConflictDoNothing({
+        target: [coverageTargets.projectId, coverageTargets.verb, coverageTargets.path]
+      }).returning({ id: coverageTargets.id })
+      inserted += rows.length
     }
 
-    const total = existing.length + toInsert.length
+    const [{ total }] = await db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(coverageTargets)
+      .where(eq(coverageTargets.projectId, project.id))
     reply.code(201)
-    return { inserted: toInsert.length, total }
+    return { inserted, total }
   })
 
   app.get('/api/projects/:slug/coverage-history', async (req, reply) => {
@@ -1219,8 +1198,7 @@ export async function runsRoutes(app: FastifyInstance) {
         path: runEndpoints.path
       })
       .from(runEndpoints)
-      .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-      .where(eq(runs.projectId, project.id))
+      .where(inArray(runEndpoints.runId, recentRunIds(project.id)))
 
     const targetIndex = indexTargets(targets)
     const hit = targetIndex.covered(coveredRows)
@@ -1296,11 +1274,11 @@ export async function runsRoutes(app: FastifyInstance) {
 
     const fingerprints = Array.from(new Set(rows.map(r => r.fingerprint).filter((v): v is string => !!v)))
     const projectIgnoreSet = new Set<string>()
-    if (fingerprints.length > 0) {
+    for (const batch of chunked(fingerprints)) {
       const ignoreRows = await db
         .select({ fingerprint: ignores.fingerprint })
         .from(ignores)
-        .where(and(eq(ignores.projectId, run.projectId), inArray(ignores.fingerprint, fingerprints)))
+        .where(and(eq(ignores.projectId, run.projectId), inArray(ignores.fingerprint, batch)))
       for (const ig of ignoreRows) projectIgnoreSet.add(ig.fingerprint)
     }
 
@@ -1366,25 +1344,29 @@ export async function runsRoutes(app: FastifyInstance) {
     const parsed = addIgnoreSchema.safeParse(req.body)
     if (!parsed.success) { reply.code(400); return { error: 'invalid payload', details: parsed.error.flatten() } }
 
-    const existing = await db
-      .select()
-      .from(ignores)
-      .where(and(eq(ignores.projectId, project.id), eq(ignores.fingerprint, parsed.data.fingerprint)))
-    if (existing.length > 0) {
-      return { ignore: existing[0], created: false }
+    const [inserted] = await db
+      .insert(ignores)
+      .values({
+        projectId: project.id,
+        fingerprint: parsed.data.fingerprint,
+        rule: parsed.data.rule,
+        file: parsed.data.file,
+        line: parsed.data.line,
+        reason: parsed.data.reason
+      })
+      .onConflictDoNothing({ target: [ignores.projectId, ignores.fingerprint] })
+      .returning()
+
+    if (!inserted) {
+      const [existing] = await db
+        .select()
+        .from(ignores)
+        .where(and(eq(ignores.projectId, project.id), eq(ignores.fingerprint, parsed.data.fingerprint)))
+      return { ignore: existing, created: false }
     }
 
-    const [row] = await db.insert(ignores).values({
-      projectId: project.id,
-      fingerprint: parsed.data.fingerprint,
-      rule: parsed.data.rule,
-      file: parsed.data.file,
-      line: parsed.data.line,
-      reason: parsed.data.reason
-    }).returning()
-
     reply.code(201)
-    return { ignore: row, created: true }
+    return { ignore: inserted, created: true }
   })
 
   app.delete('/api/projects/:slug/ignores/:fingerprint', async (req, reply) => {

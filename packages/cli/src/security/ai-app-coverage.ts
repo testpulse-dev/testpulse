@@ -56,7 +56,10 @@ async function collectTestFiles(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { recursive: true })
   return entries
     .filter((e): e is string => typeof e === 'string')
-    .filter(e => TEST_FILE.test(e) && !SKIP_DIR.test(e))
+    .filter(e => {
+      const norm = e.replace(/\\/g, '/')
+      return TEST_FILE.test(norm) && !SKIP_DIR.test(norm)
+    })
     .map(e => path.join(dir, e))
 }
 

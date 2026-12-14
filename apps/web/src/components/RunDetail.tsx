@@ -11,11 +11,7 @@ import {
   type TimingChangesReport
 } from '../api.js'
 
-function formatMs(ms: number): string {
-  if (ms < 1000) return `${ms}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
-}
+import { formatMs } from '../format.js'
 import { RuleBreakdown } from './RuleBreakdown.js'
 import { DomainBreakdown } from './DomainBreakdown.js'
 import { ConfirmIgnoreModal } from './ConfirmIgnoreModal.js'

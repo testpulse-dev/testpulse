@@ -8,6 +8,7 @@ export interface JavaMethod {
   name: string
   annotations: string[]      // e.g. ['Test', 'Given']
   annotationText: string     // raw annotation block (strings blanked), for `expected = ...` checks
+  rawAnnotationText: string  // annotation block with comments blanked and strings kept
   line: number               // line of the first annotation
   bodyLine: number
   body: string               // masked body, without the outer braces
@@ -118,6 +119,7 @@ export function parseJava(source: string): JavaFile {
           name: sig[1],
           annotations: [...annotationText.matchAll(/@([\w.]{1,200})/g)].map(a => a[1].split('.').pop() as string),
           annotationText,
+          rawAnnotationText: noComments.slice(at, i),
           line: lineAt(at),
           bodyLine: lineAt(SIGNATURE.lastIndex),
           body
@@ -135,7 +137,7 @@ export function parseJava(source: string): JavaFile {
     const name = pm[1] ?? pm[2]
     if (!name || NOT_A_METHOD.has(name)) { PLAIN_METHOD.lastIndex = pm.index + 1; continue }
     const body = bodyOf(PLAIN_METHOD.lastIndex)
-    if (body !== null) allMethods.push({ name, annotations: [], annotationText: '', line: lineAt(pm.index), bodyLine: lineAt(PLAIN_METHOD.lastIndex), body })
+    if (body !== null) allMethods.push({ name, annotations: [], annotationText: '', rawAnnotationText: '', line: lineAt(pm.index), bodyLine: lineAt(PLAIN_METHOD.lastIndex), body })
   }
 
   const cls = /\b(?:class|enum)\s{1,200}(\w{1,200})/.exec(masked)

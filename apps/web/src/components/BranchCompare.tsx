@@ -5,6 +5,7 @@ import {
   type BranchComparison,
   type BranchSummary
 } from '../api.js'
+import { computeHealthDelta, formatMs } from '../format.js'
 
 function formatDelta(delta: number, suffix = ''): string {
   if (delta === 0) return `0${suffix}`
@@ -92,7 +93,7 @@ export function BranchCompare({ project }: { project: string }) {
 
 function ComparisonView({ report }: { report: BranchComparison }) {
   const scoreDelta = report.compare.score - report.base.score
-  const healthDelta = (report.compare.healthScore ?? 0) - (report.base.healthScore ?? 0)
+  const healthDelta = computeHealthDelta(report.base.healthScore, report.compare.healthScore)
   const criticalsDelta = report.compare.criticals - report.base.criticals
   const coverageDelta = report.compare.coveragePercent !== null && report.base.coveragePercent !== null
     ? report.compare.coveragePercent - report.base.coveragePercent
@@ -150,8 +151,8 @@ function ComparisonView({ report }: { report: BranchComparison }) {
         <div style={{ marginTop: 16 }}>
           <div className="muted small"><strong>Timing changes</strong></div>
           <ul className="digest-list">
-            {sc.slower.slice(0, 5).map((t, i) => <li key={`s${i}`}>🐢 {t.name} — <span className="score low">+{t.deltaMs}ms</span></li>)}
-            {sc.faster.slice(0, 5).map((t, i) => <li key={`f${i}`}>🐇 {t.name} — <span className="score high">{t.deltaMs}ms</span></li>)}
+            {sc.slower.slice(0, 5).map((t, i) => <li key={`s${i}`}>🐢 {t.name} — <span className="score low">+{formatMs(t.deltaMs)}</span></li>)}
+            {sc.faster.slice(0, 5).map((t, i) => <li key={`f${i}`}>🐇 {t.name} — <span className="score high">{formatMs(t.deltaMs)}</span></li>)}
           </ul>
         </div>
       )}

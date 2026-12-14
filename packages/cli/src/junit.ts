@@ -1,6 +1,10 @@
-import { readFile, readdir, stat } from 'fs/promises'
+import { lstat, readFile, readdir } from 'fs/promises'
 import path from 'path'
 import { XMLParser } from 'fast-xml-parser'
+import { compileGlob, globSearchRoot, toPosixPath } from './utils/glob.js'
+
+const MAX_FILE_BYTES = 10 * 1024 * 1024
+const SKIP_DIRS = new Set(['.git', 'node_modules'])
 
 export interface ScenarioResult {
   suite: string
@@ -44,28 +48,17 @@ async function* walk(dir: string): AsyncGenerator<string> {
   let entries: string[]
   try { entries = await readdir(dir) } catch { return }
   for (const entry of entries) {
+    if (SKIP_DIRS.has(entry)) continue
     const full = path.join(dir, entry)
     let s
-    try { s = await stat(full) } catch { continue }
+    try { s = await lstat(full) } catch { continue }
+    if (s.isSymbolicLink()) continue
     if (s.isDirectory()) {
       yield* walk(full)
-    } else {
+    } else if (s.isFile() && s.size <= MAX_FILE_BYTES) {
       yield full
     }
   }
-}
-
-function matchesGlob(filePath: string, glob: string): boolean {
-  if (glob.includes('*') || glob.includes('?')) {
-    const escaped = glob
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*\*/g, '__DS__')
-      .replace(/\*/g, '[^/]*')
-      .replace(/__DS__/g, '.*')
-      .replace(/\?/g, '[^/]')
-    return new RegExp(`${escaped}$`).test(filePath)
-  }
-  return filePath === glob || filePath.endsWith(glob)
 }
 
 export async function findJunitFiles(rootDir: string, pattern: string): Promise<string[]> {
@@ -73,8 +66,9 @@ export async function findJunitFiles(rootDir: string, pattern: string): Promise<
   const isGlob = pattern.includes('*') || pattern.includes('?')
   if (!isGlob) {
     try {
-      const s = await stat(absolutePattern)
-      if (s.isFile()) return [absolutePattern]
+      const s = await lstat(absolutePattern)
+      if (s.isSymbolicLink()) return []
+      if (s.isFile()) return s.size <= MAX_FILE_BYTES ? [absolutePattern] : []
       if (s.isDirectory()) {
         const files: string[] = []
         for await (const f of walk(absolutePattern)) {
@@ -86,12 +80,11 @@ export async function findJunitFiles(rootDir: string, pattern: string): Promise<
       return []
     }
   }
-  const searchRoot = absolutePattern.includes('**')
-    ? absolutePattern.split('**')[0].replace(/\/$/, '')
-    : path.dirname(absolutePattern)
+  const searchRoot = globSearchRoot(absolutePattern)
+  const match = compileGlob(toPosixPath(absolutePattern))
   const files: string[] = []
   for await (const f of walk(searchRoot)) {
-    if (matchesGlob(f, absolutePattern)) files.push(f)
+    if (match(toPosixPath(f))) files.push(f)
   }
   return files
 }
@@ -146,20 +139,38 @@ function collectFromSuite(suite: RawTestSuite, parentName: string | undefined, o
 }
 
 export async function parseJunitFile(filePath: string): Promise<ScenarioResult[]> {
+  try {
+    const s = await lstat(filePath)
+    if (s.isSymbolicLink() || !s.isFile() || s.size > MAX_FILE_BYTES) return []
+  } catch { return [] }
   const xml = await readFile(filePath, 'utf-8')
   let parsed: Record<string, unknown>
   try { parsed = parser.parse(xml) } catch { return [] }
   const out: ScenarioResult[] = []
 
-  const root = parsed.testsuites ?? parsed.testsuite
-  if (!root) return out
-
-  if ((root as Record<string, unknown>).testsuite !== undefined) {
-    for (const s of asArray((root as RawTestSuite).testsuite)) {
+  if (parsed.testsuites !== undefined) {
+    for (const wrapper of asArray(parsed.testsuites as RawTestSuite | RawTestSuite[])) {
+      if (!wrapper || typeof wrapper !== 'object') continue
+      for (const tc of asArray(wrapper.testcase)) {
+        const failure = failureBlock(tc)
+        out.push({
+          suite: wrapper['@_name'] ?? 'unknown',
+          name: tc['@_name'] ?? '(unnamed)',
+          classname: tc['@_classname'] ?? null,
+          status: parseStatus(tc),
+          durationMs: parseDuration(tc['@_time']),
+          failureMessage: failure.message,
+          failureDetail: failure.detail
+        })
+      }
+      for (const s of asArray(wrapper.testsuite)) {
+        collectFromSuite(s, wrapper['@_name'], out)
+      }
+    }
+  } else if (parsed.testsuite !== undefined) {
+    for (const s of asArray(parsed.testsuite as RawTestSuite | RawTestSuite[])) {
       collectFromSuite(s, undefined, out)
     }
-  } else {
-    collectFromSuite(root as RawTestSuite, undefined, out)
   }
   return out
 }

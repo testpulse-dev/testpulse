@@ -34,11 +34,12 @@ export class FailureLimiter {
     return b
   }
 
-  /** Seconds until the caller may retry, or 0 when allowed. */
+  /** Seconds until the caller may retry, or 0 when allowed. Read-only: never allocates buckets for unseen IPs. */
   retryAfter(ip: string): number {
-    this.guardMemory()
     const t = this.now()
-    const until = Math.max(this.bucket(`ip:${ip}`).lockedUntil, this.bucket('global').lockedUntil)
+    const ipBucket = this.buckets.get(`ip:${ip}`)
+    const globalBucket = this.buckets.get('global')
+    const until = Math.max(ipBucket?.lockedUntil ?? 0, globalBucket?.lockedUntil ?? 0)
     return until > t ? Math.ceil((until - t) / 1000) : 0
   }
 
@@ -72,3 +73,5 @@ export class FailureLimiter {
 }
 
 export const loginLimiter = new FailureLimiter()
+/** Separate limiter for authenticated MFA management routes so failed attempts cannot trip the public login global lock. */
+export const mfaLimiter = new FailureLimiter()

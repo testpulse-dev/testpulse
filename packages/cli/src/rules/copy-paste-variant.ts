@@ -43,10 +43,10 @@ export function copyPasteVariant(testCases: PlaywrightTestCase[], filePath: stri
     issues.push({
       rule: 'copy-paste-variant',
       severity: 'warning',
-      message: `${group.length} tests in ${fileName} differ only in data values (${names}…) — refactor to test.each`,
+      message: `${group.length} tests in ${fileName} differ only in data values (${names}…) — consolidate with a for (const ... of ...) loop`,
       line: first.line,
       category: 'ai-slop',
-      suggestion: `Use test.each([...])('${normalizeName(first.name)}', async ({ page }) => { … }) to consolidate variants`
+      suggestion: `Use for (const item of [...]) { test(\`${normalizeName(first.name)}\`, async ({ page }) => { … }) } to consolidate variants`
     })
   }
 

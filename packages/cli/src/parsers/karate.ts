@@ -58,13 +58,19 @@ export function parseFeature(source: string): KarateFeature {
     const raw = lines[i]
     const trimmed = raw.trim()
 
-    if (trimmed.includes('"""')) {
-      inDocstring = !inDocstring
+    if (inDocstring) {
+      if (trimmed.startsWith('"""') || (trimmed.split('"""').length - 1) % 2 === 1) {
+        inDocstring = false
+      }
       continue
     }
-    if (inDocstring) continue
 
     if (!trimmed || trimmed.startsWith('#')) continue
+
+    if (trimmed.startsWith('"""')) {
+      if ((trimmed.split('"""').length - 1) % 2 === 1) inDocstring = true
+      continue
+    }
 
     if (trimmed.startsWith('@')) {
       pendingTags.push(...trimmed.split(/\s+/).filter(t => t.startsWith('@')))
@@ -106,6 +112,10 @@ export function parseFeature(source: string): KarateFeature {
         current.steps.push({ keyword: stepMatch[1], text: stepMatch[2], line: i + 1 })
       }
     }
+
+    if (trimmed.includes('"""') && (trimmed.split('"""').length - 1) % 2 === 1) {
+      inDocstring = true
+    }
   }
 
   return feature
@@ -117,7 +127,7 @@ export function isIgnored(scenario: KarateScenario, feature: KarateFeature): boo
 
 export function parseKarate(source: string, filePath: string, ctx?: KarateProjectContext): Issue[] {
   const flavour = detectGherkinFlavour(source)
-  const feature = parseFeature(source)
+  const feature = ctx?.getFeature?.(filePath) ?? parseFeature(source)
   const issues: Issue[] = []
 
   for (const scenario of feature.scenarios) {

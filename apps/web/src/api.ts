@@ -180,9 +180,12 @@ export async function runGapAnalysis(projectSlug: string, opts: GapAnalyzeOption
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(opts)
   })
-  const data = await res.json() as GapAnalyzeResult
-  if (!res.ok && !data.error) throw new Error(`API ${res.status}`)
-  return data
+  const data = await res.json().catch(() => ({})) as Partial<GapAnalyzeResult>
+  if (!res.ok) {
+    if (data.error) return { analysed: 0, generated: 0, cached: 0, total: 0, ...data }
+    throw new Error(`API ${res.status}`)
+  }
+  return data as GapAnalyzeResult
 }
 
 export interface CoverageTrendPoint {
@@ -381,9 +384,9 @@ export interface BranchComparison {
 
 export async function fetchBranchComparison(projectSlug: string, base: string, compare: string): Promise<BranchComparison> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/branch-comparison?base=${encodeURIComponent(base)}&compare=${encodeURIComponent(compare)}`)
-  const data = await res.json() as BranchComparison
+  const data = await res.json().catch(() => ({})) as Partial<BranchComparison>
   if (!res.ok && !data.error) throw new Error(`API ${res.status}`)
-  return data
+  return data as BranchComparison
 }
 
 export interface ProjectDoc {
@@ -435,7 +438,7 @@ export async function sendDigestToSlack(projectSlug: string, days = 7): Promise<
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ days })
   })
-  const data = await res.json() as { delivered?: boolean; preview?: string; error?: string }
+  const data = await res.json().catch(() => ({})) as { delivered?: boolean; preview?: string; error?: string }
   if (!res.ok && !data.error) throw new Error(`API ${res.status}`)
   return { delivered: data.delivered ?? false, preview: data.preview, error: data.error }
 }

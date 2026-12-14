@@ -1,7 +1,10 @@
-import { readFile, readdir, stat } from 'fs/promises'
+import { lstat, readFile, readdir } from 'fs/promises'
 import path from 'path'
-import mammoth from 'mammoth'
+import { compileGlob, globSearchRoot, toPosixPath } from './utils/glob.js'
 import { redactSecrets } from './utils/redact.js'
+
+const MAX_DOC_BYTES = 10 * 1024 * 1024
+const SKIP_DOC_DIRS = new Set(['.git', 'node_modules'])
 
 export interface DocChunk {
   index: number
@@ -73,7 +76,9 @@ async function parseTxt(filePath: string): Promise<string> {
 }
 
 async function parseDocx(filePath: string): Promise<string> {
-  const result = await mammoth.extractRawText({ path: filePath })
+  const mod = await import('mammoth')
+  const extractRawText = mod.extractRawText ?? mod.default?.extractRawText
+  const result = await extractRawText({ path: filePath })
   return result.value
 }
 
@@ -100,32 +105,44 @@ export async function parseDocFile(filePath: string): Promise<ParsedDoc> {
   }
 }
 
+async function* walkDocs(dir: string): AsyncGenerator<string> {
+  let entries: string[]
+  try { entries = await readdir(dir) } catch { return }
+  for (const entry of entries) {
+    if (SKIP_DOC_DIRS.has(entry)) continue
+    const full = path.join(dir, entry)
+    let s
+    try { s = await lstat(full) } catch { continue }
+    if (s.isSymbolicLink()) continue
+    if (s.isDirectory()) {
+      yield* walkDocs(full)
+    } else if (s.isFile() && s.size <= MAX_DOC_BYTES && /\.(txt|md|markdown|docx)$/i.test(entry)) {
+      yield full
+    }
+  }
+}
+
 export async function findDocFiles(rootDir: string, pattern: string): Promise<string[]> {
   const abs = path.isAbsolute(pattern) ? pattern : path.join(rootDir, pattern)
-  try {
-    const s = await stat(abs)
-    if (s.isFile()) return [abs]
-    if (s.isDirectory()) {
-      const entries = await readdir(abs, { recursive: true })
-      return entries
-        .filter((e): e is string => typeof e === 'string' && /\.(txt|md|markdown|docx)$/i.test(e))
-        .map(e => path.join(abs, e))
-    }
-  } catch { /* glob fallback below */ }
+  const isGlob = pattern.includes('*') || pattern.includes('?')
+  if (!isGlob) {
+    try {
+      const s = await lstat(abs)
+      if (s.isSymbolicLink()) return []
+      if (s.isFile()) return s.size <= MAX_DOC_BYTES ? [abs] : []
+      if (s.isDirectory()) {
+        const files: string[] = []
+        for await (const f of walkDocs(abs)) files.push(f)
+        return files
+      }
+    } catch { return [] }
+  }
 
-  const searchRoot = abs.includes('**') ? abs.split('**')[0].replace(/\/$/, '') : path.dirname(abs)
-  const entries = await readdir(searchRoot, { recursive: true })
-  return entries
-    .filter((e): e is string => {
-      if (typeof e !== 'string') return false
-      const full = path.join(searchRoot, e)
-      if (!/\.(txt|md|markdown|docx)$/i.test(full)) return false
-      const re = new RegExp(
-        abs.replace(/[.+^${}()|[\]\\]/g, '\\$&')
-          .replace(/\*\*/g, '.*')
-          .replace(/\*/g, '[^/]*') + '$'
-      )
-      return re.test(full)
-    })
-    .map(e => path.join(searchRoot, e))
+  const searchRoot = globSearchRoot(abs)
+  const match = compileGlob(toPosixPath(abs))
+  const files: string[] = []
+  for await (const full of walkDocs(searchRoot)) {
+    if (match(toPosixPath(full))) files.push(full)
+  }
+  return files
 }

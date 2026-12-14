@@ -9,7 +9,6 @@
     "check": "pnpm run typecheck && pnpm run test && node scripts/check-package.mjs && node scripts/gen-rules-doc.mjs"
   },
   "devDependencies": {
-    "turbo": "^2.11.13",
     "typescript": "^5.9.3"
   },
   "engines": {

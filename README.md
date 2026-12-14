@@ -62,17 +62,22 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
 - **Security hygiene in test code.** Hardcoded secrets, disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
 - **Tests of AI apps and MCP servers.** OWASP LLM test coverage (`ai-coverage`) and an audit of an MCP server's tool descriptions (`audit-mcp`).
 
-The full list is in [docs/RULES.md](docs/RULES.md) (51 rules, generated from the code).
+The full list is in [docs/RULES.md](docs/RULES.md) (54 rules, generated from the code).
 
 ## In CI
 
 ```yaml
-- uses: actions/checkout@v4
-  with: { fetch-depth: 0 }
-- uses: barurb1996/testpulse@v0.4.1
-  with:
-    path: ./e2e
-    min-score: 60
+permissions:
+  contents: read
+  pull-requests: write # needed for PR summary comments (or set comment-on-pr: false)
+
+steps:
+  - uses: actions/checkout@v4
+    with: { fetch-depth: 0 }
+  - uses: barurb1996/testpulse@v0.4.2
+    with:
+      path: ./e2e
+      min-score: 60
 ```
 
 Add `upload-sarif: true` to get findings as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report

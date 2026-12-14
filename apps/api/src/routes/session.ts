@@ -10,15 +10,17 @@ function bearer(header: string | undefined): string | null {
 
 /** Public endpoints: login, session probe, logout. Everything else goes through the auth gate. */
 export async function sessionRoutes(app: FastifyInstance) {
-  app.get('/api/admin/session', async (req) => {
+  app.get('/api/admin/session', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
     const token = bearer(req.headers.authorization)
     return {
       configured: Boolean(process.env.ADMIN_PASSWORD),
-      authenticated: token !== null && sessions.isSessionToken(token) && sessions.validate(token)
+      authenticated: token !== null && sessions.isSessionToken(token) && sessions.validate(token, { touch: false })
     }
   })
 
   app.post('/api/admin/login', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
+    reply.header('cache-control', 'no-store')
     const adminPw = process.env.ADMIN_PASSWORD
     if (!adminPw) { reply.code(503); return { error: 'ADMIN_PASSWORD is not configured on this server' } }
 

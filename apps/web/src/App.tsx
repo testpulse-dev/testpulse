@@ -58,25 +58,54 @@ export function App() {
   const authed = session?.authenticated === true
   const [healthTrend, setHealthTrend] = useState<HealthTrendPoint[]>([])
 
+  const clearDashboardState = useCallback(() => {
+    setRuns([])
+    setRunsError(null)
+    setRunsLoading(false)
+    setSelectedId(null)
+    setDetail(null)
+    setDetailLoading(false)
+    setIgnores([])
+    setHealth(null)
+    setHealthTrend([])
+  }, [])
+
   useEffect(() => {
     checkSession().then(setSession)
-    const onExpired = () => setSession(s => (s ? { ...s, authenticated: false } : s))
+    const onExpired = () => {
+      setSession(s => (s ? { ...s, authenticated: false } : s))
+      setProjects([])
+      setProject('')
+      clearDashboardState()
+    }
     window.addEventListener(AUTH_EXPIRED_EVENT, onExpired)
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
-  }, [])
+  }, [clearDashboardState])
 
   const loadProjects = useCallback(async () => {
     try {
       const list = await fetchProjects()
       setProjects(list)
       setProjectsError(null)
-      if (list.length > 0) setProject(current => current || list[0].slug)
+      setProject(current => {
+        if (list.length === 0) return ''
+        if (!current || !list.some(p => p.slug === current)) return list[0].slug
+        return current
+      })
     } catch (e) {
       setProjectsError(String(e))
     }
   }, [])
 
-  useEffect(() => { if (authed) loadProjects() }, [authed, loadProjects])
+  useEffect(() => {
+    if (authed) {
+      void loadProjects()
+    } else {
+      setProjects([])
+      setProject('')
+      clearDashboardState()
+    }
+  }, [authed, loadProjects, clearDashboardState])
 
   const loadIgnores = useCallback(async () => {
     if (!project) return
@@ -87,7 +116,10 @@ export function App() {
   }, [project])
 
   useEffect(() => {
-    if (!project || !authed) return
+    if (!project || !authed) {
+      clearDashboardState()
+      return
+    }
     let cancelled = false
     setRunsLoading(true)
     setRunsError(null)
@@ -109,7 +141,7 @@ export function App() {
       .catch(e => { if (!cancelled) setRunsError(String(e)) })
       .finally(() => { if (!cancelled) setRunsLoading(false) })
     return () => { cancelled = true }
-  }, [project, authed])
+  }, [project, authed, clearDashboardState])
 
   useEffect(() => {
     if (!selectedId) { setDetail(null); return }
@@ -174,7 +206,7 @@ export function App() {
           onKeyDown={e => { if (e.key === 'Enter') setProject(projectDraft.trim()) }}
           onBlur={() => setProject(projectDraft.trim())}
         />
-        <button className="ghost" onClick={async () => { await logout(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
+        <button className="ghost" onClick={async () => { await logout(); setProjects([]); setProject(''); clearDashboardState(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
       </header>
 
       {view === 'about' && (

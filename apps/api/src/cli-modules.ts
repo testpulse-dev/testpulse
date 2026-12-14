@@ -16,6 +16,8 @@ export interface CliEngine {
     files: string[]
     results: Array<{ suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }>
   }>
+  findJunitFiles: (root: string, glob: string) => Promise<string[]>
+  parseJunitFile: (filePath: string) => Promise<Array<{ suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }>>
 }
 
 const spec = (file: string) => `testpulse/dist/${file}.js`
@@ -23,7 +25,15 @@ const spec = (file: string) => `testpulse/dist/${file}.js`
 export async function loadCli(): Promise<CliEngine> {
   try {
     const [a, c, j, r, s] = await Promise.all(['analyzer', 'codebase', 'junit', 'utils/redact', 'scoring'].map(m => import(spec(m))))
-    return { analyzeDirectory: a.analyzeDirectory, scanCodebase: c.scanCodebase, loadJunitResults: j.loadJunitResults, redactSecrets: r.redactSecrets, computeScore: s.computeScore }
+    return {
+      analyzeDirectory: a.analyzeDirectory,
+      scanCodebase: c.scanCodebase,
+      loadJunitResults: j.loadJunitResults,
+      findJunitFiles: j.findJunitFiles,
+      parseJunitFile: j.parseJunitFile,
+      redactSecrets: r.redactSecrets,
+      computeScore: s.computeScore
+    }
   } catch (err) {
     throw new Error(`CLI engine is not available (build it with "pnpm --filter testpulse run build"): ${err instanceof Error ? err.message : err}`)
   }

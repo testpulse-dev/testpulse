@@ -1,7 +1,17 @@
+import { readFileSync } from 'fs'
 import path from 'path'
 import type { ScoreResult } from '../scoring.js'
 import type { AnalysisResult, IssueSeverity } from '../types.js'
 import { RULE_REGISTRY } from '../rule-registry.js'
+
+const DEFAULT_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: string }
+    return pkg.version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
 
 const LEVEL: Record<IssueSeverity, 'error' | 'warning' | 'note'> = {
   critical: 'error',
@@ -9,19 +19,27 @@ const LEVEL: Record<IssueSeverity, 'error' | 'warning' | 'note'> = {
   info: 'note'
 }
 
-export function toSarif(results: AnalysisResult[], rootDir: string, version = '0.2.0') {
+function toSarifUri(rootDir: string, file: string): string {
+  return path.relative(rootDir, file)
+    .replace(/\\/g, '/')
+    .split('/')
+    .map(seg => encodeURIComponent(seg))
+    .join('/')
+}
+
+export function toSarif(results: AnalysisResult[], rootDir: string, version = DEFAULT_VERSION) {
   const usedRules = new Set<string>()
   const sarifResults = results.flatMap(r =>
     r.issues.map(issue => {
       usedRules.add(issue.rule)
-      const rel = path.relative(rootDir, r.file).replace(/\\/g, '/')
+      const uri = toSarifUri(rootDir, r.file)
       return {
         ruleId: issue.rule,
         level: LEVEL[issue.severity],
         message: { text: issue.suggestion ? `${issue.message} — ${issue.suggestion}` : issue.message },
         locations: [{
           physicalLocation: {
-            artifactLocation: { uri: rel },
+            artifactLocation: { uri },
             region: { startLine: Math.max(1, issue.line) }
           }
         }],

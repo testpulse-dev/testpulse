@@ -1,6 +1,7 @@
 import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
+import { getTestCallback } from '../parsers/playwright-model.js'
 
 /** Root identifier of a call/member chain: expect.poll(...).toBe -> "expect". */
 function rootName(node: TSESTree.Node): string | null {
@@ -63,12 +64,8 @@ export function noAssertion(node: TSESTree.Node): Issue[] {
     !['test', 'it'].includes(node.callee.name)
   ) return []
 
-  const callback = node.arguments[1]
-  if (
-    !callback ||
-    (callback.type !== 'ArrowFunctionExpression' && callback.type !== 'FunctionExpression') ||
-    callback.body.type !== 'BlockStatement'
-  ) return []
+  const callback = getTestCallback(node)
+  if (!callback) return []
 
   if (!hasAssertionCall(callback.body)) {
     const name = node.arguments[0]

@@ -1,8 +1,8 @@
 # Rule reference
 
-_Generated from `packages/cli/src/rule-registry.ts` (51 rules). Do not edit by hand: run `node scripts/gen-rules-doc.mjs`._
+_Generated from `packages/cli/src/rule-registry.ts` (54 rules). Do not edit by hand: run `node scripts/gen-rules-doc.mjs`._
 
-Severity scoring: critical −10, warning −3, info −3 from a baseline of 100 (floor 0). A critical issue makes the CLI exit 1 unless `--no-exit` is passed.
+Severity scoring (v2 density): weights are critical 10, warning 3, info 1 over the number of analysed tests (minimum 10), mapped to a 0–100 score and A–F grade (any critical caps the grade at B and exits 1 unless `--no-exit` is passed). See [docs/CONFIG.md](CONFIG.md) for the exact formula.
 Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) for how they were measured and [docs/CONFIG.md](CONFIG.md) to silence or re-grade one.
 
 ## Test quality ("AI slop")
@@ -10,9 +10,12 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 | Rule | Severity | Frameworks | What it catches |
 | --- | --- | --- | --- |
 | `commented-out-assertion` | ⚠ warning | playwright | expect() commented out — assertion not running |
-| `copy-paste-variant` | ⚠ warning | playwright | Several tests differ only in data values: candidate for test.each |
+| `copy-paste-variant` | ⚠ warning | playwright | Several tests differ only in data values: consolidate with a for (const ... of ...) loop |
 | `cucumber-console-in-step` | ℹ info | cucumber | console.log left in a step definition |
 | `cucumber-empty-step-body` | ✗ critical | cucumber | Step implementation is empty — always passes |
+| `cucumber-java-empty-step-body` | ✗ critical | cucumber | Cucumber Java step method body is empty — silently passes |
+| `cucumber-java-explicit-sleep` | ⚠ warning | cucumber | Thread.sleep / TimeUnit.sleep / helper sleep inside a Cucumber Java step — use explicit waits or retry |
+| `cucumber-java-print-in-step` | ℹ info | cucumber | System.out / System.err print left in a Cucumber Java step |
 | `happy-path-only` | ⚠ warning | playwright | API test file where no asserted call expects a 4xx / unauthorised outcome |
 | `karate-configure-retry-in-scenario` | ⚠ warning | karate | Ad-hoc configure retry/timeout in scenario — move to karate-config.js |
 | `karate-data-variation-duplicate` | ⚠ warning | karate | Same structure, different literals — use Scenario Outline |

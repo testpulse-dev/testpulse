@@ -1,14 +1,14 @@
 import { readdir, readFile, stat } from 'fs/promises'
 import path from 'path'
-import { parsePlaywright } from './parsers/playwright.js'
+import { parsePlaywrightDetailed } from './parsers/playwright.js'
 import { parseKarate } from './parsers/karate.js'
 import { parseCucumberSteps, looksLikeCucumberStepFile } from './parsers/cucumber-steps.js'
 import { parseCucumberJava, looksLikeCucumberJavaStepFile } from './parsers/cucumber-java.js'
 import { parseSeleniumJava, looksLikeSeleniumJava } from './parsers/selenium-java.js'
+import { parseJava } from './parsers/java-model.js'
 import { buildJavaIndex, type JavaProjectIndex } from './parsers/java-project.js'
 import { countTests } from './test-count.js'
 import { buildKarateContext, type KarateProjectContext } from './parsers/karate-project.js'
-import { extractPlaywrightEndpoints } from './parsers/playwright-api.js'
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
 import { fingerprintFor } from './utils/fingerprint.js'
@@ -71,13 +71,60 @@ async function pickFramework(file: string, absolutePath: string): Promise<Framew
   return null
 }
 
-function runParser(framework: Framework, source: string, filePath: string, karateCtx?: KarateProjectContext, javaIndex?: JavaProjectIndex): Issue[] {
-  if (framework === 'playwright') return parsePlaywright(source, filePath)
-  if (framework === 'karate') return parseKarate(source, filePath, karateCtx)
-  if (framework === 'cucumber-ts') return parseCucumberSteps(source, filePath)
-  if (framework === 'cucumber-java') return [...parseCucumberJava(source, filePath), ...parseSeleniumJava(source, filePath, javaIndex)]
-  if (framework === 'selenium-java') return parseSeleniumJava(source, filePath, javaIndex)
-  return []
+interface ParsedFileOutcome {
+  issues: Issue[]
+  endpoints: EndpointCoverage[]
+  testCount: number
+}
+
+function runParser(
+  framework: Framework,
+  source: string,
+  filePath: string,
+  karateCtx?: KarateProjectContext,
+  javaIndex?: JavaProjectIndex
+): ParsedFileOutcome {
+  if (framework === 'playwright') {
+    return parsePlaywrightDetailed(source, filePath)
+  }
+  if (framework === 'karate') {
+    const feature = karateCtx?.getFeature?.(filePath)
+    return {
+      issues: parseKarate(source, filePath, karateCtx),
+      endpoints: [],
+      testCount: countTests('karate', source, { karateFeature: feature })
+    }
+  }
+  if (framework === 'cucumber-ts') {
+    return {
+      issues: parseCucumberSteps(source, filePath),
+      endpoints: [],
+      testCount: 0
+    }
+  }
+  if (framework === 'cucumber-java') {
+    const parsedJava = javaIndex?.getParsed?.(filePath) ?? parseJava(source)
+    const seleniumIssues = parseSeleniumJava(source, filePath, javaIndex, parsedJava)
+    const seleniumSleepLines = new Set(
+      seleniumIssues.filter(i => i.rule === 'selenium-thread-sleep').map(i => i.line)
+    )
+    const cucumberIssues = parseCucumberJava(source, filePath, parsedJava)
+      .filter(i => !(i.rule === 'cucumber-java-explicit-sleep' && seleniumSleepLines.has(i.line)))
+    return {
+      issues: [...cucumberIssues, ...seleniumIssues],
+      endpoints: [],
+      testCount: 0
+    }
+  }
+  if (framework === 'selenium-java') {
+    const parsedJava = javaIndex?.getParsed?.(filePath) ?? parseJava(source)
+    return {
+      issues: parseSeleniumJava(source, filePath, javaIndex, parsedJava),
+      endpoints: [],
+      testCount: countTests('selenium-java', source, { javaFile: parsedJava })
+    }
+  }
+  return { issues: [], endpoints: [], testCount: 0 }
 }
 
 function enrichAndFilter(
@@ -153,11 +200,14 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       // Hostile or generated files (this also runs on cloned third-party repos): skip anything implausibly large.
       if ((await stat(absolutePath)).size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
       const source = await readFile(absolutePath, 'utf-8')
-      if (framework === 'playwright') playwrightEndpoints.push(...extractPlaywrightEndpoints(source, absolutePath))
       let parsed: Issue[] = []
+      let testCount = 0
       let parseError: string | undefined
       try {
-        parsed = runParser(framework, source, absolutePath, karateCtx, javaIndex)
+        const out = runParser(framework, source, absolutePath, karateCtx, javaIndex)
+        parsed = out.issues
+        testCount = out.testCount
+        if (out.endpoints.length > 0) playwrightEndpoints.push(...out.endpoints)
       } catch (err) {
         // the line-based checks below still apply to a file the parser rejects
         parseError = oneLine(err instanceof Error ? err.message : String(err))
@@ -183,7 +233,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         seenFingerprints
       )
       totalSuppressed += suppressedCount
-      results.push({ file: absolutePath, issues: kept, tests: countTests(framework, source), ...(parseError ? { parseError } : {}) })
+      results.push({ file: absolutePath, issues: kept, tests: testCount, ...(parseError ? { parseError } : {}) })
     } catch (err) {
       results.push({ file: absolutePath, issues: [], parseError: oneLine(err instanceof Error ? err.message : String(err)) })
     }

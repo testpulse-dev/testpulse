@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ensureOk } from '../api.js'
 
 interface AdminProject {
@@ -28,12 +28,15 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
   const [tokens, setTokens] = useState<Token[]>([])
   const [newTokenName, setNewTokenName] = useState('ci')
   const [generatedToken, setGeneratedToken] = useState<string | null>(null)
+  const tokensAbortRef = useRef<AbortController | null>(null)
+  const tokensReqIdRef = useRef(0)
 
-  async function request<T>(url: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  async function request<T>(url: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
     const res = await fetch(url, {
       method: init.method,
       headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body)
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: init.signal
     })
     await ensureOk(res)
     return await res.json() as T
@@ -42,7 +45,10 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
   /** Every action reports its own failure; nothing is shown as done unless the server said so. */
   async function attempt(what: string, action: () => Promise<void>) {
     setError(null)
-    try { await action() } catch (e) { setError(`${what} failed: ${e instanceof Error ? e.message : String(e)}`) }
+    try { await action() } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return
+      setError(`${what} failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 
   async function loadProjects() {
@@ -50,31 +56,52 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
   }
 
   async function fetchTokens(slug: string) {
-    setTokens((await request<{ tokens: Token[] }>(`/api/admin/projects/${encodeURIComponent(slug)}/tokens`)).tokens)
+    tokensAbortRef.current?.abort()
+    const controller = new AbortController()
+    tokensAbortRef.current = controller
+    const reqId = ++tokensReqIdRef.current
+    const data = await request<{ tokens: Token[] }>(
+      `/api/admin/projects/${encodeURIComponent(slug)}/tokens`,
+      { signal: controller.signal }
+    )
+    if (reqId !== tokensReqIdRef.current) return
+    setTokens(data.tokens)
   }
 
-  useEffect(() => { attempt('Loading projects', loadProjects) }, [])
+  useEffect(() => {
+    void attempt('Loading projects', loadProjects)
+    return () => { tokensAbortRef.current?.abort() }
+  }, [])
 
   async function createProject() {
     if (!newSlug) return
     setCreating(true)
     setCreatedToken(null)
-    await attempt('Creating the project', async () => {
-      const data = await request<{ token?: string }>('/api/admin/projects', { method: 'POST', body: { slug: newSlug, name: newName || newSlug } })
-      setCreatedToken(data.token ?? null)
-      setNewSlug('')
-      setNewName('')
-      await loadProjects()
-      onProjectsChanged()
-    })
-    setCreating(false)
+    try {
+      await attempt('Creating the project', async () => {
+        const data = await request<{ token?: string }>('/api/admin/projects', { method: 'POST', body: { slug: newSlug, name: newName || newSlug } })
+        setCreatedToken(data.token ?? null)
+        setNewSlug('')
+        setNewName('')
+        await loadProjects()
+        onProjectsChanged()
+      })
+    } finally {
+      setCreating(false)
+    }
   }
 
   async function deleteProject(slug: string) {
     if (!confirm(`Delete project "${slug}" and all its data? This cannot be undone.`)) return
     await attempt('Deleting the project', async () => {
       await request(`/api/admin/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' })
-      if (selectedProject === slug) { setSelectedProject(null); setTokens([]) }
+      if (selectedProject === slug) {
+        tokensAbortRef.current?.abort()
+        tokensReqIdRef.current++
+        setSelectedProject(null)
+        setTokens([])
+        setGeneratedToken(null)
+      }
       await loadProjects()
       onProjectsChanged()
     })

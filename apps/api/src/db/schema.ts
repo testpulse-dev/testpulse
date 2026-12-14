@@ -1,4 +1,5 @@
-import { pgTable, uuid, text, integer, timestamp, jsonb } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
+import { pgTable, uuid, text, integer, timestamp, jsonb, index, uniqueIndex, unique, check } from 'drizzle-orm/pg-core'
 
 export const projects = pgTable('projects', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -26,7 +27,10 @@ export const runs = pgTable('runs', {
   filesScanned: integer('files_scanned').notNull(),
   healthScore: integer('health_score'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  index('runs_project_created_idx').on(t.projectId, t.createdAt.desc()),
+  index('runs_project_branch_created_idx').on(t.projectId, t.branch, t.createdAt.desc())
+])
 
 export const issues = pgTable('issues', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -39,7 +43,9 @@ export const issues = pgTable('issues', {
   fingerprint: text('fingerprint'),
   scenarioName: text('scenario_name'),
   raw: jsonb('raw')
-})
+}, (t) => [
+  index('issues_run_id_idx').on(t.runId)
+])
 
 export const runEndpoints = pgTable('run_endpoints', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -49,7 +55,9 @@ export const runEndpoints = pgTable('run_endpoints', {
   file: text('file'),
   line: integer('line'),
   scenarioName: text('scenario_name')
-})
+}, (t) => [
+  index('run_endpoints_run_id_idx').on(t.runId)
+])
 
 export const scenarioRuns = pgTable('scenario_runs', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -61,7 +69,9 @@ export const scenarioRuns = pgTable('scenario_runs', {
   durationMs: integer('duration_ms'),
   failureMessage: text('failure_message'),
   failureDetail: text('failure_detail')
-})
+}, (t) => [
+  index('scenario_runs_run_id_idx').on(t.runId)
+])
 
 export const coverageTargets = pgTable('coverage_targets', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -73,7 +83,10 @@ export const coverageTargets = pgTable('coverage_targets', {
   domain: text('domain'),
   source: text('source').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  index('coverage_targets_project_id_idx').on(t.projectId),
+  unique('coverage_targets_project_verb_path_uq').on(t.projectId, t.verb, t.path)
+])
 
 export const gapSuggestions = pgTable('gap_suggestions', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -86,7 +99,9 @@ export const gapSuggestions = pgTable('gap_suggestions', {
   endpointHash: text('endpoint_hash').notNull(),
   model: text('model'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  index('gap_suggestions_project_target_idx').on(t.projectId, t.targetId)
+])
 
 export const projectDocs = pgTable('project_docs', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -97,14 +112,19 @@ export const projectDocs = pgTable('project_docs', {
   charCount: integer('char_count').notNull(),
   source: text('source').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  unique('project_docs_project_filename_uq').on(t.projectId, t.filename)
+])
 
 export const adminSettings = pgTable('admin_settings', {
   id: uuid('id').primaryKey().defaultRandom(),
+  singleton: integer('singleton').notNull().default(1).unique(),
   mfaSecret: text('mfa_secret'),
   mfaEnabled: text('mfa_enabled').default('false'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  check('admin_settings_singleton_chk', sql`${t.singleton} = 1`)
+])
 
 export const apiTokens = pgTable('api_tokens', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -113,7 +133,9 @@ export const apiTokens = pgTable('api_tokens', {
   name: text('name').notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  uniqueIndex('api_tokens_token_hash_uidx').on(t.tokenHash)
+])
 
 export const ignores = pgTable('ignores', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -124,7 +146,9 @@ export const ignores = pgTable('ignores', {
   line: integer('line'),
   reason: text('reason'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+}, (t) => [
+  unique('ignores_project_fingerprint_uq').on(t.projectId, t.fingerprint)
+])
 
 export type Project = typeof projects.$inferSelect
 export type Run = typeof runs.$inferSelect

@@ -3,6 +3,7 @@ import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage } from '../types.js'
 import { classifyOutcome } from '../security/classify.js'
 import { isJsxFile } from './jsx.js'
+import { getTestCallback } from './playwright-model.js'
 
 const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head'])
 const REQUEST_NAMES = /^(request|api|apiContext|apiRequest|apiClient|client)$/i
@@ -57,12 +58,16 @@ interface PendingCall {
 const STATUS_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual'])
 
 /** Extract HTTP calls made through Playwright's APIRequestContext, classified by expected outcome. */
-export function extractPlaywrightEndpoints(source: string, filePath: string): EndpointCoverage[] {
+export function extractPlaywrightEndpoints(source: string, filePath: string, preParsedAst?: TSESTree.Program): EndpointCoverage[] {
   let ast: TSESTree.Program
-  try {
-    ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
-  } catch {
-    return []
+  if (preParsedAst) {
+    ast = preParsedAst
+  } else {
+    try {
+      ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
+    } catch {
+      return []
+    }
   }
   const out: EndpointCoverage[] = []
 
@@ -74,12 +79,8 @@ export function extractPlaywrightEndpoints(source: string, filePath: string): En
         !['test', 'it'].includes(node.callee.name)
       ) return
       const nameArg = node.arguments[0]
-      const callback = node.arguments[1]
-      if (
-        !nameArg || nameArg.type !== 'Literal' || typeof nameArg.value !== 'string' ||
-        !callback || (callback.type !== 'ArrowFunctionExpression' && callback.type !== 'FunctionExpression') ||
-        callback.body.type !== 'BlockStatement'
-      ) return
+      const callback = getTestCallback(node)
+      if (!nameArg || nameArg.type !== 'Literal' || typeof nameArg.value !== 'string' || !callback) return
 
       const testName = nameArg.value
       const body = callback.body

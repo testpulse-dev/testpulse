@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.2 — 2026-12-14
+
+Security hardening, functional bug fixes, Windows compatibility, and performance improvements across the CLI, dashboard API, web UI, and GitHub Action.
+
+### Security
+- **Web dashboard (`apps/web`)**: fixed Bearer session token leakage to cross-origin URLs in `installAuthFetch()` by resolving URLs against `window.location.origin` and requiring exact same-origin `/api/` paths; made fetch patching idempotent.
+- **CLI (`packages/cli`)**:
+  - Replaced word boundaries (`\b`) in `PROVIDER_SECRET_PATTERNS` with `(?<![A-Za-z0-9_-])` / `(?![A-Za-z0-9_-])` so tokens ending in `-` (Google `AIza...`, Slack, Anthropic, JWT) no longer bypass detection or redaction.
+  - Added OpenAI (`sk-proj-`, `sk-svcacct-`), GitLab (`glpat-`), npm (`npm_`), and HuggingFace (`hf_`) secret patterns; made `AUTH_SCHEME` case-insensitive; handled escaped quotes in `QUOTED_ASSIGNMENT` and single `$` / `#` prefixes in `ENV_ASSIGNMENT`.
+  - Blocked prototype traversal (`__proto__`, `constructor`, `prototype`) in OpenAPI `$ref` dereferencing; hardened empty/scalar YAML and null path handling.
+  - Added `AbortSignal.timeout` to all CLI HTTP uploads and refused sending authentication tokens over unencrypted `http://` to non-loopback hosts.
+  - Replaced literal invisible BiDi/zero-width characters in `mcp/audit.ts` with explicit Unicode escapes; added stdio EPIPE handling, 5 MB stdout/HTTP response caps, `SIGTERM` → `SIGKILL` escalation, HTTP(S) protocol validation, and defensive MCP tool shape validation.
+- **Dashboard API (`apps/api`)**:
+  - Enforced `admin_settings` singleton constraint and atomic `ON CONFLICT` upserts across MFA, projects, docs, ignores, and coverage targets (`drizzle/0012_icy_greymalkin.sql`).
+  - Hardened MFA: Zod validation for 6-digit codes, `lastAcceptedStep` updated on `enable` and reset on `disable`, other admin sessions revoked on MFA state changes, and isolated `mfaLimiter` from the public `loginLimiter` global lock.
+  - Restricted `POST /api/projects/:slug/codebase-scan` to admin sessions with concurrency locking, Zod body & LLM tool-output validation, and client-disconnect `AbortController` propagation in `gap-analyze` and `codebase-scan`.
+  - Hardened repo scans (`SAFE_BRANCH`, `resolveInside` verified before reading JUnit XML, `--filter=blob:limit=5m`, redacted `/tmp` paths in client logs), startup `ENCRYPTION_KEY` hex validation, webhook port `443` enforcement and sanitized error logging, strict API CSP (`default-src 'none'; frame-ancestors 'none'`), `Cache-Control: no-store` on secret/token/session responses, and `touch: false` on `GET /api/admin/session`.
+- **GitHub Action & packaging**:
+  - Switched `withoutSecrets()` in `action/run.mjs` from a denylist to a strict allowlist of non-secret variables; escaped `%`/`\r`/`\n` in workflow commands; validated `path` against CLI subcommand collisions; removed `shell: true` (`cmd.exe`) execution on Windows in `action/run.mjs` and `scripts/check-package.mjs`.
+  - Consolidated `.github/actions/testpulse-local/action.yml` onto `action/run.mjs` via `TP_LOCAL_CLI`.
+
+### Fixed
+- **CLI**:
+  - Fixed invalid default judge model (`claude-haiku-5-5` → `claude-haiku-4-5-20251001`), removed duplicate `analyzeDirectory` import, added top-level error handling (exit code `2`), restored `console.log` in `finally`, and set `process.exitCode = 2` on failed `ingest-docs` / `scan-codebase` uploads.
+  - Added shared `getTestCallback()` supporting Playwright's 3-argument `test(title, { tag, annotation }, fn)` overload across `playwright-model`, `playwright-api`, `no-assertion`, and `playwright-conditional-in-test`.
+  - Fixed Karate docstring `"""` parsing (comments and single-line `"""`) and Feature-level `@ignore` filtering in `collectAllEndpoints()`.
+  - Rebased `cucumber-java.ts` on `parseJava()`, registered the 3 `cucumber-java-*` rules in `rule-registry.ts`, and eliminated duplicate `Thread.sleep` reporting between `cucumber-java.ts` and `selenium-java.ts`.
+  - Handled `.not` negation in `tautological-assertion.ts` and `playwright-model.ts`; matched `// await expect(...)` in `commented-out-assertion.ts`; replaced non-existent Playwright `test.each(...)` suggestion in `copy-paste-variant.ts` with `for (const ... of ...)`.
+  - Fixed `**` glob replacement bug and Windows path handling via a shared ReDoS-free glob matcher (`utils/glob.ts`); switched `junit.ts`, `codebase.ts`, and `docs.ts` to `lstat()` with size caps and `.git`/`node_modules` skipping; preserved direct `<testcase>` elements alongside nested `<testsuite>` in JUnit XML; passed real `package.json` version and percent-encoded URIs in SARIF reports.
+  - Normalized OpenAPI trailing slashes and fixed optional auth (`security: [{}, { bearerAuth: [] }]` → `secured: false`).
+- **Dashboard API & Web**:
+  - Added secondary DB indexes and unique constraints; replaced 4 N+1 `scenario_runs` lookup loops with a single indexed `EXISTS` query; chunked `inArray` in `GET /api/runs/:id`; bounded history queries; added `pool.on('error')` and graceful `SIGINT`/`SIGTERM` shutdown; made `apps/api` test runner cross-platform.
+  - Fixed stuck loading states in `LoginGate` / `MfaSetupPanel`, added 6-digit MFA validation and a Back button on login MFA step, URL-encoded project slugs and guarded JSON parsing in `RepoScanPanel` / `api.ts`, added `AbortController` + request-ID guards in `AdminView.loadTokens()`, cleared dashboard state on project deletion / logout / empty slug, fixed null `healthDelta` in `BranchCompare` and negative deltas in `formatMs`, and added `typecheck` + unit tests to `apps/web`.
+- **Action & docs**:
+  - Added `GITHUB_API_URL` and `Link`-header pagination for PR comments; updated `scripts/gen-rules-doc.mjs` for v2 density scoring, pipe escaping, and rule-count assertions; regenerated `docs/RULES.md` (54 rules); cleaned up `.testpulse/ignores.json`, `README.md`, `SECURITY.md`, `docs/SECURITY.md`, and removed unused `turbo`.
+
+### Performance
+- Eliminated duplicate file parsing in `analyzer.ts` and `test-count.ts` (Playwright AST, Karate features, and Java files are now each parsed once per file; Playwright test counting uses the AST directly).
+- Made `mammoth` a lazy dynamic import inside `parseDocx()`.
+
 ## 0.4.1 — 2026-12-08
 
 Security and accuracy fixes for the CLI, the GitHub Action and the self-hosted dashboard.

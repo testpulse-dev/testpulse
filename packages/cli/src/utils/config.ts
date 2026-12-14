@@ -2,6 +2,7 @@ import { RULE_REGISTRY } from '../rule-registry.js'
 import { readFile, stat } from 'fs/promises'
 import path from 'path'
 import type { IssueSeverity } from '../types.js'
+import { compileGlob, type GlobMatcher } from './glob.js'
 
 export interface RuleConfig {
   off?: boolean
@@ -30,7 +31,7 @@ export interface ResolvedConfig {
   config: TestpulseConfig | null
   ignores: IgnoreFile | null
   ignoreSet: Set<string>
-  fileGlobs: RegExp[]
+  fileGlobs: GlobMatcher[]
 }
 
 async function readJson<T>(filePath: string): Promise<T | null> {
@@ -40,16 +41,6 @@ async function readJson<T>(filePath: string): Promise<T | null> {
   } catch {
     return null
   }
-}
-
-function globToRegex(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '__DOUBLESTAR__')
-    .replace(/\*/g, '[^/]*')
-    .replace(/__DOUBLESTAR__/g, '.*')
-    .replace(/\?/g, '[^/]')
-  return new RegExp(`^${escaped}$`)
 }
 
 async function findConfigDir(startDir: string): Promise<string | null> {
@@ -78,14 +69,14 @@ export async function loadConfig(projectRoot: string): Promise<ResolvedConfig> {
     for (const entry of ignores.ignores) ignoreSet.add(entry.fingerprint)
   }
 
-  const fileGlobs = (config?.ignoreFiles ?? []).map(globToRegex)
+  const fileGlobs = (config?.ignoreFiles ?? []).map(compileGlob)
 
   return { config, ignores, ignoreSet, fileGlobs }
 }
 
-export function isFileIgnored(relPath: string, globs: RegExp[]): boolean {
+export function isFileIgnored(relPath: string, globs: GlobMatcher[]): boolean {
   const normalised = relPath.replace(/\\/g, '/')
-  return globs.some(g => g.test(normalised))
+  return globs.some(match => match(normalised))
 }
 
 export function shouldSkipRule(ruleName: string, config: TestpulseConfig | null): boolean {

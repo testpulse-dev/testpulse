@@ -12,11 +12,6 @@
       "rule": "cucumber-java-print-in-step",
       "file": "examples/cucumber/steps/LoginSteps.java",
       "reason": "Demo fixture — print stays for example purposes"
-    },
-    {
-      "fingerprint": "deadbeefdead",
-      "rule": "nonexistent-rule",
-      "reason": "Intentionally stale to test stale-detection UX"
     }
   ]
 }

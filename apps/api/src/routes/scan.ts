@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'fs/promises'
 import path from 'path'
 import os from 'os'
 import type { FastifyInstance } from 'fastify'
-import { and, eq } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projects, projectDocs, runs } from '../db/schema.js'
@@ -100,9 +100,9 @@ export async function scanRoutes(app: FastifyInstance) {
       rawToken = decryptIfNeeded(project.repoToken)
       if (project.repoToken && !rawToken) { reply.code(500); return { error: 'The stored access token cannot be decrypted. Enter it again.' } }
       const branch = project.repoBranch ?? 'main'
-      if (!/^[a-zA-Z0-9_./-]+$/.test(branch)) {
+      if (!SAFE_BRANCH.test(branch)) {
         reply.code(400)
-        return { error: `Invalid branch name "${branch}" — only alphanumeric, dots, slashes, dashes, underscores allowed` }
+        return { error: `Invalid branch name "${branch}" — must not start with '-' and only alphanumeric, dots, slashes, dashes, underscores allowed` }
       }
 
       const target = await resolveSafeRepoUrl(project.repoUrl!)
@@ -129,7 +129,7 @@ export async function scanRoutes(app: FastifyInstance) {
       gitConfig.forEach(([k, v], i) => { gitEnv[`GIT_CONFIG_KEY_${i}`] = k; gitEnv[`GIT_CONFIG_VALUE_${i}`] = v })
 
       log.push(`Cloning ${project.repoUrl} (branch: ${branch})…`)
-      await git('git', ['clone', '--depth', '1', '--single-branch', '--no-tags', '--branch', branch, '--', repoUrl, `${tmpDir}/repo`], {
+      await git('git', ['clone', '--depth', '1', '--filter=blob:limit=5m', '--single-branch', '--no-tags', '--branch', branch, '--', repoUrl, `${tmpDir}/repo`], {
         timeout: 120_000,
         env: gitEnv,
         maxBuffer: 10 * 1024 * 1024
@@ -141,13 +141,15 @@ export async function scanRoutes(app: FastifyInstance) {
       const appDir = project.appCodePath ? await resolveInside(repoRoot, project.appCodePath) : null
       if (project.junitPath && !SAFE_REL_PATH.test(project.junitPath)) throw new Error('junitPath escapes the repository')
 
+      const redactTmp = (err: unknown) => sanitizeError(err, [rawToken, tmpDir, repoRoot])
+
       let commitSha: string | null = null
       try {
         commitSha = (await git('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitEnv })).stdout.trim().slice(0, 12)
       } catch { /* ignore */ }
 
       // Dynamic import CLI modules (they're in the same monorepo — CLI must be built first)
-      const { analyzeDirectory, scanCodebase, loadJunitResults, computeScore } = await loadCli()
+      const { analyzeDirectory, scanCodebase, findJunitFiles, parseJunitFile, computeScore } = await loadCli()
 
       // 1. Static analysis
       log.push(`Analysing tests in ${project.testPath ?? '.'}…`)
@@ -158,16 +160,17 @@ export async function scanRoutes(app: FastifyInstance) {
 
       log.push(`Found ${totalIssues} issues (${critical} critical) across ${filesScanned} files. Score: ${score}/100`)
 
-      // 2. JUnit XML (if path configured)
-      let scenarios: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []
+      // 2. JUnit XML (if path configured) — validate every path stays inside repoRoot BEFORE reading it
+      let scenarios: Awaited<ReturnType<typeof parseJunitFile>> = []
       if (project.junitPath) {
         try {
-          const junit = await loadJunitResults(repoRoot, project.junitPath)
-          for (const file of junit.files) await resolveInside(repoRoot, file)
-          scenarios = junit.results
-          log.push(`JUnit: ${junit.files.length} files, ${junit.results.length} scenarios found.`)
+          const matchedFiles = await findJunitFiles(repoRoot, project.junitPath)
+          const safeFiles: string[] = []
+          for (const file of matchedFiles) safeFiles.push(await resolveInside(repoRoot, file))
+          for (const safeFile of safeFiles) scenarios.push(...await parseJunitFile(safeFile))
+          log.push(`JUnit: ${safeFiles.length} files, ${scenarios.length} scenarios found.`)
         } catch (err) {
-          log.push(`JUnit parse error: ${err instanceof Error ? err.message : String(err)}`)
+          log.push(`JUnit parse error: ${redactTmp(err)}`)
         }
       }
 
@@ -185,28 +188,25 @@ export async function scanRoutes(app: FastifyInstance) {
         try {
           const codeFiles = await scanCodebase(appDir)
           log.push(`Codebase scan: found ${codeFiles.length} app source files.`)
-          // Store as project_docs (raw mode)
+          // Store as project_docs (raw mode) via atomic upsert
           for (const f of codeFiles.slice(0, 100)) {
             const filename = `[codebase] ${f.relativePath}`
+            const contentText = f.content.slice(0, 500_000)
             const chunks = [{ index: 0, heading: `[${f.layer.toUpperCase()}] ${f.relativePath}`, text: f.content.slice(0, 50_000) }]
-            const existing = await db.select().from(projectDocs)
-              .where(and(eq(projectDocs.projectId, project.id), eq(projectDocs.filename, filename)))
-            if (existing.length > 0) {
-              await db.update(projectDocs).set({ contentText: f.content.slice(0, 500_000), chunks, charCount: f.content.length })
-                .where(eq(projectDocs.id, existing[0].id))
-            } else {
-              await db.insert(projectDocs).values({
-                projectId: project.id,
-                filename,
-                contentText: f.content.slice(0, 500_000),
-                chunks,
-                charCount: f.content.length,
-                source: 'repo-scan'
-              })
-            }
+            await db.insert(projectDocs).values({
+              projectId: project.id,
+              filename,
+              contentText,
+              chunks,
+              charCount: f.content.length,
+              source: 'repo-scan'
+            }).onConflictDoUpdate({
+              target: [projectDocs.projectId, projectDocs.filename],
+              set: { contentText, chunks, charCount: f.content.length, source: 'repo-scan' }
+            })
           }
         } catch (err) {
-          log.push(`Codebase scan error: ${err instanceof Error ? err.message : String(err)}`)
+          log.push(`Codebase scan error: ${redactTmp(err)}`)
         }
       }
 

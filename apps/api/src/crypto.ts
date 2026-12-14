@@ -3,13 +3,19 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'crypto'
 const ALGO = 'aes-256-gcm'
 const IV_LEN = 12
 const TAG_LEN = 16
+export const ENCRYPTION_KEY_RE = /^[0-9a-f]{64}$/i
+
+export function validateEncryptionKey(raw: string | undefined): void {
+  if (raw !== undefined && !ENCRYPTION_KEY_RE.test(raw)) {
+    throw new Error('ENCRYPTION_KEY must be exactly 64 hex characters (32 bytes)')
+  }
+}
 
 function getKey(): Buffer {
   const raw = process.env.ENCRYPTION_KEY
   if (!raw) throw new Error('ENCRYPTION_KEY env var required for encrypting sensitive data')
-  const buf = Buffer.from(raw, 'hex')
-  if (buf.length !== 32) throw new Error('ENCRYPTION_KEY must be 64 hex chars (32 bytes)')
-  return buf
+  if (!ENCRYPTION_KEY_RE.test(raw)) throw new Error('ENCRYPTION_KEY must be exactly 64 hex characters (32 bytes)')
+  return Buffer.from(raw, 'hex')
 }
 
 export function encrypt(plaintext: string): string {

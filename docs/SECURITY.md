@@ -30,6 +30,6 @@
 - The GitHub Action installs the CLI from npm without a lockfile, so its transitive dependencies are resolved at run time (install scripts are disabled).
 - The dashboard's Content-Security-Policy must be set by whatever serves the static files; the API only sets it on its own responses.
 - Two moderate/low advisories remain in dev-only tooling (esbuild via `tsx` / `drizzle-kit`); none in production dependencies.
-- Login and MFA flows were covered by unit tests of the gate, limiter and session store, but not exercised end-to-end against a database (none was available in the development environment).
+- Login, MFA (including replay protection and session revocation), project-token scoping and Postgres-backed routes are exercised end-to-end in CI against a real Postgres service (`apps/api/test/api.integration.test.ts`).
 
 Report vulnerabilities privately to the maintainer rather than in a public issue.

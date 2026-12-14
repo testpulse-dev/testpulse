@@ -10,14 +10,23 @@ export function LoginGate({ onLogin, configured = true }: { onLogin: () => void;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
+    if (mfaRequired && mfaCode.length !== 6) {
+      setError('Enter a 6-digit authenticator code')
+      return
+    }
     setError(null)
     setSubmitting(true)
-    const result = await login(pw, mfaRequired ? mfaCode : undefined)
-    setSubmitting(false)
-    if (result.ok) { setPw(''); setMfaCode(''); onLogin(); return }
-    if (result.mfaRequired) { setMfaRequired(true); return }
-    setError(result.error ?? 'Login failed')
-    if (mfaRequired) setMfaCode('')
+    try {
+      const result = await login(pw, mfaRequired ? mfaCode : undefined)
+      if (result.ok) { setPw(''); setMfaCode(''); onLogin(); return }
+      if (result.mfaRequired) { setMfaRequired(true); return }
+      setError(result.error ?? 'Login failed')
+      if (mfaRequired) setMfaCode('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Network error — could not reach the server')
+    } finally {
+      setSubmitting(false)
+    }
   }
 
   return (
@@ -53,9 +62,25 @@ export function LoginGate({ onLogin, configured = true }: { onLogin: () => void;
             />
           )}
           {error && <div className="error" style={{ marginBottom: 12 }}>{error}</div>}
-          <button type="submit" className="primary" style={{ width: '100%' }} disabled={submitting || !pw}>
+          <button
+            type="submit"
+            className="primary"
+            style={{ width: '100%' }}
+            disabled={submitting || !pw || (mfaRequired && mfaCode.length !== 6)}
+          >
             {submitting ? 'Signing in…' : mfaRequired ? 'Verify' : 'Sign in'}
           </button>
+          {mfaRequired && (
+            <button
+              type="button"
+              className="ghost"
+              style={{ width: '100%', marginTop: 8 }}
+              disabled={submitting}
+              onClick={() => { setMfaRequired(false); setMfaCode(''); setError(null) }}
+            >
+              Back
+            </button>
+          )}
         </form>
       </div>
     </div>

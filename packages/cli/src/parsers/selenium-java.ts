@@ -1,5 +1,5 @@
 import type { Issue } from '../types.js'
-import { parseJava, lineOf, type JavaMethod } from './java-model.js'
+import { parseJava, lineOf, type JavaFile, type JavaMethod } from './java-model.js'
 import type { JavaProjectIndex } from './java-project.js'
 
 const TEST_ANNOTATIONS = new Set(['Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory'])
@@ -65,8 +65,8 @@ function resolveProjectCalls(body: string, types: Map<string, string>, index: Ja
   return out
 }
 
-export function parseSeleniumJava(source: string, _filePath: string, index?: JavaProjectIndex): Issue[] {
-  const file = parseJava(source)
+export function parseSeleniumJava(source: string, filePath: string, index?: JavaProjectIndex, parsed?: JavaFile): Issue[] {
+  const file = parsed ?? index?.getParsed?.(filePath) ?? parseJava(source)
   const issues: Issue[] = []
   const selenium = looksLikeSeleniumJava(source)
   const types = receiverTypes(file.masked)

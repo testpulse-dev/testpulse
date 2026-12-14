@@ -30,12 +30,20 @@ function hasObjectIdParam(rawPath: string): boolean {
   )
 }
 
+const FORBIDDEN_REF_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 function deref(root: Json, node: Json | undefined, depth = 0): Json | undefined {
-  if (!node || depth > 6) return node
+  if (!node || typeof node !== 'object' || depth > 6) return node
   if (typeof node.$ref === 'string' && node.$ref.startsWith('#/')) {
-    let cur: any = root
-    for (const part of node.$ref.slice(2).split('/')) cur = cur?.[part.replace(/~1/g, '/').replace(/~0/g, '~')]
-    return deref(root, cur, depth + 1)
+    let cur: unknown = root
+    for (const part of node.$ref.slice(2).split('/')) {
+      const key = part.replace(/~1/g, '/').replace(/~0/g, '~')
+      if (FORBIDDEN_REF_KEYS.has(key) || cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, key)) {
+        return undefined
+      }
+      cur = (cur as Record<string, unknown>)[key]
+    }
+    return cur != null && typeof cur === 'object' ? deref(root, cur as Json, depth + 1) : undefined
   }
   return node
 }
@@ -44,22 +52,25 @@ const CONSTRAINT_KEYS = ['format', 'maxLength', 'minLength', 'enum', 'minimum', 
 
 function schemaConstraints(root: Json, schema: Json | undefined, name: string, out: string[], depth = 0): void {
   const sc = deref(root, schema)
-  if (!sc || depth > 4) return
+  if (!sc || typeof sc !== 'object' || depth > 4) return
   if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
-  if (sc.properties) {
-    const required = new Set<string>(sc.required ?? [])
+  if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
+    const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
     for (const [prop, child] of Object.entries<Json>(sc.properties)) {
       const before = out.length
       schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1)
       if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
     }
   }
-  if (sc.items) schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1)
+  if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1)
 }
 
 function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
   const out: string[] = []
-  const params = [...(pathItem.parameters ?? []), ...(op.parameters ?? [])]
+  const params = [
+    ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
+    ...(Array.isArray(op.parameters) ? op.parameters : [])
+  ]
   for (const raw of params) {
     const param = deref(root, raw)
     if (!param) continue
@@ -69,7 +80,7 @@ function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
     if (out.length === before && param.required && param.in !== 'path') out.push(`${param.in}:${param.name}`)
   }
   const body = deref(root, op.requestBody)
-  const content = body?.content as Json | undefined
+  const content = body?.content && typeof body.content === 'object' ? body.content as Json : undefined
   if (content) {
     const media = content['application/json'] ?? Object.values(content)[0]
     schemaConstraints(root, media?.schema, 'body', out)
@@ -88,14 +99,22 @@ function domainFromPath(p: string): string | undefined {
 }
 
 function normalisePath(p: string): string {
-  let out = p.replace(/\{[^}]+\}/g, ':id').replace(/\?.*$/, '').replace(/\/+/g, '/')
+  let out = p.replace(/\{[^}]+\}/g, ':id').replace(/\?.*$/, '').replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
   if (!out.startsWith('/')) out = '/' + out
   return out
 }
 
+/** An empty security requirement object `{}` makes auth optional (anonymous access allowed). */
+function isSecurityRequired(sec: unknown): boolean {
+  if (!Array.isArray(sec) || sec.length === 0) return false
+  return !sec.some(r => r != null && typeof r === 'object' && !Array.isArray(r) && Object.keys(r).length === 0)
+}
+
 export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[]> {
   const raw = await readFile(filePath, 'utf-8')
-  const parsed = (filePath.endsWith('.json') ? JSON.parse(raw) : yaml.load(raw)) as Json
+  const loaded = (filePath.endsWith('.json') ? JSON.parse(raw) : yaml.load(raw)) as unknown
+  if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) return []
+  const parsed = loaded as Json
 
   const targets: OpenApiTarget[] = []
   let basePath = ''
@@ -103,16 +122,18 @@ export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[
     const server = Array.isArray(parsed.servers) ? parsed.servers[0]?.url : undefined
     if (typeof server === 'string') basePath = new URL(server.replace(/\{[^}]+\}/g, 'x'), 'http://placeholder').pathname.replace(/\/+$/, '')
   } catch { /* relative or templated server URL: no base path */ }
-  const paths = parsed.paths ?? {}
+  const paths = parsed.paths && typeof parsed.paths === 'object' && !Array.isArray(parsed.paths) ? parsed.paths : {}
+  const globalSecurity = isSecurityRequired(parsed.security)
 
   for (const [rawPath, methods] of Object.entries(paths)) {
+    if (!methods || typeof methods !== 'object' || Array.isArray(methods)) continue
     const normalisedPath = normalisePath(rawPath)
-    for (const [verb, opRaw] of Object.entries<Json>(methods as Record<string, Json>)) {
+    for (const [verb, opRaw] of Object.entries<unknown>(methods as Record<string, unknown>)) {
       if (!VERBS.includes(verb.toLowerCase())) continue
-      const op = opRaw ?? {}
-      const globalSecurity = Array.isArray(parsed.security) && parsed.security.length > 0
-      const secured = Array.isArray(op.security) ? op.security.length > 0 && !op.security.every((r: Json) => Object.keys(r).length === 0) : globalSecurity
-      const tagDomain = op.tags && op.tags.length > 0 ? op.tags[0] : undefined
+      const op = (opRaw && typeof opRaw === 'object' && !Array.isArray(opRaw) ? opRaw : {}) as Json
+      const secured = Array.isArray(op.security) ? isSecurityRequired(op.security) : globalSecurity
+      const tagDomain = Array.isArray(op.tags) && op.tags.length > 0 ? op.tags[0] : undefined
+      const responses = op.responses && typeof op.responses === 'object' && !Array.isArray(op.responses) ? op.responses : {}
       targets.push({
         verb: verb.toUpperCase(),
         path: normalisedPath,
@@ -121,7 +142,7 @@ export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[
         domain: tagDomain ?? domainFromPath(normalisedPath),
         secured,
         basePath,
-        responseCodes: Object.keys(op.responses ?? {}),
+        responseCodes: Object.keys(responses),
         hasObjectId: hasObjectIdParam(rawPath),
         constrainedInputs: constrainedInputsOf(parsed, methods as Json, op)
       })

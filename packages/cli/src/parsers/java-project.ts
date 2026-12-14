@@ -1,5 +1,5 @@
 import { readFile, stat } from 'fs/promises'
-import { parseJava } from './java-model.js'
+import { parseJava, type JavaFile } from './java-model.js'
 import { ASSERTION_CALL, WAIT_CALL, NO_THROW_NAME } from './selenium-java.js'
 
 /**
@@ -11,6 +11,7 @@ export interface JavaProjectIndex {
   /** 'yes' asserts, 'no' defined in the project and does not, 'unknown' not defined in the scanned sources. */
   asserts(className: string | null, method: string): 'yes' | 'no' | 'unknown'
   classes: Set<string>
+  getParsed?: (filePath: string) => JavaFile | undefined
 }
 
 interface Def { cls: string | null; name: string; direct: boolean; calls: Set<string> }
@@ -21,10 +22,12 @@ const NOISE = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'new',
 
 export async function buildJavaIndex(paths: string[]): Promise<JavaProjectIndex> {
   const defs: Def[] = []
+  const parsedByPath = new Map<string, JavaFile>()
   for (const p of paths) {
     try {
       if ((await stat(p)).size > MAX_BYTES) continue
       const f = parseJava(await readFile(p, 'utf-8'))
+      parsedByPath.set(p, f)
       for (const m of f.allMethods) {
         const calls = new Set<string>()
         for (const c of m.body.matchAll(CALL_NAME)) if (!NOISE.has(c[1])) calls.add(c[1])
@@ -53,6 +56,9 @@ export async function buildJavaIndex(paths: string[]): Promise<JavaProjectIndex>
   const classes = new Set(defs.map(d => d.cls).filter((c): c is string => !!c))
   return {
     classes,
+    getParsed(filePath) {
+      return parsedByPath.get(filePath)
+    },
     asserts(cls, method) {
       if (cls && byClass.has(`${cls}.${method}`)) return byClass.get(`${cls}.${method}`) ? 'yes' : 'no'
       if (!names.has(method)) return 'unknown'

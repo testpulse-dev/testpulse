@@ -9,16 +9,27 @@ const titles = {
   'ai-app': 'Tests of LLM-backed apps'
 }
 const sevIcon = { critical: '✗ critical', warning: '⚠ warning', info: 'ℹ info' }
+const escapeCell = (s) => String(s).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 const rules = Object.values(RULE_REGISTRY)
+let rendered = 0
 let out = `# Rule reference\n\n_Generated from \`packages/cli/src/rule-registry.ts\` (${rules.length} rules). Do not edit by hand: run \`node scripts/gen-rules-doc.mjs\`._\n\n`
-out += 'Severity scoring: critical −10, warning −3, info −3 from a baseline of 100 (floor 0). A critical issue makes the CLI exit 1 unless `--no-exit` is passed.\n'
+out += 'Severity scoring (v2 density): weights are critical 10, warning 3, info 1 over the number of analysed tests (minimum 10), mapped to a 0–100 score and A–F grade (any critical caps the grade at B and exits 1 unless `--no-exit` is passed). See [docs/CONFIG.md](CONFIG.md) for the exact formula.\n'
 out += 'Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) for how they were measured and [docs/CONFIG.md](CONFIG.md) to silence or re-grade one.\n\n'
 for (const cat of Object.keys(titles)) {
   const group = rules.filter(r => r.category === cat).sort((a, b) => a.id.localeCompare(b.id))
   if (group.length === 0) continue
+  rendered += group.length
   out += `## ${titles[cat]}\n\n| Rule | Severity | Frameworks | What it catches |\n| --- | --- | --- | --- |\n`
-  for (const r of group) out += `| \`${r.id}\` | ${sevIcon[r.severity]} | ${r.frameworks.join(', ')} | ${r.defaultOff ? '**Off by default.** ' : ''}${r.description} |\n`
+  for (const r of group) {
+    const desc = `${r.defaultOff ? '**Off by default.** ' : ''}${r.description}`
+    out += `| \`${escapeCell(r.id)}\` | ${sevIcon[r.severity]} | ${escapeCell(r.frameworks.join(', '))} | ${escapeCell(desc)} |\n`
+  }
   out += '\n'
+}
+if (rendered !== rules.length) {
+  const known = new Set(Object.keys(titles))
+  const missing = rules.filter(r => !known.has(r.category)).map(r => `${r.id} (${r.category})`)
+  throw new Error(`Rule count mismatch: rendered ${rendered} of ${rules.length} rules (unknown categories: ${missing.join(', ')})`)
 }
 out += '## Not rules, but commands\n\n`security-coverage` (OpenAPI × tests matrix), `ai-coverage` (OWASP LLM test coverage), `audit-mcp` and `judge` are separate commands, documented in [docs/CLI.md](CLI.md).\n'
 writeFileSync(new URL('../docs/RULES.md', import.meta.url), out)

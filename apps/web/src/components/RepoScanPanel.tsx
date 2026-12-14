@@ -73,13 +73,13 @@ export function RepoScanPanel({ project }: { project: string }) {
   async function runScan() {
     setScanning(true); setScanLog([]); setError(null); setMessage(null)
     try {
-      const res = await fetch(`/api/projects/${project}/scan`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/scan`, {
         method: 'POST', headers,
         body: JSON.stringify({ scanCodebase: true })
       })
-      const data = await res.json() as { runId?: string; score?: number; log?: string[]; error?: string }
+      const data = await res.json().catch(() => ({})) as { runId?: string; score?: number; log?: string[]; error?: string }
       if (data.log) setScanLog(data.log)
-      if (data.error) setError(data.error)
+      if (!res.ok || data.error) setError(data.error ?? `Scan failed (API ${res.status})`)
       else setMessage(`Scan complete. Run ${data.runId?.slice(0, 8)} — score ${data.score}/100`)
     } catch (e) { setError(String(e)) }
     finally { setScanning(false) }
