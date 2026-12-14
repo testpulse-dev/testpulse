@@ -7,16 +7,15 @@ Works on Playwright, Karate and Cucumber (JS/TS and Java). Selenium (Java: JUnit
 npx testpulse ./e2e
 ```
 
-Exit code is 1 when a critical issue is found (`--no-exit` to disable), so it works as a CI gate.
+Exit codes: `0` clean (or `--no-exit`), `1` critical findings or gate threshold failed, `2` usage, runtime or upload error.
 
-The report shows a 0–100 score (weighted findings per test, so large suites do not collapse to 0), a grade A–F, the share of files
-with no findings, and findings per 100 tests. The weights are a judgement; details are in the repository's `docs/CONFIG.md`.
+The report shows a 0–100 score (v2 density: weighted findings per test, so large suites do not collapse to 0), a grade A–F, the share of files
+with no findings, and findings per 100 tests. The weights (10 / 3 / 1) are a judgement; details are in the repository's `docs/CONFIG.md`.
 
-## What it checks
+## What it checks (54 rules)
 
-- **Test quality**: missing or tautological assertions, swallowed errors, status-only API tests, commented-out assertions, duplicated scenarios, flaky waits and more
-  (`testpulse --help` lists every command, see the repository for the full rule list).
-- **Security hygiene in tests**: hardcoded secrets, disabled TLS verification, production targets, real-looking PII, secrets in test output.
+- **Test quality**: missing or tautological assertions, swallowed errors, status-only API tests, commented-out assertions, duplicated scenarios, flaky waits and more (`testpulse --help` lists every command; full list in `docs/RULES.md`).
+- **Security hygiene in tests**: hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer auth), disabled TLS verification, production targets, real-looking PII, secrets in test output.
 - **Security coverage** against an OpenAPI spec: which endpoints have no test for 401, 403, another user's resource (BOLA/IDOR) or invalid input.
 - **AI apps and MCP servers**: OWASP LLM test coverage and an audit of an MCP server's tool descriptions.
 
@@ -32,13 +31,29 @@ npx testpulse audit-mcp --stdio "npx -y some-mcp-server"
 npx testpulse judge <path>                             # optional LLM review, needs ANTHROPIC_API_KEY
 ```
 
+## GitHub Action
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+steps:
+  - uses: actions/checkout@v4
+    with: { fetch-depth: 0 }
+  - uses: barurb1996/testpulse@v0.4.2
+    with:
+      path: ./e2e
+      min-score: 60
+```
+
 Suppress a finding with its fingerprint in `.testpulse/ignores.json`, and tune rules in `.testpulse/config.json`
 (see the repository README).
 
 ## Privacy
 
-Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to your own Testpulse server.
-`judge` sends test code (credentials redacted) to the Anthropic API, and only when you run that command.
+Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to your own Testpulse server. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
+`judge` sends test code (credentials redacted) to the Anthropic API (default model `claude-haiku-4-5-20251001`), and only when you run that command.
 `audit-mcp --stdio` starts the command you give it on your machine.
 
 ## Limits

@@ -40,8 +40,8 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
 
 ## What it finds
 
-- **Tests that pass but verify nothing.** Missing, tautological and weak assertions, swallowed errors, commented-out assertions, API tests that check a 2xx
-  status and never look at the data, duplicated scenarios, flaky waits. This is the typical failure of AI-generated tests: green and meaningless.
+- **Tests that pass but verify nothing.** Missing, tautological and weak assertions, swallowed errors, commented-out assertions (`// expect(...)` and `// await expect(...)`), API tests that check a 2xx
+  status and never look at the data, duplicated scenarios, flaky waits. Supports Playwright (including 3-argument `test(title, { tag, annotation }, fn)`), Karate, Cucumber (JS/TS and Java), and early Selenium (Java).
 - **Security gaps against your OpenAPI spec.** Which endpoints have no test for 401, 403, another user's resource (BOLA/IDOR) or invalid input:
 
   ```bash
@@ -59,7 +59,7 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
   ```
 
   Works for Karate and Playwright API tests.
-- **Security hygiene in test code.** Hardcoded secrets, disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
+- **Security hygiene in test code.** Hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer tokens), disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
 - **Tests of AI apps and MCP servers.** OWASP LLM test coverage (`ai-coverage`) and an audit of an MCP server's tool descriptions (`audit-mcp`).
 
 The full list is in [docs/RULES.md](docs/RULES.md) (54 rules, generated from the code).
@@ -101,20 +101,22 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 
 ## Privacy
 
-- Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself.
-- `testpulse judge` is opt-in, uses **your** Anthropic API key, and sends test code only when you run that command, with credentials redacted first (pattern based, so not a guarantee).
+- Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
+- `testpulse judge` is opt-in, uses **your** Anthropic API key (default model `claude-haiku-4-5-20251001`, overridable via `TESTPULSE_JUDGE_MODEL`), and sends test code only when you run that command, with credentials redacted first (pattern based, so not a guarantee).
 - `audit-mcp --stdio` starts the command you give it on your machine, so only audit servers you would run anyway.
 
 ## More
 
 | | |
 | --- | --- |
-| [docs/CLI.md](docs/CLI.md) | all flags and subcommands |
-| [docs/RULES.md](docs/RULES.md) | every rule |
-| [docs/CONFIG.md](docs/CONFIG.md) | ignores, rule config, scoring |
+| [docs/CLI.md](docs/CLI.md) | all flags, exit codes and subcommands |
+| [docs/RULES.md](docs/RULES.md) | every rule (54 rules) |
+| [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, SARIF, PR comments, GHES |
+| [docs/CONFIG.md](docs/CONFIG.md) | ignores, rule config, v2 density scoring |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | how the rules were measured |
 | [docs/DASHBOARD.md](docs/DASHBOARD.md) | the self-hosted dashboard (history, flaky detection, Slack digests); early |
 | [docs/SECURITY.md](docs/SECURITY.md) · [SECURITY.md](SECURITY.md) | security model, reporting a vulnerability |
+| [CHANGELOG.md](CHANGELOG.md) | release history |
 
 ## Project
 
@@ -125,5 +127,7 @@ apps/api/ · apps/web/     self-hosted dashboard (Fastify + Postgres, React)
 site/                     the landing page (static)
 docs/                     documentation
 ```
+
+Run `pnpm run check` from the repository root to typecheck and test all workspaces (`packages/cli`, `apps/api`, `apps/web`), verify the npm tarball, and regenerate `docs/RULES.md`.
 
 Solo side project: expect rough edges. MIT licensed, see [LICENSE](LICENSE).
