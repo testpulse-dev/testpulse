@@ -3,18 +3,47 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { escapeWorkflowCommand, main, parseInputs, withoutSecrets } from './run.mjs'
+import { escapeWorkflowCommand, main, parseInputs, renderSecurityCoverageMarkdown, withoutSecrets } from './run.mjs'
 
 const report = (score, criticals) => ({ score, files: [{ file: 'a.spec.ts', issues: [...Array(criticals).fill({ rule: 'no-assertion', severity: 'critical' }), { rule: 'x', severity: 'warning' }] }] })
 
-/** Fake runner: records every call, answers npm install, and writes the JSON report when asked to. */
-function fakes({ score = 80, criticals = 0, installCode = 0 } = {}) {
+const defaultSecReport = ({ coveragePct = 50, gaps = [{ check: 'missing-unauthenticated-test', severity: 'critical', verb: 'POST', path: '/orders', detail: 'no 401' }] } = {}) => ({
+  coveragePct,
+  satisfiedChecks: 1,
+  applicableChecks: 2,
+  rows: [
+    {
+      verb: 'POST',
+      path: '/orders',
+      secured: true,
+      covered: { happy: true, unauth: false, forbidden: false, 'cross-user': false, 'invalid-input': true },
+      applicable: { unauth: true, forbidden: false, 'cross-user': false, 'invalid-input': true },
+      testedAt: []
+    }
+  ],
+  gaps
+})
+
+/** Fake runner: records every call, answers npm install, and writes JSON / SARIF files requested by flags. */
+function fakes({ score = 80, criticals = 0, installCode = 0, secReport = defaultSecReport() } = {}) {
   const calls = []
   const run = (cmd, args) => {
     calls.push({ cmd, args })
     if (cmd === 'npm') return { code: installCode, stdout: '', stderr: installCode ? 'E404 not found' : '' }
-    const o = args.indexOf('--output')
-    if (o >= 0) { writeFileSync(args[o + 1], JSON.stringify(report(score, criticals))); return { code: 0, stdout: '', stderr: '' } }
+
+    const isSecurity = args[1] === 'security-coverage'
+    if (isSecurity) {
+      const o = args.indexOf('--output')
+      if (o >= 0) writeFileSync(args[o + 1], JSON.stringify(secReport))
+      const s = args.indexOf('--sarif-output')
+      if (s >= 0) writeFileSync(args[s + 1], JSON.stringify({ version: '2.1.0', runs: [{ tool: { driver: { name: 'Testpulse Security Coverage' } }, results: [] }] }))
+      return { code: 0, stdout: '', stderr: '' }
+    }
+
+    const j = args.indexOf('--json-output')
+    if (j >= 0) writeFileSync(args[j + 1], JSON.stringify(report(score, criticals)))
+    const s = args.indexOf('--sarif-output')
+    if (s >= 0) writeFileSync(args[s + 1], JSON.stringify({ version: '2.1.0', runs: [{ tool: { driver: { name: 'Testpulse' } }, results: [] }] }))
     return { code: 0, stdout: `Quality score: ${score}/100\n`, stderr: '' }
   }
   const lines = []
@@ -23,15 +52,19 @@ function fakes({ score = 80, criticals = 0, installCode = 0 } = {}) {
   return { calls, lines, files, deps: { run, out: l => lines.push(l), write, tmp: mkdtempSync(path.join(os.tmpdir(), 'tp-act-')) } }
 }
 
-test('inputs are validated: option injection, bad numbers, bad refs, bad versions, half-configured push', () => {
+test('inputs are validated: option injection, bad numbers, bad refs, bad versions, half-configured push, security inputs', () => {
   assert.throws(() => parseInputs({ TP_PATH: '--evil' }), /must not start/)
+  assert.throws(() => parseInputs({ TP_OPENAPI: '--evil' }), /openapi must not start/)
   for (const bad of ['abc', '101', '-1', '1.5']) assert.throws(() => parseInputs({ TP_MIN_SCORE: bad }), /min-score/, bad)
+  for (const bad of ['abc', '101', '-1', '1.5']) assert.throws(() => parseInputs({ TP_MIN_SECURITY_COVERAGE: bad }), /min-security-coverage/, bad)
+  for (const bad of ['error', 'info', 'high']) assert.throws(() => parseInputs({ TP_FAIL_ON_SECURITY_GAP: bad }), /fail-on-security-gap/, bad)
   for (const bad of ['$(id)', 'a;b', 'x y']) assert.throws(() => parseInputs({ TP_CHANGED_SINCE: bad }), /plain git ref/, bad)
   for (const bad of ['1.0.0; rm -rf /', '$(x)', 'a b']) assert.throws(() => parseInputs({ TP_VERSION: bad }), /testpulse-version/, bad)
   assert.throws(() => parseInputs({ TP_API_URL: 'https://x.example' }), /together/)
   assert.throws(() => parseInputs({ TP_API_URL: 'http://x.example', TP_PROJECT: 'p' }), /https/)
-  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.4.0'])
+  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.5.0'])
   assert.equal(parseInputs({ TP_VERSION: 'latest' }).version, 'latest')
+  assert.equal(parseInputs({ TP_FAIL_ON_SECURITY_GAP: 'critical', TP_MIN_SECURITY_COVERAGE: '75' }).minSecurityCoverage, 75)
 })
 
 test('invalid input fails the run before anything is installed or executed', async () => {
@@ -41,13 +74,15 @@ test('invalid input fails the run before anything is installed or executed', asy
   assert.ok(f.lines.some(l => l.startsWith('::error::') && l.includes('min-score')))
 })
 
-test('clean run: installs the requested version, exposes score/critical, writes summary and outputs, exits 0', async () => {
+test('clean run: single CLI pass exposes score/critical, writes summary and outputs, exits 0', async () => {
   const f = fakes({ score: 92, criticals: 0 })
-  const env = { TP_PATH: 'e2e', TP_VERSION: '^0.2', GITHUB_OUTPUT: '/out', GITHUB_STEP_SUMMARY: '/sum' }
+  const env = { TP_PATH: 'e2e', TP_VERSION: '^0.5', GITHUB_OUTPUT: '/out', GITHUB_STEP_SUMMARY: '/sum' }
   const s = await main(env, f.deps)
   assert.equal(s.exitCode, 0)
   assert.deepEqual(s.outputs, { score: '92', critical: '0' })
-  assert.deepEqual(f.calls[0].args.slice(-1), ['testpulse@^0.2'])
+  assert.deepEqual(f.calls[0].args.slice(-1), ['testpulse@^0.5'])
+  const cliCalls = f.calls.filter(c => c.cmd !== 'npm')
+  assert.equal(cliCalls.length, 1, 'analysis must run in a single CLI invocation')
   assert.match(f.files.get('/out'), /score=92\ncritical=0\n/)
   assert.match(f.files.get('/sum'), /quality score 92\/100/)
 })
@@ -66,16 +101,93 @@ test('install failure is reported, not swallowed', async () => {
   assert.ok(f.lines.some(l => l.includes('could not install testpulse@9.9.9')))
 })
 
-test('--push goes only on the text run (never duplicated by the json/sarif runs); the token stays out of argv', async () => {
+test('single-pass CLI carries --push, --json-output, and --sarif-output once; token stays out of argv', async () => {
   const f = fakes()
-  await main({ TP_API_URL: 'https://tp.example', TP_PROJECT: 'proj', TP_TOKEN: 'secret-token', TP_UPLOAD_SARIF: 'true', TP_CHANGED_SINCE: 'origin/main', TP_JUNIT: 'r/*.xml' }, f.deps)
+  const state = await main({
+    TP_API_URL: 'https://tp.example',
+    TP_PROJECT: 'proj',
+    TP_TOKEN: 'secret-token',
+    TP_UPLOAD_SARIF: 'true',
+    TP_CHANGED_SINCE: 'origin/main',
+    TP_JUNIT: 'r/*.xml'
+  }, f.deps)
   const cliCalls = f.calls.filter(c => c.cmd !== 'npm')
-  const pushes = cliCalls.filter(c => c.args.includes('--push'))
-  assert.equal(pushes.length, 1)
-  assert.deepEqual(pushes[0].args.slice(pushes[0].args.indexOf('--push')), ['--push', 'https://tp.example', '--project', 'proj', '--no-exit'])
-  for (const c of cliCalls) { assert.ok(c.args.includes('--changed-since') && c.args.includes('--junit')); assert.ok(!c.args.some(a => a.includes('secret-token'))) }
-  assert.equal(cliCalls.length, 3)
-  assert.ok(cliCalls.some(c => c.args.includes('sarif')))
+  assert.equal(cliCalls.length, 1, 'text + json + sarif + push must execute in ONE CLI run')
+  const args = cliCalls[0].args
+  assert.ok(args.includes('--push') && args.includes('--project'))
+  assert.ok(args.includes('--json-output') && args.includes('--sarif-output'))
+  assert.ok(args.includes('--changed-since') && args.includes('--junit'))
+  assert.ok(!args.some(a => a.includes('secret-token')))
+  assert.ok(state.outputs['sarif-file'])
+})
+
+test('openapi input runs security-coverage, embeds Markdown table in summary & PR comment, merges SARIF, and enforces gates', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-sec-ev-'))
+  const event = path.join(dir, 'event.json')
+  writeFileSync(event, JSON.stringify({ pull_request: { number: 12 } }))
+  const posted = []
+  const fetch = async (url, opts = {}) => {
+    if (!opts.method) return { ok: true, status: 200, json: async () => [] }
+    posted.push(JSON.parse(opts.body).body)
+    return { ok: true, status: 201, json: async () => ({}) }
+  }
+
+  const f = fakes({ score: 95, criticals: 0, secReport: defaultSecReport({ coveragePct: 50 }) })
+  const state = await main({
+    TP_PATH: 'tests',
+    TP_OPENAPI: 'openapi.yaml',
+    TP_UPLOAD_SARIF: 'true',
+    TP_MIN_SECURITY_COVERAGE: '70',
+    TP_FAIL_ON_SECURITY_GAP: 'critical',
+    TP_CHANGED_SINCE: 'origin/main',
+    GITHUB_STEP_SUMMARY: '/sum',
+    GITHUB_OUTPUT: '/out',
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_EVENT_PATH: event,
+    GITHUB_TOKEN: 'tok',
+    GITHUB_REPOSITORY: 'org/repo'
+  }, { ...f.deps, fetch })
+
+  assert.equal(state.exitCode, 1, 'should fail on min-security-coverage and critical gap')
+  assert.equal(state.outputs['security-coverage'], '50')
+  assert.equal(state.outputs['security-gaps'], '1')
+
+  // Summary and PR comment both contain the security coverage Markdown table
+  for (const body of [f.files.get('/sum'), posted[0]]) {
+    assert.match(body, /Security coverage: 50%/)
+    assert.match(body, /\| ENDPOINT \| AUTH \| 401 \| 403 \| BOLA \| INPUT \|/)
+    assert.match(body, /`POST \/orders`/)
+  }
+
+  // Merged SARIF contains both runs (Testpulse + Testpulse Security Coverage)
+  const mergedSarif = JSON.parse(readFileSync(state.outputs['sarif-file'], 'utf-8'))
+  assert.equal(mergedSarif.runs.length, 2)
+  assert.equal(mergedSarif.runs[1].tool.driver.name, 'Testpulse Security Coverage')
+
+  // security-coverage receives --openapi-base when changed-since is set
+  const secCall = f.calls.find(c => c.args[1] === 'security-coverage')
+  assert.ok(secCall)
+  assert.ok(secCall.args.includes('--openapi-base') && secCall.args.includes('origin/main'))
+
+  // Passing thresholds exit 0
+  const passF = fakes({ score: 95, criticals: 0, secReport: defaultSecReport({ coveragePct: 80, gaps: [{ check: 'undocumented-endpoint-tested', severity: 'info', verb: 'GET', path: '/x', detail: 'x' }] }) })
+  const passState = await main({
+    TP_PATH: 'tests',
+    TP_OPENAPI: 'openapi.yaml',
+    TP_MIN_SECURITY_COVERAGE: '70',
+    TP_FAIL_ON_SECURITY_GAP: 'warning'
+  }, passF.deps)
+  assert.equal(passState.exitCode, 0)
+
+  // Pipe escaping in Markdown table
+  const md = renderSecurityCoverageMarkdown({
+    coveragePct: 100,
+    satisfiedChecks: 1,
+    applicableChecks: 1,
+    rows: [{ verb: 'GET', path: '/a|b`c', secured: false, covered: {}, applicable: {} }],
+    gaps: []
+  })
+  assert.match(md, /GET \/a\\\|b'c/)
 })
 
 test('PR comment is created once and then updated in place; read-only tokens only warn', async () => {
@@ -109,7 +221,10 @@ test('PR comment is created once and then updated in place; read-only tokens onl
 test('hostile analyzer output cannot issue workflow commands or escape the comment code block', async () => {
   const hostile = 'x\n::error file=README.md::injected\n````\n@someone\n'
   const f = fakes()
-  const run = (cmd, args) => (cmd !== 'npm' && !args.includes('--output') ? { code: 0, stdout: hostile, stderr: '' } : f.deps.run(cmd, args))
+  const run = (cmd, args) => {
+    const r = f.deps.run(cmd, args)
+    return cmd !== 'npm' ? { ...r, stdout: hostile } : r
+  }
   await main({ GITHUB_STEP_SUMMARY: '/sum' }, { ...f.deps, run })
   const stop = f.lines.findIndex(l => l.startsWith('::stop-commands::'))
   const resume = f.lines.indexOf(`::${f.lines[stop].split('::')[2]}::`)
@@ -145,7 +260,9 @@ test('npm install runs without scripts, and neither it nor the CLI sees the repo
 
 test('path rejects CLI subcommand collisions, workflow commands are escaped, and TP_LOCAL_CLI skips npm install', async () => {
   assert.throws(() => parseInputs({ TP_PATH: 'judge' }), /collides with a CLI subcommand/)
-  assert.throws(() => parseInputs({ TP_PATH: 'audit-mcp' }), /collides with a CLI subcommand/)
+  assert.throws(() => parseInputs({ TP_PATH: 'mcp' }), /collides with a CLI subcommand/)
+  assert.throws(() => parseInputs({ TP_PATH: 'baseline' }), /collides with a CLI subcommand/)
+  assert.throws(() => parseInputs({ TP_PATH: 'init' }), /collides with a CLI subcommand/)
   assert.equal(parseInputs({ TP_PATH: './judge' }).path, './judge')
 
   assert.equal(escapeWorkflowCommand('100%\r\n::error::bad'), '100%25%0D%0A::error::bad')

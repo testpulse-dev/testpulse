@@ -1,6 +1,31 @@
-# Configuration, suppression and scoring
+# Configuration, suppression, baseline and scoring
 
 ## Suppressing false positives
+
+### 1. Inline suppressions
+
+Suppress a specific finding directly on the line before it:
+
+```ts
+// Playwright / TypeScript / JavaScript / Java:
+// testpulse-disable-next-line no-hard-wait -- animation takes 150ms to settle
+await page.waitForTimeout(150)
+
+// Multiple rules on the same line:
+// testpulse-disable-next-line no-hard-wait, no-css-selector -- legacy widget
+```
+
+```gherkin
+# Karate / Gherkin (.feature):
+# testpulse-disable-next-line karate-print-in-test -- staging rollout trace
+* print response
+```
+
+- Inline suppressions are counted and reported in both text (`Suppressed inline: N`) and JSON output.
+- Pass `--no-inline-ignore` to disable inline comments for a run.
+- Set `"requireIgnoreReason": true` in `.testpulse/config.json` to require `-- <reason>` on every inline directive (directives without a reason are ignored and reported).
+
+### 2. `.testpulse/ignores.json` (fingerprint ignores)
 
 ```bash
 # print fingerprints
@@ -23,7 +48,33 @@ testpulse ./e2e --print-fingerprints
 
 Ignores can also be managed from the dashboard UI. Stale ignores (fingerprint no longer matches any issue) are surfaced in the report and dashboard.
 
-### `.testpulse/config.json`
+---
+
+## Baseline / ratchet mode (legacy suites)
+
+Adopt Testpulse on an existing suite without fixing every legacy finding first:
+
+```bash
+# Snapshot current issue fingerprints into .testpulse/baseline.json
+npx testpulse baseline ./e2e
+
+# Normal runs auto-apply .testpulse/baseline.json:
+# - existing baseline findings do NOT block CI
+# - NEW critical findings still fail with exit 1
+npx testpulse ./e2e
+
+# Shrink the baseline once teams fix old findings (never adds new ones)
+npx testpulse baseline ./e2e --prune
+```
+
+- Pass `--baseline <file>` to use a custom baseline file, or `--no-baseline` to ignore `.testpulse/baseline.json` and view all findings.
+- When baseline findings are fixed, the report tells you how many entries can be pruned via `testpulse baseline --prune`.
+
+---
+
+## `.testpulse/config.json`
+
+Create a starter config automatically with `npx testpulse init` (or `npx testpulse init --baseline`):
 
 ```json
 {
@@ -31,13 +82,17 @@ Ignores can also be managed from the dashboard UI. Stale ignores (fingerprint no
     "karate-endpoint-coverage-overlap": "off",
     "karate-print-in-test": { "severity": "warning" }
   },
-  "ignoreFiles": ["**/legacy/**", "**/generated/**"]
+  "ignoreFiles": ["**/legacy/**", "**/generated/**"],
+  "productionDomains": ["api.mycompany.com"],
+  "requireIgnoreReason": false
 }
 ```
 
 Some rules are **off by default** because they measured as noise on real suites (marked in [RULES.md](RULES.md)); enable one with `"karate-endpoint-coverage-overlap": {}` or `{ "off": false }`.
 
-### Scoring
+---
+
+## Scoring
 
 Since 0.4.0 the score measures density, not an absolute count (formula version 2, reported as `scoreVersion` in JSON):
 
@@ -54,9 +109,6 @@ handful of tests does not decide the number. The report also shows:
 - **clean files**: the share of analysed files with no finding at all.
 - **tests analysed** and **findings per 100 tests**.
 
-A critical issue still makes the CLI exit 1 (unless `--no-exit`), whatever the score. The weights and the divisor are a judgement, not
+A critical issue still makes the CLI exit 1 (unless `--no-exit` or present in `.testpulse/baseline.json`), whatever the score. The weights and the divisor are a judgement, not
 a calibration against outcomes such as escaped defects. Cucumber step-definition files add findings but no tests, because the tests
 are the scenarios in the feature files.
-
-The old formula (version 1) subtracted 10 per critical and 3 per other finding from 100, so suites with more than about 34 findings scored 0.
-Scores from the two formulas are not comparable; if you use `min-score` or a dashboard history, expect a one-time jump.

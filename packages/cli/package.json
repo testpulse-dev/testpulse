@@ -1,6 +1,6 @@
 {
   "name": "testpulse",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Static analysis for test suites: finds tests that pass but verify nothing, plus security-test gaps (Playwright, Karate, Cucumber; early Selenium Java)",
   "license": "MIT",
   "keywords": [

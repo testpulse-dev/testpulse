@@ -22,13 +22,16 @@ with no findings, and findings per 100 tests. The weights (10 / 3 / 1) are a jud
 ## Commands
 
 ```bash
-npx testpulse <path>                                   # analyse a directory
+npx testpulse <path>                                   # analyse a directory or file
+npx testpulse init [--baseline]                        # detect tests/OpenAPI, create config & CI YAML
+npx testpulse baseline <path> [--prune]                # snapshot or prune legacy findings baseline
+npx testpulse mcp                                      # start built-in read-only MCP server (stdio)
 npx testpulse <path> --changed-since origin/main       # only files changed vs a git ref
 npx testpulse <path> --format sarif --output out.sarif # SARIF for GitHub code scanning (also: json)
-npx testpulse security-coverage <tests> --openapi openapi.yaml [--fail-on critical] [--min-coverage 70]
+npx testpulse security-coverage <tests> --openapi openapi.yaml [--format sarif] [--openapi-base origin/main] [--scaffold playwright|karate]
 npx testpulse ai-coverage <tests>
 npx testpulse audit-mcp --stdio "npx -y some-mcp-server"
-npx testpulse judge <path>                             # optional LLM review, needs ANTHROPIC_API_KEY
+npx testpulse judge <path>                             # optional LLM review (Anthropic or OpenAI-compatible)
 ```
 
 ## GitHub Action
@@ -41,19 +44,22 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: barurb1996/testpulse@v0.4.2
+  - uses: barurb1996/testpulse@v0.5.0
     with:
       path: ./e2e
       min-score: 60
+      openapi: ./openapi.yaml
+      fail-on-security-gap: critical
 ```
 
-Suppress a finding with its fingerprint in `.testpulse/ignores.json`, and tune rules in `.testpulse/config.json`
+Suppress findings inline (`// testpulse-disable-next-line <rule> -- <reason>` or `# ...` in Karate), snapshot legacy debt with `testpulse baseline`, suppress by fingerprint in `.testpulse/ignores.json`, and tune rules in `.testpulse/config.json`
 (see the repository README).
 
 ## Privacy
 
 Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to your own Testpulse server. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
-`judge` sends test code (credentials redacted) to the Anthropic API (default model `claude-haiku-4-5-20251001`), and only when you run that command.
+`judge` sends test code (credentials redacted, wrapped in per-call random prompt isolation boundaries) to Anthropic or any OpenAI-compatible endpoint (OpenAI, Gemini, local Ollama), and only when you run that command.
+`mcp` runs locally over stdio with workspace path confinement and secret redaction.
 `audit-mcp --stdio` starts the command you give it on your machine.
 
 ## Limits

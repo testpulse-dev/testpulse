@@ -76,4 +76,4 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 
 ## Not rules, but commands
 
-`security-coverage` (OpenAPI × tests matrix), `ai-coverage` (OWASP LLM test coverage), `audit-mcp` and `judge` are separate commands, documented in [docs/CLI.md](CLI.md).
+`security-coverage` (OpenAPI × tests matrix, SARIF, diff & scaffolding), `mcp` (built-in stdio MCP server), `baseline` (ratchet mode), `init`, `ai-coverage` (OWASP LLM test coverage), `audit-mcp` and `judge` are separate commands, documented in [docs/CLI.md](CLI.md) and [docs/MCP.md](MCP.md).

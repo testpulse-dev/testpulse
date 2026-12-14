@@ -12,6 +12,7 @@ import { buildKarateContext, type KarateProjectContext } from './parsers/karate-
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
 import { fingerprintFor } from './utils/fingerprint.js'
+import { parseInlineDirectives, checkInlineSuppression } from './utils/inline-ignore.js'
 import { redactSecrets } from './utils/redact.js'
 import { oneLine } from './utils/text.js'
 import {
@@ -33,11 +34,16 @@ type Framework = 'playwright' | 'karate' | 'cucumber-ts' | 'cucumber-java' | 'se
 
 export interface AnalyzeOptions {
   skipIgnores?: boolean
+  skipInlineIgnores?: boolean
+  /** Optional explicit list of file paths (absolute) to restrict analysis to. */
+  onlyFiles?: string[]
 }
 
 export interface AnalyzeOutcome {
   results: AnalysisResult[]
   suppressed: number
+  inlineSuppressed: number
+  inlineSuppressedMissingReason: number
   staleIgnoreFingerprints: string[]
   endpoints: EndpointCoverage[]
   config: ResolvedConfig
@@ -134,11 +140,16 @@ function enrichAndFilter(
   rootDir: string,
   resolved: ResolvedConfig,
   skipIgnores: boolean,
+  skipInlineIgnores: boolean,
   seenFingerprints: Set<string>
-): { kept: Issue[]; suppressedCount: number } {
+): { kept: Issue[]; suppressedCount: number; inlineSuppressedCount: number; inlineMissingReasonCount: number } {
   const relPath = path.relative(rootDir, absolutePath).replace(/\\/g, '/')
   const kept: Issue[] = []
   let suppressedCount = 0
+  let inlineSuppressedCount = 0
+  let inlineMissingReasonCount = 0
+  const directives = skipInlineIgnores ? null : parseInlineDirectives(sourceLines, absolutePath)
+  const requireReason = Boolean(resolved.config?.requireIgnoreReason)
 
   for (const issue of rawIssues) {
     if (shouldSkipRule(issue.rule, resolved.config)) continue
@@ -161,25 +172,62 @@ function enrichAndFilter(
       continue
     }
 
+    if (directives) {
+      const inline = checkInlineSuppression(directives, issue.line, issue.rule, requireReason)
+      if (inline.suppressed) {
+        inlineSuppressedCount++
+        continue
+      }
+      if (inline.missingReason) {
+        inlineMissingReasonCount++
+      }
+    }
+
     kept.push(enriched)
   }
 
-  return { kept, suppressedCount }
+  return { kept, suppressedCount, inlineSuppressedCount, inlineMissingReasonCount }
 }
 
 export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): Promise<AnalyzeOutcome> {
-  const resolved = await loadConfig(dir)
-  const entries = (await readdir(dir, { recursive: true })).filter(e => !inSkippedDir(String(e)))
-  const candidates: { framework: Framework; absolutePath: string; relPath: string }[] = []
+  const targetStat = await stat(dir)
+  const isSingleFile = targetStat.isFile()
+  const baseDir = isSingleFile ? path.dirname(dir) : dir
+  const resolved = await loadConfig(baseDir)
 
-  for (const rel of entries) {
-    if (typeof rel !== 'string') continue
-    const absolutePath = path.join(dir, rel)
-    const framework = await pickFramework(rel, absolutePath)
-    if (!framework) continue
-    const relPath = path.relative(dir, absolutePath).replace(/\\/g, '/')
-    if (isFileIgnored(relPath, resolved.fileGlobs)) continue
-    candidates.push({ framework, absolutePath, relPath })
+  const candidates: { framework: Framework; absolutePath: string; relPath: string }[] = []
+  let allJavaFiles: string[] = []
+
+  if (isSingleFile) {
+    const fileName = path.basename(dir)
+    const framework = await pickFramework(fileName, dir)
+    if (framework) {
+      candidates.push({ framework, absolutePath: dir, relPath: fileName })
+      if (framework === 'selenium-java' || framework === 'cucumber-java') allJavaFiles = [dir]
+    }
+  } else if (opts.onlyFiles && opts.onlyFiles.length > 0) {
+    for (const absFile of opts.onlyFiles) {
+      const rel = path.relative(baseDir, absFile)
+      if (inSkippedDir(rel)) continue
+      const framework = await pickFramework(rel, absFile)
+      if (!framework) continue
+      const relPath = rel.replace(/\\/g, '/')
+      if (isFileIgnored(relPath, resolved.fileGlobs)) continue
+      candidates.push({ framework, absolutePath: absFile, relPath })
+      if (absFile.endsWith('.java')) allJavaFiles.push(absFile)
+    }
+  } else {
+    const entries = (await readdir(baseDir, { recursive: true })).filter(e => !inSkippedDir(String(e)))
+    for (const rel of entries) {
+      if (typeof rel !== 'string') continue
+      const absolutePath = path.join(baseDir, rel)
+      if (rel.endsWith('.java')) allJavaFiles.push(absolutePath)
+      const framework = await pickFramework(rel, absolutePath)
+      if (!framework) continue
+      const relPath = path.relative(baseDir, absolutePath).replace(/\\/g, '/')
+      if (isFileIgnored(relPath, resolved.fileGlobs)) continue
+      candidates.push({ framework, absolutePath, relPath })
+    }
   }
 
   const karateFiles = candidates.filter(c => c.framework === 'karate').map(c => c.absolutePath)
@@ -187,11 +235,13 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
 
   const javaCandidates = candidates.some(c => c.framework === 'selenium-java' || c.framework === 'cucumber-java')
   const javaIndex = javaCandidates
-    ? await buildJavaIndex(entries.filter((e): e is string => typeof e === 'string' && e.endsWith('.java')).map(e => path.join(dir, e)))
+    ? await buildJavaIndex(allJavaFiles)
     : undefined
 
   const seenFingerprints = new Set<string>()
   let totalSuppressed = 0
+  let totalInlineSuppressed = 0
+  let totalInlineMissingReason = 0
   const results: AnalysisResult[] = []
   const playwrightEndpoints: EndpointCoverage[] = []
 
@@ -219,20 +269,23 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       try {
         hygieneRaw = scanSecurityHygiene(source, { productionDomains: resolved.config?.productionDomains })
       } catch (err) {
-        console.error(`testpulse: security-hygiene scan failed for ${path.relative(dir, absolutePath)}: ${err instanceof Error ? err.message : err}`)
+        console.error(`testpulse: security-hygiene scan failed for ${path.relative(baseDir, absolutePath)}: ${err instanceof Error ? err.message : err}`)
       }
       const hygiene = hygieneRaw.filter(i => !(i.rule === 'hardcoded-secret' && credentialLines.has(i.line)))
       const raw = [...parsed, ...hygiene, ...scanAiApp(source)]
-      const { kept, suppressedCount } = enrichAndFilter(
+      const { kept, suppressedCount, inlineSuppressedCount, inlineMissingReasonCount } = enrichAndFilter(
         raw,
         absolutePath,
         source.split(/\r?\n/),
-        dir,
+        baseDir,
         resolved,
         opts.skipIgnores ?? false,
+        opts.skipInlineIgnores ?? false,
         seenFingerprints
       )
       totalSuppressed += suppressedCount
+      totalInlineSuppressed += inlineSuppressedCount
+      totalInlineMissingReason += inlineMissingReasonCount
       results.push({ file: absolutePath, issues: kept, tests: testCount, ...(parseError ? { parseError } : {}) })
     } catch (err) {
       results.push({ file: absolutePath, issues: [], parseError: oneLine(err instanceof Error ? err.message : String(err)) })
@@ -261,5 +314,13 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
 
   endpoints.push(...playwrightEndpoints)
 
-  return { results, suppressed: totalSuppressed, staleIgnoreFingerprints, endpoints, config: resolved }
+  return {
+    results,
+    suppressed: totalSuppressed,
+    inlineSuppressed: totalInlineSuppressed,
+    inlineSuppressedMissingReason: totalInlineMissingReason,
+    staleIgnoreFingerprints,
+    endpoints,
+    config: resolved
+  }
 }

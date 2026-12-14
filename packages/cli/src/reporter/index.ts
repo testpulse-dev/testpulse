@@ -10,10 +10,19 @@ export interface Summary {
   details: ScoreResult
 }
 
+export interface BaselineSummary {
+  existingCount: number
+  resolvedCount: number
+  baselineTotal: number
+}
+
 export interface ReportOptions {
   suppressed?: number
+  inlineSuppressed?: number
+  inlineSuppressedMissingReason?: number
   staleIgnoreFingerprints?: string[]
   showFingerprints?: boolean
+  baseline?: BaselineSummary
 }
 
 export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): Summary {
@@ -32,7 +41,7 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
   })
   const score = details.score
 
-  console.log(`Scanned ${results.length} files\n`)
+  console.log(`Scanned ${results.length} files${opts.baseline ? ' (baseline active — showing new findings only)' : ''}\n`)
 
   for (const result of results) {
     if (result.issues.length === 0) continue
@@ -58,11 +67,26 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
   console.log(`  Clean files:           ${details.cleanFilesPercent}% (${clean}/${results.length})`)
   console.log(`  Findings per 100 tests: ${details.findingsPer100Tests} (${critical} critical, ${warning} warning, ${info} info)`)
   if (critical > 0) {
-    console.log(`Critical issues: ${critical} — fix before merging`)
+    console.log(`Critical issues${opts.baseline ? ' (new)' : ''}: ${critical} — fix before merging`)
+  }
+
+  if (opts.baseline) {
+    console.log(`Baseline debt: ${opts.baseline.existingCount} existing issue(s) in baseline (not blocking CI)`)
+    if (opts.baseline.resolvedCount > 0) {
+      console.log(`Baseline progress: ${opts.baseline.resolvedCount} baseline issue(s) fixed — run \`testpulse baseline --prune\` to shrink baseline`)
+    }
   }
 
   if (opts.suppressed && opts.suppressed > 0) {
     console.log(`Suppressed via .testpulse/ignores.json: ${opts.suppressed}`)
+  }
+
+  if (opts.inlineSuppressed && opts.inlineSuppressed > 0) {
+    console.log(`Suppressed inline: ${opts.inlineSuppressed}`)
+  }
+
+  if (opts.inlineSuppressedMissingReason && opts.inlineSuppressedMissingReason > 0) {
+    console.log(`Ignored ${opts.inlineSuppressedMissingReason} inline suppression(s) without reason (requireIgnoreReason is enabled — add \`-- <reason>\`)`)
   }
 
   if (opts.staleIgnoreFingerprints && opts.staleIgnoreFingerprints.length > 0) {

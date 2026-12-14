@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.0 — 2026-12-14
+
+Built-in MCP server for AI coding agents, OpenAPI `security-coverage` in GitHub Actions / SARIF / diff / scaffold mode, zero-friction onboarding DX (inline suppressions, baseline ratchet mode, `init`, strict CLI argument parsing), and universal OpenAI-compatible LLM support in `judge`.
+
+### Added
+- **Built-in MCP server (`testpulse mcp`)**:
+  - Zero-dependency stdio JSON-RPC 2.0 MCP server (`packages/cli/src/mcp/server.ts`, `packages/cli/src/commands/mcp.ts`) with clean `stdout` isolation (diagnostics strictly on `stderr`).
+  - Exposes three read-only annotated tools (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`): `testpulse_analyze`, `testpulse_security_coverage`, and `testpulse_list_rules`.
+  - Enforces workspace root path confinement (blocking `..`, out-of-workspace paths, null bytes, and escaping symlinks), `redactSecrets()` on all output, and per-call time/size limits.
+  - Added [docs/MCP.md](docs/MCP.md) with configuration snippets for Claude Code, Cursor, VS Code, and Antigravity.
+- **Security coverage SARIF, git-diff mode, deterministic scaffolding, and GitHub Action integration**:
+  - Added `--format sarif`, `--output <file>`, `--json-output`, and `--sarif-output` to `testpulse security-coverage`, anchoring each gap to the operation's line in the OpenAPI YAML/JSON spec.
+  - Added diff-aware OpenAPI filtering (`--openapi-base <ref>` / `--changed-since <ref>`) to focus on endpoints added or modified against a base git ref.
+  - Added deterministic `--scaffold [playwright|karate]` generator producing runnable skeleton tests for missing 401, 403, BOLA/IDOR, and 400/422 input-validation checks.
+  - Added `openapi`, `min-security-coverage`, and `fail-on-security-gap` (`critical|warning|none`) inputs and `security-coverage` / `security-gaps` outputs to `action.yml` and `action/run.mjs`, rendering a Markdown security matrix in PR comments and `GITHUB_STEP_SUMMARY` and merging security-coverage SARIF runs when `upload-sarif: true`.
+- **Zero-friction DX for legacy repositories**:
+  - Added inline suppressions (`// testpulse-disable-next-line <rule>[, <rule>] [-- reason]` for JS/TS/Java and `# testpulse-disable-next-line ...` for Karate/Gherkin), `--no-inline-ignore`, and `requireIgnoreReason: true` in `.testpulse/config.json`.
+  - Added baseline / ratchet mode (`testpulse baseline [path]`, `testpulse baseline --prune`, auto-loading `.testpulse/baseline.json`, `--baseline [file]`, `--no-baseline`) separating new findings from non-blocking legacy baseline debt and reporting fixed baseline entries.
+  - Added `testpulse init [path] [--baseline] [--force]` to auto-detect test directories and OpenAPI specs, scaffold `.testpulse/config.json`, optionally record an initial baseline, and print a ready-to-paste GitHub Actions workflow.
+- **Universal LLM provider & prompt isolation for `judge`**:
+  - Added OpenAI-compatible `/v1/chat/completions` support (`TESTPULSE_JUDGE_PROVIDER=openai`, `OPENAI_API_KEY` / `TESTPULSE_JUDGE_API_KEY`, `TESTPULSE_JUDGE_BASE_URL`) for OpenAI, Gemini OpenAI-compat, and local Ollama alongside Anthropic.
+  - Wrapped untrusted test/module code in per-call random boundary delimiters referenced in the system prompt and added strict runtime schema validation of judge evaluations.
+
+### Changed
+- **CLI architecture & performance**:
+  - Modularized subcommands into `packages/cli/src/commands/*.ts` and migrated argument parsing to Node 20's `util.parseArgs` (rejecting unknown flags with exit code `2` instead of treating typos as paths).
+  - Added single-pass multi-format output flags (`--json-output`, `--sarif-output`) and optimized `action/run.mjs` to execute the main CLI analysis **once** instead of three times.
+
 ## 0.4.2 — 2026-12-14
 
 Security hardening, functional bug fixes, Windows compatibility, and performance improvements across the CLI, dashboard API, web UI, and GitHub Action.

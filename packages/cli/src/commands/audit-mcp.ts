@@ -1,0 +1,69 @@
+import { readdir, readFile } from 'fs/promises'
+import path from 'path'
+import { analyseTools, listToolsHttp, listToolsStdio } from '../mcp/audit.js'
+import { oneLine } from '../utils/text.js'
+import { parseStrictArgs } from './shared.js'
+
+const USAGE = 'Usage: testpulse audit-mcp (--stdio "<command args>" | --url <endpoint>) [--tests <dir>] [--fail-on critical]\nNote: --stdio runs the given command on this machine; only audit servers you trust enough to start.'
+
+export async function runAuditMcp(argv: string[]): Promise<void> {
+  const { values } = parseStrictArgs(argv, {
+    stdio: { type: 'string' },
+    url: { type: 'string' },
+    tests: { type: 'string' },
+    'fail-on': { type: 'string' },
+    help: { type: 'boolean', short: 'h' }
+  }, USAGE)
+
+  if (values.help) {
+    console.log(USAGE)
+    return
+  }
+
+  const stdio = typeof values.stdio === 'string' ? values.stdio : undefined
+  const url = typeof values.url === 'string' ? values.url : undefined
+  const testsDir = typeof values.tests === 'string' ? values.tests : undefined
+  let failOn = false
+  if (typeof values['fail-on'] === 'string') {
+    if (values['fail-on'] !== 'critical') {
+      console.error('--fail-on must be critical')
+      process.exit(2)
+    }
+    failOn = true
+  }
+
+  if (!stdio && !url) {
+    console.error(USAGE)
+    process.exit(2)
+  }
+
+  let tools
+  try {
+    if (stdio) {
+      const [cmd, ...cmdArgs] = stdio.split(/\s+/).filter(Boolean)
+      tools = await listToolsStdio(cmd, cmdArgs)
+    } else {
+      tools = await listToolsHttp(url!)
+    }
+  } catch (err) {
+    console.error(`audit-mcp failed: ${err instanceof Error ? err.message : err}`)
+    process.exit(2)
+  }
+
+  let testedText: string | undefined
+  if (testsDir) {
+    const base = path.resolve(process.cwd(), testsDir)
+    const files = (await readdir(base, { recursive: true })).filter((f): f is string => typeof f === 'string' && /\.(ts|js|py|java|feature|json)$/.test(f) && !/node_modules/.test(f))
+    testedText = (await Promise.all(files.map(f => readFile(path.join(base, f), 'utf-8').catch(() => '')))).join('\n')
+  }
+
+  const findings = analyseTools(tools, testedText)
+  console.log(`\nTestpulse — MCP audit: ${tools.length} tool(s)\n`)
+  const order = { critical: 0, warning: 1, info: 2 } as const
+  for (const f of [...findings].sort((a, b) => order[a.severity] - order[b.severity])) {
+    console.log(`  ${f.severity === 'critical' ? '✗' : f.severity === 'warning' ? '⚠' : 'ℹ'} [${f.check}] ${oneLine(f.tool)}: ${oneLine(f.detail)}`)
+  }
+  if (findings.length === 0) console.log('  No findings.')
+  console.log()
+  if (failOn && findings.some(f => f.severity === 'critical')) process.exitCode = 1
+}

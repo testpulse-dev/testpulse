@@ -8,8 +8,8 @@ import { extractTestCases } from '../parsers/playwright-model.js'
 import { parseFeature } from '../parsers/karate.js'
 import { isJsxFile } from '../parsers/jsx.js'
 import { redactSecrets } from '../rules/security-hygiene.js'
-import { callJudge, type Evaluation } from './client.js'
-import { PROMPT_VERSION } from './prompt.js'
+import { callJudge, type Evaluation, type JudgeProvider } from './client.js'
+import { createBoundaryNonce, PROMPT_VERSION, wrapUntrustedCode } from './prompt.js'
 import type { Issue } from '../types.js'
 
 export interface JudgedFile {
@@ -21,6 +21,7 @@ export interface JudgedFile {
 export interface JudgeOptions {
   apiKey: string
   model: string
+  provider?: JudgeProvider
   baseUrl?: string
   cacheDir?: string
   maxFileChars?: number
@@ -104,14 +105,19 @@ export async function judgeFile(filePath: string, staticIssues: Issue[], opts: J
   const findings = staticIssues.length
     ? staticIssues.map(i => `- line ${i.line} [${i.rule}] ${i.message}`).join('\n')
     : '(none)'
-  const content = [
+  const untrustedSection = [
     `<test_file path="${path.basename(filePath)}">\n${source}\n</test_file>`,
-    ...imports.map(i => `<module_under_test path="${i.rel}">\n${i.text}\n</module_under_test>`),
+    ...imports.map(i => `<module_under_test path="${i.rel}">\n${i.text}\n</module_under_test>`)
+  ].join('\n\n')
+  const trustedSection = [
     `<static_findings>\n${findings}\n</static_findings>`,
     `<tests_to_evaluate>\n${tests.map(t => `- "${t.name}" (line ${t.line})`).join('\n')}\n</tests_to_evaluate>`
   ].join('\n\n')
 
-  const key = createHash('sha256').update(`${PROMPT_VERSION}|${opts.model}|${content}`).digest('hex')
+  // Cache key is computed before adding the per-call random boundary nonce so caching stays deterministic.
+  const provider = opts.provider ?? 'anthropic'
+  const cacheInput = `${PROMPT_VERSION}|${provider}|${opts.model}|${untrustedSection}\n\n${trustedSection}`
+  const key = createHash('sha256').update(cacheInput).digest('hex')
   const cacheFile = opts.cacheDir ? path.join(opts.cacheDir, `${key}.json`) : null
   if (cacheFile && existsSync(cacheFile)) {
     try {
@@ -120,7 +126,16 @@ export async function judgeFile(filePath: string, staticIssues: Issue[], opts: J
     } catch { /* corrupt cache entry: fall through and re-judge */ }
   }
 
-  const evals = await callJudge(content, { apiKey: opts.apiKey, model: opts.model, baseUrl: opts.baseUrl })
+  const boundaryNonce = createBoundaryNonce()
+  const content = `${wrapUntrustedCode(untrustedSection, boundaryNonce)}\n\n${trustedSection}`
+
+  const evals = await callJudge(content, {
+    apiKey: opts.apiKey,
+    model: opts.model,
+    provider,
+    baseUrl: opts.baseUrl,
+    boundaryNonce
+  })
   if (cacheFile) {
     await mkdir(opts.cacheDir!, { recursive: true })
     await writeFile(cacheFile, JSON.stringify(evals))

@@ -42,10 +42,11 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
 
 - **Tests that pass but verify nothing.** Missing, tautological and weak assertions, swallowed errors, commented-out assertions (`// expect(...)` and `// await expect(...)`), API tests that check a 2xx
   status and never look at the data, duplicated scenarios, flaky waits. Supports Playwright (including 3-argument `test(title, { tag, annotation }, fn)`), Karate, Cucumber (JS/TS and Java), and early Selenium (Java).
-- **Security gaps against your OpenAPI spec.** Which endpoints have no test for 401, 403, another user's resource (BOLA/IDOR) or invalid input:
+- **Security gaps against your OpenAPI spec.** Which endpoints have no test for 401, 403, another user's resource (BOLA/IDOR) or invalid input — with SARIF output (`--format sarif`), git-diff mode (`--openapi-base origin/main`), and deterministic test scaffolding (`--scaffold playwright|karate`):
 
   ```bash
   npx testpulse security-coverage ./tests --openapi openapi.yaml --min-coverage 60
+  npx testpulse security-coverage ./tests --openapi openapi.yaml --scaffold playwright
   ```
 
   ```text
@@ -59,6 +60,8 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
   ```
 
   Works for Karate and Playwright API tests.
+- **Built-in MCP server (`npx testpulse mcp`).** Let Claude Code, Cursor, VS Code, or Antigravity run `testpulse_analyze`, `testpulse_security_coverage`, and `testpulse_list_rules` locally over stdio with workspace path guardrails and secret redaction. See [docs/MCP.md](docs/MCP.md).
+- **Zero-friction onboarding for legacy suites.** Auto-detect tests and OpenAPI specs with `npx testpulse init`, suppress individual lines with `// testpulse-disable-next-line <rule> -- <reason>` (or `# ...` in Karate), and ratchet down legacy findings with `npx testpulse baseline` / `--prune`.
 - **Security hygiene in test code.** Hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer tokens), disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
 - **Tests of AI apps and MCP servers.** OWASP LLM test coverage (`ai-coverage`) and an audit of an MCP server's tool descriptions (`audit-mcp`).
 
@@ -74,14 +77,16 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: barurb1996/testpulse@v0.4.2
-    with:
-      path: ./e2e
-      min-score: 60
+      - uses: barurb1996/testpulse@v0.5.0
+        with:
+          path: ./e2e
+          min-score: 60
+          openapi: ./openapi.yaml
+          fail-on-security-gap: critical
 ```
 
-Add `upload-sarif: true` to get findings as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
-only files changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
+Add `upload-sarif: true` to get findings (and OpenAPI security gaps when `openapi` is set) as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
+only files and OpenAPI operations changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
 
 ## Evidence, and its limits
 
@@ -102,7 +107,7 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 ## Privacy
 
 - Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
-- `testpulse judge` is opt-in, uses **your** Anthropic API key (default model `claude-haiku-4-5-20251001`, overridable via `TESTPULSE_JUDGE_MODEL`), and sends test code only when you run that command, with credentials redacted first (pattern based, so not a guarantee).
+- `testpulse judge` is opt-in, supports **Anthropic** (`ANTHROPIC_API_KEY`, default model `claude-haiku-4-5-20251001`) and any **OpenAI-compatible** endpoint (`TESTPULSE_JUDGE_PROVIDER=openai` with OpenAI, Gemini OpenAI-compat, or local Ollama via `TESTPULSE_JUDGE_BASE_URL`), and sends test code only when you run that command — with credentials redacted and untrusted code wrapped in per-call random boundary markers.
 - `audit-mcp --stdio` starts the command you give it on your machine, so only audit servers you would run anyway.
 
 ## More
@@ -110,9 +115,10 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 | | |
 | --- | --- |
 | [docs/CLI.md](docs/CLI.md) | all flags, exit codes and subcommands |
+| [docs/MCP.md](docs/MCP.md) | built-in MCP server for Claude Code, Cursor, VS Code & Antigravity |
 | [docs/RULES.md](docs/RULES.md) | every rule (54 rules) |
-| [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, SARIF, PR comments, GHES |
-| [docs/CONFIG.md](docs/CONFIG.md) | ignores, rule config, v2 density scoring |
+| [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, security coverage, SARIF, PR comments, GHES |
+| [docs/CONFIG.md](docs/CONFIG.md) | inline ignores, baseline ratchet mode, rule config, v2 density scoring |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | how the rules were measured |
 | [docs/DASHBOARD.md](docs/DASHBOARD.md) | the self-hosted dashboard (history, flaky detection, Slack digests); early |
 | [docs/SECURITY.md](docs/SECURITY.md) · [SECURITY.md](SECURITY.md) | security model, reporting a vulnerability |

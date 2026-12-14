@@ -27,6 +27,18 @@ inputs:
     description: Upload a SARIF report to GitHub code scanning (inline annotations in Files changed). Needs security-events write permission
     required: false
     default: 'false'
+  openapi:
+    description: Path to OpenAPI spec (.yaml/.yml/.json) to run security-coverage
+    required: false
+    default: ''
+  min-security-coverage:
+    description: Fail when security coverage percentage is below this threshold (0 disables)
+    required: false
+    default: '0'
+  fail-on-security-gap:
+    description: Fail on security-coverage gaps (critical, warning, or none)
+    required: false
+    default: 'none'
 
 outputs:
   score:
@@ -35,6 +47,12 @@ outputs:
   critical:
     description: Number of critical issues
     value: ${{ steps.run.outputs.critical }}
+  security-coverage:
+    description: Security coverage percentage (0-100) when openapi is provided
+    value: ${{ steps.run.outputs.security-coverage }}
+  security-gaps:
+    description: Number of security coverage gaps when openapi is provided
+    value: ${{ steps.run.outputs.security-gaps }}
 
 runs:
   using: composite
@@ -70,6 +88,9 @@ runs:
         TP_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
         TP_CHANGED_SINCE: ${{ inputs.changed-since }}
         TP_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        TP_OPENAPI: ${{ inputs.openapi }}
+        TP_MIN_SECURITY_COVERAGE: ${{ inputs.min-security-coverage }}
+        TP_FAIL_ON_SECURITY_GAP: ${{ inputs.fail-on-security-gap }}
         GITHUB_TOKEN: ${{ github.token }}
       run: node "$GITHUB_WORKSPACE/action/run.mjs"
 

@@ -1,6 +1,14 @@
 # CLI reference
 
-## Flags
+All commands validate flags strictly using Node's built-in `util.parseArgs`: unknown flags fail fast with exit code `2` instead of being treated as file paths.
+
+## Analyse flags
+
+```bash
+npx testpulse [path] [options]
+```
+
+`<path>` can be a directory (default `./e2e`) or a single test file.
 
 | Flag | Description |
 |------|-------------|
@@ -10,9 +18,14 @@
 | `--junit <glob>` | Parse JUnit XML for pass/fail per scenario |
 | `--no-exit` | Don't exit 1 on critical issues |
 | `--no-ignore` | Skip `.testpulse/ignores.json` |
+| `--no-inline-ignore` | Skip inline `testpulse-disable-next-line` comments |
+| `--baseline [file]` | Apply a baseline file (auto-applied when `.testpulse/baseline.json` exists) |
+| `--no-baseline` | Ignore `.testpulse/baseline.json` and report all issues |
 | `--print-fingerprints` | Show issue fingerprints inline |
 | `--format <text\|sarif\|json>` | Output format; `sarif` feeds GitHub code scanning |
 | `--output <file>` | Write sarif/json to a file |
+| `--json-output <file>` | Additionally write JSON report to a file in the same run |
+| `--sarif-output <file>` | Additionally write SARIF report to a file in the same run |
 | `--changed-since <ref>` | Only report files changed vs a git ref (CI: `fetch-depth: 0`) |
 
 `node_modules`, `dist`, `build`, `target` and Playwright report directories are not analysed. A file that cannot be parsed is listed under
@@ -21,53 +34,94 @@
 ### Exit codes
 
 - `0` — no blocking findings (or `--no-exit` passed)
-- `1` — critical findings or a configured gate (`--min-coverage`, `--min-score`, `--fail-on`) did not pass
+- `1` — critical findings (new findings when a baseline is active) or a configured gate (`--min-coverage`, `--min-score`, `--fail-on`) did not pass
 - `2` — invalid arguments, runtime failure, or failed HTTP upload (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`)
 
 Uploads carrying an authentication token require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`); set `TESTPULSE_ALLOW_INSECURE_HTTP=1` only on a trusted private network.
 
-## Subcommands
+---
+
+## Onboarding & legacy repos
+
+### `init`
 
 ```bash
-# upload an OpenAPI spec as coverage targets
-npx testpulse ingest-openapi openapi.yaml --push <url> --project <slug>
-
-# ingest business docs (.txt / .md / .docx) for LLM context
-npx testpulse ingest-docs docs/ --push <url> --project <slug>
-
-# scan app source code to auto-discover endpoints
-npx testpulse scan-codebase src/ --push <url> --project <slug> --extract
+npx testpulse init [path] [--baseline] [--force]
 ```
+
+Auto-detects test directories (Playwright, Karate, Cucumber, Selenium) and OpenAPI specs (`openapi.{yaml,yml,json}`, `swagger.*`), creates `.testpulse/config.json` (preserving an existing one unless `--force`), optionally snapshots an initial `.testpulse/baseline.json` with `--baseline`, and prints a ready-to-paste `.github/workflows/testpulse.yml` block.
+
+### `baseline` (ratchet mode)
+
+```bash
+# record current findings as non-blocking legacy debt
+npx testpulse baseline ./e2e [--output .testpulse/baseline.json]
+
+# normal runs auto-apply .testpulse/baseline.json and only fail CI on NEW criticals
+npx testpulse ./e2e
+
+# remove fixed findings from the baseline without adding new ones
+npx testpulse baseline ./e2e --prune
+```
+
+See [docs/CONFIG.md](CONFIG.md) for inline suppressions, `requireIgnoreReason`, and baseline details.
 
 ---
 
-## Security coverage, AI apps, MCP and the LLM judge
-
-### Security coverage (OpenAPI x tests)
+## Built-in MCP server
 
 ```bash
-npx testpulse security-coverage ./tests --openapi openapi.yaml [--fail-on critical|warning] [--min-coverage 70] [--format json]
+npx testpulse mcp [--root <workspace-dir>]
 ```
 
-Reads `security`, `responses` and input constraints from the spec, classifies every Karate HTTP call
-(happy / 401 / 403 / cross-user / invalid-input) and prints an endpoint x test-kind matrix with gaps sorted by risk:
+Starts a read-only stdio MCP server exposing `testpulse_analyze`, `testpulse_security_coverage`, and `testpulse_list_rules`. See [docs/MCP.md](MCP.md) for client setup snippets (Claude Code, Cursor, VS Code, Antigravity) and workspace security guardrails.
+
+---
+
+## Security coverage, AI apps, MCP audit and the LLM judge
+
+### Security coverage (OpenAPI × tests)
+
+```bash
+npx testpulse security-coverage ./tests --openapi openapi.yaml \
+  [--format text|json|sarif] [--output <file>] \
+  [--json-output <file>] [--sarif-output <file>] \
+  [--openapi-base <ref> | --changed-since <ref>] \
+  [--scaffold [playwright|karate]] \
+  [--fail-on critical|warning] [--min-coverage 70]
+```
+
+Reads `security`, `responses` and input constraints from the spec, classifies every Karate or Playwright API test call
+(happy / 401 / 403 / cross-user / invalid-input) and prints an endpoint × test-kind matrix with gaps sorted by risk:
 `missing-unauthenticated-test`, `missing-forbidden-test`, `missing-object-level-authz-test` (BOLA/IDOR),
-`missing-input-validation-test`, `undocumented-endpoint-tested`. Works for Karate and Playwright (`request.get/post/…`, `page.request`) tests.
+`missing-input-validation-test`, `undocumented-endpoint-tested`.
+
+- **`--format sarif --output security.sarif`**: emits SARIF 2.1.0 with each gap anchored to the operation's line in the OpenAPI file (for GitHub Code Scanning).
+- **`--openapi-base <ref>`** (or `--changed-since <ref>`): diffs the OpenAPI spec against a base git ref and checks only endpoints added or security-modified on the current branch.
+- **`--scaffold [playwright|karate]`**: deterministically generates runnable skeleton tests (no LLM) for missing 401, 403, BOLA/IDOR, and 400/422 validation checks (writes to stdout or `--output <file>`).
 
 ### LLM judge (optional, bring your own key)
 
 ```bash
+# Anthropic (default)
 export ANTHROPIC_API_KEY=...
 npx testpulse judge ./e2e --changed-since origin/main [--max-files 10] [--min-score 3] [--format json]
-npx testpulse judge-eval labels.json ./e2e     # agreement with your own human scores
+
+# OpenAI-compatible (OpenAI, Gemini OpenAI-compat, local Ollama)
+export TESTPULSE_JUDGE_PROVIDER=openai
+export OPENAI_API_KEY=...                         # or TESTPULSE_JUDGE_API_KEY
+export TESTPULSE_JUDGE_MODEL=gpt-4o-mini          # optional
+export TESTPULSE_JUDGE_BASE_URL=http://localhost:11434/v1  # optional (Ollama works without API key)
+npx testpulse judge ./e2e
+
+npx testpulse judge-eval labels.json ./e2e        # agreement with your own human scores
 ```
 
-Reviews each test against the behaviour its name promises (score 1-5, missing cases, a suggested test for weak ones),
-using the static findings and locally imported modules as context. Test code is sent to the Anthropic API **only when you run `judge`**,
-with credentials redacted first. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`), model via `TESTPULSE_JUDGE_MODEL` (default `claude-haiku-4-5-20251001`).
-`judge-eval` measures exact / within-1 agreement against a labelled set; `packages/cli/test/corpus/ai-slop/labels.seed.json` is a small seed, not a validated benchmark.
+Reviews each test against the behaviour its name promises (score 1–5, missing cases, a suggested test for weak ones),
+using the static findings and locally imported modules as context. Test code is sent **only when you run `judge`**,
+with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation; LLM responses are strictly validated against the evaluation schema. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`).
 
-### Testing AI apps and MCP servers
+### Testing AI apps and auditing MCP servers
 
 ```bash
 npx testpulse ai-coverage ./tests [--fail-on critical]
@@ -81,3 +135,18 @@ npx testpulse audit-mcp --url https://mcp.example.com/mcp
 - Two per-file rules run in the normal analysis: `nondeterministic-exact-match` and `eval-without-baseline`.
 - `audit-mcp` lists a server's tools and flags tool poisoning (hidden instructions, exfiltration cues, invisible Unicode), excessive permissions,
   unconstrained free-form inputs, missing annotations and tools no test mentions. `--stdio` **starts the given command locally** — only audit servers you would run anyway.
+
+---
+
+## Dashboard ingestion subcommands
+
+```bash
+# upload an OpenAPI spec as coverage targets
+npx testpulse ingest-openapi openapi.yaml --push <url> --project <slug>
+
+# ingest business docs (.txt / .md / .docx) for LLM context
+npx testpulse ingest-docs docs/ --push <url> --project <slug>
+
+# scan app source code to auto-discover endpoints
+npx testpulse scan-codebase src/ --push <url> --project <slug> --extract
+```

@@ -10,6 +10,13 @@ export interface SecurityGap {
   verb: string
   path: string
   detail: string
+  /** 1-based line in the OpenAPI spec (for spec-derived gaps). */
+  line?: number
+  /** Original OpenAPI path template, e.g. `/orders/{orderId}`. */
+  rawPath?: string
+  /** Test file & line for `undocumented-endpoint-tested`. */
+  testFile?: string
+  testLine?: number
 }
 
 export interface MatrixRow {
@@ -100,11 +107,11 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     }
 
     const label = `${t.verb} ${t.path}`
-    const check = (kind: keyof typeof applicable, gap: Omit<SecurityGap, 'verb' | 'path'>) => {
+    const check = (kind: keyof typeof applicable, gap: Omit<SecurityGap, 'verb' | 'path' | 'line' | 'rawPath'>) => {
       if (!applicable[kind]) return
       applicableChecks++
       if (covered[kind]) satisfiedChecks++
-      else gaps.push({ ...gap, verb: t.verb, path: t.path })
+      else gaps.push({ ...gap, verb: t.verb, path: t.path, ...(t.line ? { line: t.line } : {}), ...(t.rawPath ? { rawPath: t.rawPath } : {}) })
     }
 
     check('unauth', {
@@ -149,7 +156,9 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
       severity: 'info',
       verb: c.verb,
       path: c.norm,
-      detail: `${key} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`
+      detail: `${key} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`,
+      ...(c.file ? { testFile: c.file } : {}),
+      ...(c.line ? { testLine: c.line } : {})
     })
   }
 

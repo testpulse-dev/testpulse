@@ -6,6 +6,10 @@ const VERBS = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'trac
 export interface OpenApiTarget {
   verb: string
   path: string
+  /** Original path template from the spec, e.g. `/orders/{orderId}`. */
+  rawPath?: string
+  /** 1-based line number of this operation (or its path entry) in the OpenAPI spec file. */
+  line?: number
   operationId?: string
   summary?: string
   domain?: string
@@ -110,11 +114,98 @@ function isSecurityRequired(sec: unknown): boolean {
   return !sec.some(r => r != null && typeof r === 'object' && !Array.isArray(r) && Object.keys(r).length === 0)
 }
 
-export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[]> {
-  const raw = await readFile(filePath, 'utf-8')
-  const loaded = (filePath.endsWith('.json') ? JSON.parse(raw) : yaml.load(raw)) as unknown
+/**
+ * Best-effort 1-based line lookup for each (rawPath, verb) in raw YAML or JSON OpenAPI text.
+ * Keeps zero extra dependencies while giving SARIF accurate file locations.
+ */
+function locateOperations(raw: string, isJson: boolean): Map<string, number> {
+  const lines = raw.split(/\r?\n/)
+  const out = new Map<string, number>()
+
+  let inPaths = false
+  let pathsIndent = -1
+  let currentPath: string | null = null
+  let currentPathIndent = -1
+  let currentPathLine = 1
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const indent = line.search(/\S/)
+
+    if (isJson) {
+      if (!inPaths) {
+        if (/^"paths"\s*:\s*\{/.test(trimmed)) {
+          inPaths = true
+          pathsIndent = indent
+        }
+        continue
+      }
+      if (indent <= pathsIndent && trimmed.startsWith('}')) {
+        inPaths = false
+        continue
+      }
+      const pathMatch = /^"(\/[^"]*)"\s*:\s*\{/.exec(trimmed)
+      if (pathMatch) {
+        currentPath = pathMatch[1]
+        currentPathIndent = indent
+        currentPathLine = i + 1
+        out.set(`PATH::${currentPath}`, currentPathLine)
+        continue
+      }
+      if (currentPath) {
+        if (indent <= currentPathIndent && trimmed.startsWith('}')) {
+          currentPath = null
+          continue
+        }
+        const verbMatch = /^"(get|post|put|delete|patch|head|options|trace)"\s*:\s*\{/i.exec(trimmed)
+        if (verbMatch && indent > currentPathIndent) {
+          out.set(`${verbMatch[1].toUpperCase()} ${currentPath}`, i + 1)
+        }
+      }
+    } else {
+      if (!inPaths) {
+        if (/^paths\s*:/.test(trimmed)) {
+          inPaths = true
+          pathsIndent = indent
+        }
+        continue
+      }
+      if (indent <= pathsIndent && !trimmed.startsWith('-')) {
+        inPaths = false
+        currentPath = null
+        continue
+      }
+      const pathMatch = /^(?:['"]([^'"]+)['"]|(\/\S*))\s*:/.exec(trimmed)
+      if (pathMatch && (currentPath === null || indent <= currentPathIndent)) {
+        const matchedPath = pathMatch[1] ?? pathMatch[2]
+        if (matchedPath.startsWith('/')) {
+          currentPath = matchedPath
+          currentPathIndent = indent
+          currentPathLine = i + 1
+          out.set(`PATH::${currentPath}`, currentPathLine)
+          continue
+        }
+      }
+      if (currentPath && indent > currentPathIndent) {
+        const verbMatch = /^(?:['"])?(get|post|put|delete|patch|head|options|trace)(?:['"])?\s*:/i.exec(trimmed)
+        if (verbMatch) {
+          const key = `${verbMatch[1].toUpperCase()} ${currentPath}`
+          if (!out.has(key)) out.set(key, i + 1)
+        }
+      }
+    }
+  }
+
+  return out
+}
+
+export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget[] {
+  const loaded = (isJson ? JSON.parse(raw) : yaml.load(raw)) as unknown
   if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) return []
   const parsed = loaded as Json
+  const locations = locateOperations(raw, isJson)
 
   const targets: OpenApiTarget[] = []
   let basePath = ''
@@ -134,9 +225,13 @@ export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[
       const secured = Array.isArray(op.security) ? isSecurityRequired(op.security) : globalSecurity
       const tagDomain = Array.isArray(op.tags) && op.tags.length > 0 ? op.tags[0] : undefined
       const responses = op.responses && typeof op.responses === 'object' && !Array.isArray(op.responses) ? op.responses : {}
+      const upperVerb = verb.toUpperCase()
+      const line = locations.get(`${upperVerb} ${rawPath}`) ?? locations.get(`PATH::${rawPath}`) ?? 1
       targets.push({
-        verb: verb.toUpperCase(),
+        verb: upperVerb,
         path: normalisedPath,
+        rawPath,
+        line,
         operationId: op.operationId,
         summary: op.summary,
         domain: tagDomain ?? domainFromPath(normalisedPath),
@@ -150,4 +245,31 @@ export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[
   }
 
   return targets
+}
+
+export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[]> {
+  const raw = await readFile(filePath, 'utf-8')
+  return parseOpenApiContent(raw, filePath.endsWith('.json'))
+}
+
+function targetSecuritySignature(t: OpenApiTarget): string {
+  const codes = [...(t.responseCodes ?? [])].sort().join(',')
+  const inputs = [...(t.constrainedInputs ?? [])].sort().join(',')
+  return `${Boolean(t.secured)}|${Boolean(t.hasObjectId)}|${codes}|${inputs}`
+}
+
+/**
+ * Returns operations in `current` that were added or whose security surface changed
+ * (auth requirement, object ID param, response codes, or constrained inputs) compared to `base`.
+ */
+export function diffOpenApiTargets(current: OpenApiTarget[], base: OpenApiTarget[]): OpenApiTarget[] {
+  const baseByKey = new Map<string, string>()
+  for (const t of base) {
+    baseByKey.set(`${t.verb} ${t.path}`, targetSecuritySignature(t))
+  }
+  return current.filter(t => {
+    const key = `${t.verb} ${t.path}`
+    const prev = baseByKey.get(key)
+    return prev === undefined || prev !== targetSecuritySignature(t)
+  })
 }

@@ -13,6 +13,8 @@ export interface TestpulseConfig {
   rules?: Record<string, 'off' | RuleConfig>
   ignoreFiles?: string[]
   productionDomains?: string[]
+  /** When true, inline `testpulse-disable-next-line` directives must include `-- <reason>` to take effect. */
+  requireIgnoreReason?: boolean
 }
 
 export interface IgnoreEntry {
@@ -28,10 +30,12 @@ export interface IgnoreFile {
 }
 
 export interface ResolvedConfig {
+  configDir: string | null
   config: TestpulseConfig | null
   ignores: IgnoreFile | null
   ignoreSet: Set<string>
   fileGlobs: GlobMatcher[]
+  baselinePath: string | null
 }
 
 async function readJson<T>(filePath: string): Promise<T | null> {
@@ -48,7 +52,7 @@ async function findConfigDir(startDir: string): Promise<string | null> {
   while (true) {
     const candidate = path.join(dir, '.testpulse')
     // only a directory that configures something counts; a bare one (say, an old cache) must not hide the project's
-    for (const name of ['config.json', 'ignores.json']) {
+    for (const name of ['config.json', 'ignores.json', 'baseline.json']) {
       try {
         if ((await stat(path.join(candidate, name))).isFile()) return candidate
       } catch { /* continue looking */ }
@@ -70,8 +74,15 @@ export async function loadConfig(projectRoot: string): Promise<ResolvedConfig> {
   }
 
   const fileGlobs = (config?.ignoreFiles ?? []).map(compileGlob)
+  let baselinePath: string | null = null
+  if (configDir) {
+    const candidate = path.join(configDir, 'baseline.json')
+    try {
+      if ((await stat(candidate)).isFile()) baselinePath = candidate
+    } catch { /* no baseline file */ }
+  }
 
-  return { config, ignores, ignoreSet, fileGlobs }
+  return { configDir, config, ignores, ignoreSet, fileGlobs, baselinePath }
 }
 
 export function isFileIgnored(relPath: string, globs: GlobMatcher[]): boolean {

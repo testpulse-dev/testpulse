@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Entry point of the Testpulse GitHub Action. Installs the published CLI from npm, analyses the repository,
-// writes outputs and a step summary, comments on the pull request and decides the exit status.
+// Entry point of the Testpulse GitHub Action. Installs the published CLI from npm, analyses the repository
+// in a single CLI invocation, optionally runs OpenAPI security-coverage, writes outputs and a step summary,
+// comments on the pull request and decides the exit status.
 // All inputs arrive through TP_* environment variables (never interpolated into a shell), so a branch name or path
 // cannot run commands. Dependencies are injectable so the logic is unit-tested without a runner (action/run.test.mjs).
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,7 +17,7 @@ const bool = (v, d) => (v === undefined || v === '' ? d : String(v).toLowerCase(
 /** GitHub rejects longer comment bodies. */
 const MAX_OUTPUT_CHARS = 60_000
 const CLI_SUBCOMMANDS = new Set([
-  'ai-coverage', 'audit-mcp', 'judge', 'judge-eval', 'security-coverage',
+  'ai-coverage', 'audit-mcp', 'baseline', 'init', 'judge', 'judge-eval', 'mcp', 'security-coverage',
   'ingest-openapi', 'ingest-docs', 'scan-codebase'
 ])
 
@@ -62,7 +63,56 @@ function codeBlock(text) {
   return [fence, clipped, fence]
 }
 
+function escapeMdCell(text) {
+  return String(text).replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').replace(/`/g, "'")
+}
+
+export function renderSecurityCoverageMarkdown(report) {
+  const mark = (applicable, ok) => (!applicable ? '·' : ok ? '✓' : '✗')
+  const lines = [
+    `### Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks)`,
+    ''
+  ]
+  if (Array.isArray(report.rows) && report.rows.length > 0) {
+    lines.push('| ENDPOINT | AUTH | 401 | 403 | BOLA | INPUT |')
+    lines.push('| --- | :---: | :---: | :---: | :---: | :---: |')
+    for (const r of report.rows.slice(0, 100)) {
+      const label = escapeMdCell(`${r.verb} ${r.path}`)
+      lines.push(
+        `| \`${label}\` | ${r.secured ? '🔒' : '—'} | ${mark(r.applicable?.unauth, r.covered?.unauth)} | ${mark(r.applicable?.forbidden, r.covered?.forbidden)} | ${mark(r.applicable?.['cross-user'], r.covered?.['cross-user'])} | ${mark(r.applicable?.['invalid-input'], r.covered?.['invalid-input'])} |`
+      )
+    }
+    if (report.rows.length > 100) {
+      lines.push(`| _… ${report.rows.length - 100} more endpoint(s) omitted_ | | | | | |`)
+    }
+    lines.push('')
+  }
+  const gaps = Array.isArray(report.gaps) ? report.gaps : []
+  if (gaps.length > 0) {
+    const crit = gaps.filter(g => g.severity === 'critical').length
+    const warn = gaps.filter(g => g.severity === 'warning').length
+    const info = gaps.filter(g => g.severity === 'info').length
+    lines.push(`**${gaps.length}** gap(s) (${crit} critical, ${warn} warning, ${info} info)`)
+    lines.push('')
+  }
+  return lines.join('\n')
+}
+
+function mergeSarifFiles(primaryPath, secondaryPath) {
+  try {
+    const a = JSON.parse(readFileSync(primaryPath, 'utf-8'))
+    const b = JSON.parse(readFileSync(secondaryPath, 'utf-8'))
+    if (Array.isArray(a.runs) && Array.isArray(b.runs)) {
+      a.runs = [...a.runs, ...b.runs]
+      writeFileSync(primaryPath, JSON.stringify(a, null, 2))
+      return true
+    }
+  } catch { /* fall through */ }
+  return false
+}
+
 export function parseInputs(env) {
+  const failOnSecurityGap = (env.TP_FAIL_ON_SECURITY_GAP || 'none').toLowerCase()
   const i = {
     path: env.TP_PATH || '.',
     failOnCritical: bool(env.TP_FAIL_ON_CRITICAL, true),
@@ -71,15 +121,21 @@ export function parseInputs(env) {
     changedSince: env.TP_CHANGED_SINCE || '',
     uploadSarif: bool(env.TP_UPLOAD_SARIF, false),
     junit: env.TP_JUNIT || '',
+    openapi: env.TP_OPENAPI || '',
+    minSecurityCoverage: env.TP_MIN_SECURITY_COVERAGE === undefined || env.TP_MIN_SECURITY_COVERAGE === '' ? 0 : Number(env.TP_MIN_SECURITY_COVERAGE),
+    failOnSecurityGap,
     apiUrl: env.TP_API_URL || '',
     project: env.TP_PROJECT || '',
-    version: env.TP_VERSION || '~0.4.0',
+    version: env.TP_VERSION || '~0.5.0',
     localCli: env.TP_LOCAL_CLI || ''
   }
   if (i.path.startsWith('-')) throw new Error('path must not start with "-"')
   if (CLI_SUBCOMMANDS.has(i.path)) throw new Error(`path "${i.path}" collides with a CLI subcommand; prefix it with "./${i.path}"`)
+  if (i.openapi && i.openapi.startsWith('-')) throw new Error('openapi must not start with "-"')
   if (!Number.isInteger(i.minScore) || i.minScore < 0 || i.minScore > 100) throw new Error('min-score must be an integer between 0 and 100')
-  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver range or dist-tag such as ~0.4.0, ^0.2 or latest')
+  if (!Number.isInteger(i.minSecurityCoverage) || i.minSecurityCoverage < 0 || i.minSecurityCoverage > 100) throw new Error('min-security-coverage must be an integer between 0 and 100')
+  if (!['critical', 'warning', 'none'].includes(i.failOnSecurityGap)) throw new Error('fail-on-security-gap must be critical, warning, or none')
+  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver range or dist-tag such as ~0.5.0, ^0.5 or latest')
   if (i.changedSince && !/^[A-Za-z0-9_./~^@-]+$/.test(i.changedSince)) throw new Error('changed-since must be a plain git ref')
   if ((i.apiUrl && !i.project) || (!i.apiUrl && i.project)) throw new Error('api-url and project must be set together')
   if (i.apiUrl && !/^https:\/\//.test(i.apiUrl)) throw new Error('api-url must be an https URL')
@@ -140,28 +196,79 @@ export async function main(env = process.env, deps = {}) {
   const pushArgs = inp.apiUrl ? ['--push', inp.apiUrl, '--project', inp.project] : []
   const cliEnv = { ...withoutSecrets(process.env), ...(env.TP_TOKEN ? { TESTPULSE_TOKEN: env.TP_TOKEN } : {}) }
 
-  const text = run(node, [cli, ...common, ...pushArgs, '--no-exit'], { env: cliEnv })
+  // Single CLI invocation emits text on stdout, JSON to jsonFile, and SARIF to sarifFile when requested.
+  const jsonFile = path.join(tmp, 'result.json')
+  const sarifFile = path.join(tmp, 'testpulse.sarif') // never write into the user's workspace
+  const mainArgs = [
+    cli,
+    ...common,
+    ...pushArgs,
+    '--json-output', jsonFile,
+    ...(inp.uploadSarif ? ['--sarif-output', sarifFile] : []),
+    '--no-exit'
+  ]
+
+  const text = run(node, mainArgs, { env: cliEnv })
   printUntrusted(out, text.stderr ? `${text.stdout}\n${text.stderr}` : text.stdout)
   if (text.code !== 0) { fail(`testpulse exited with ${text.code}`); return state }
 
-  const jsonFile = path.join(tmp, 'result.json')
-  const json = run(node, [cli, ...common, '--format', 'json', '--output', jsonFile, '--no-exit'], { env: cliEnv })
   let report
-  try { report = JSON.parse(readFileSync(jsonFile, 'utf-8')) } catch { fail(`could not read the analysis result${json.code ? ` (exit ${json.code})` : ''}`); return state }
+  try { report = JSON.parse(readFileSync(jsonFile, 'utf-8')) } catch { fail('could not read the analysis result'); return state }
   const score = report.score
   const critical = report.files.reduce((n, f) => n + f.issues.filter(i => i.severity === 'critical').length, 0)
   const total = report.files.reduce((n, f) => n + f.issues.length, 0)
   state.outputs = { score: String(score), critical: String(critical) }
 
   if (inp.uploadSarif) {
-    const sarif = path.join(tmp, 'testpulse.sarif') // never write into the user's workspace
-    const r = run(node, [cli, ...common, '--format', 'sarif', '--output', sarif, '--no-exit'], { env: cliEnv })
-    if (r.code === 0) state.outputs['sarif-file'] = sarif; else warn('could not produce the SARIF report')
+    if (existsSync(sarifFile)) state.outputs['sarif-file'] = sarifFile
+    else warn('could not produce the SARIF report')
+  }
+
+  let securitySection = ''
+  let secReport = null
+  if (inp.openapi) {
+    const secJsonFile = path.join(tmp, 'security-coverage.json')
+    const secSarifFile = path.join(tmp, 'security-coverage.sarif')
+    const secArgs = [
+      cli,
+      'security-coverage',
+      inp.path,
+      '--openapi', inp.openapi,
+      ...(inp.changedSince ? ['--openapi-base', inp.changedSince] : []),
+      '--format', 'json',
+      '--output', secJsonFile,
+      ...(inp.uploadSarif ? ['--sarif-output', secSarifFile] : [])
+    ]
+    const secRun = run(node, secArgs, { env: withoutSecrets(process.env) })
+    if (secRun.code !== 0) {
+      fail(`testpulse security-coverage exited with ${secRun.code}`)
+      return state
+    }
+    try {
+      secReport = JSON.parse(readFileSync(secJsonFile, 'utf-8'))
+    } catch {
+      fail('could not read the security-coverage result')
+      return state
+    }
+    state.outputs['security-coverage'] = String(secReport.coveragePct)
+    state.outputs['security-gaps'] = String(Array.isArray(secReport.gaps) ? secReport.gaps.length : 0)
+    securitySection = `\n${renderSecurityCoverageMarkdown(secReport)}`
+
+    if (inp.uploadSarif && existsSync(secSarifFile)) {
+      if (state.outputs['sarif-file']) {
+        if (!mergeSarifFiles(state.outputs['sarif-file'], secSarifFile)) {
+          warn('could not merge security-coverage SARIF into the main SARIF report')
+        }
+      } else {
+        state.outputs['sarif-file'] = secSarifFile
+      }
+    }
   }
 
   const summary = [
     `## Testpulse: quality score ${score}/100`, '',
     `**${critical}** critical issue(s), **${total}** issue(s) in total`, '',
+    ...(securitySection ? [securitySection] : []),
     '<details><summary>Full output</summary>', '', ...codeBlock(text.stdout.trim()), '', '</details>', ''
   ].join('\n')
   if (env.GITHUB_STEP_SUMMARY) write(env.GITHUB_STEP_SUMMARY, summary)
@@ -186,6 +293,17 @@ export async function main(env = process.env, deps = {}) {
 
   if (inp.failOnCritical && critical > 0) fail(`${critical} critical issue(s) found (fail-on-critical)`)
   if (inp.minScore > 0 && score < inp.minScore) fail(`score ${score} is below min-score ${inp.minScore}`)
+  if (secReport) {
+    const gaps = Array.isArray(secReport.gaps) ? secReport.gaps : []
+    if (inp.failOnSecurityGap === 'critical' && gaps.some(g => g.severity === 'critical')) {
+      fail(`critical security coverage gap(s) found (fail-on-security-gap: critical)`)
+    } else if (inp.failOnSecurityGap === 'warning' && gaps.some(g => g.severity === 'critical' || g.severity === 'warning')) {
+      fail(`security coverage gap(s) found (fail-on-security-gap: warning)`)
+    }
+    if (inp.minSecurityCoverage > 0 && secReport.coveragePct < inp.minSecurityCoverage) {
+      fail(`security coverage ${secReport.coveragePct}% is below min-security-coverage ${inp.minSecurityCoverage}%`)
+    }
+  }
   return state
 }
 

@@ -1,0 +1,234 @@
+import { writeFileSync } from 'fs'
+import path from 'path'
+import { analyzeDirectory } from '../analyzer.js'
+import { loadJunitResults } from '../junit.js'
+import { pushRun } from '../pusher.js'
+import { reporter, type BaselineSummary } from '../reporter/index.js'
+import { toJson, toSarif } from '../reporter/sarif.js'
+import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot } from './shared.js'
+
+const USAGE = `Usage: testpulse <path> [options]
+
+Options:
+  --push <api-url>            POST results to a Testpulse API
+  --project <slug>            project slug (required with --push)
+  --token <token>             project token (or TESTPULSE_TOKEN env var)
+  --no-exit                   don't exit 1 on critical issues
+  --no-ignore                 ignore .testpulse/ignores.json
+  --no-inline-ignore          ignore inline testpulse-disable-next-line comments
+  --baseline [file]           apply baseline file (default: .testpulse/baseline.json; auto-applied if present)
+  --no-baseline               disable automatic .testpulse/baseline.json filtering
+  --print-fingerprints        show each issue's fingerprint inline
+  --junit <glob>              parse JUnit XML result files and push per-scenario pass/fail
+  --format <text|sarif|json>  output format (default: text)
+  --output <file>             write sarif/json to a file instead of stdout
+  --json-output <file>        additionally write JSON report to a file in the same run
+  --sarif-output <file>       additionally write SARIF report to a file in the same run
+  --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)`
+
+/**
+ * Normalize optional-value `--baseline` flag so both `--baseline` (no file arg)
+ * and `--baseline path/to/baseline.json` work cleanly with strict `util.parseArgs`.
+ */
+function normalizeBaselineArg(argv: string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--baseline') {
+      const next = argv[i + 1]
+      if (next && !next.startsWith('-') && next.endsWith('.json')) {
+        out.push('--baseline-file', next)
+        i++
+      } else {
+        out.push('--baseline')
+      }
+    } else if (a.startsWith('--baseline=')) {
+      out.push('--baseline-file', a.slice('--baseline='.length))
+    } else {
+      out.push(a)
+    }
+  }
+  return out
+}
+
+export async function runAnalyse(argv: string[]): Promise<void> {
+  const normalized = normalizeBaselineArg(argv)
+  const { values, positionals } = parseStrictArgs(normalized, {
+    push: { type: 'string' },
+    project: { type: 'string' },
+    token: { type: 'string' },
+    'no-exit': { type: 'boolean' },
+    'no-ignore': { type: 'boolean' },
+    'no-inline-ignore': { type: 'boolean' },
+    baseline: { type: 'boolean' },
+    'baseline-file': { type: 'string' },
+    'no-baseline': { type: 'boolean' },
+    'print-fingerprints': { type: 'boolean' },
+    junit: { type: 'string' },
+    format: { type: 'string' },
+    output: { type: 'string' },
+    'json-output': { type: 'string' },
+    'sarif-output': { type: 'string' },
+    'changed-since': { type: 'string' },
+    help: { type: 'boolean', short: 'h' }
+  }, USAGE)
+
+  if (values.help) {
+    console.log(USAGE)
+    return
+  }
+
+  const rawFormat = typeof values.format === 'string' ? values.format : 'text'
+  if (rawFormat !== 'text' && rawFormat !== 'sarif' && rawFormat !== 'json') {
+    console.error('--format must be text, sarif or json')
+    process.exit(2)
+  }
+  const format: 'text' | 'sarif' | 'json' = rawFormat
+  const output = typeof values.output === 'string' ? values.output : undefined
+  const jsonOutput = typeof values['json-output'] === 'string' ? values['json-output'] : undefined
+  const sarifOutput = typeof values['sarif-output'] === 'string' ? values['sarif-output'] : undefined
+  const pushUrl = typeof values.push === 'string' ? values.push : undefined
+  const project = typeof values.project === 'string' ? values.project : undefined
+  const token = typeof values.token === 'string' ? values.token : undefined
+  const junitGlob = typeof values.junit === 'string' ? values.junit : undefined
+  const changedSince = typeof values['changed-since'] === 'string' ? values['changed-since'] : undefined
+  const noExit = values['no-exit'] === true
+  const skipIgnores = values['no-ignore'] === true
+  const skipInlineIgnores = values['no-inline-ignore'] === true
+  const noBaseline = values['no-baseline'] === true
+  const explicitBaselineFlag = values.baseline === true
+  const explicitBaselineFile = typeof values['baseline-file'] === 'string' ? values['baseline-file'] : undefined
+  const printFingerprints = values['print-fingerprints'] === true
+
+  const targetArg = positionals[0] ?? './e2e'
+  // resolved through symlinks, like the git root that report paths are made relative to
+  const absolutePath = canonical(path.resolve(process.cwd(), targetArg))
+
+  const machine = format !== 'text'
+  // machine-readable output goes to stdout when no --output: keep logs on stderr
+  const log = machine && !output ? console.error : console.log
+  const realLog = console.log
+  if (machine && !output) console.log = console.error
+
+  try {
+    log(`\nTestpulse — analyzing ${absolutePath}\n`)
+
+    const outcome = await analyzeDirectory(absolutePath, { skipIgnores, skipInlineIgnores })
+
+    if (changedSince) {
+      const isChanged = changedSinceFilter(changedSince, absolutePath)
+      outcome.results = outcome.results.filter(r => isChanged(r.file))
+      log(`Changed since ${changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
+    }
+
+    let activeResults = outcome.results
+    let baselineSummary: BaselineSummary | undefined
+
+    if (!noBaseline) {
+      const baselinePath = explicitBaselineFile
+        ? path.resolve(process.cwd(), explicitBaselineFile)
+        : outcome.config.baselinePath
+          ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
+
+      if (baselinePath) {
+        const baseline = await readBaselineFile(baselinePath)
+        if (!baseline) {
+          if (explicitBaselineFile || explicitBaselineFlag) {
+            console.error(`Could not read baseline file at ${baselinePath}`)
+            process.exit(2)
+          }
+        } else {
+          const part = partitionWithBaseline(outcome.results, baseline, { partialScan: Boolean(changedSince) })
+          activeResults = part.newResults
+          baselineSummary = {
+            existingCount: part.existingCount,
+            resolvedCount: part.resolvedFingerprints.length,
+            baselineTotal: part.baselineTotal
+          }
+        }
+      }
+    }
+
+    const summary = reporter(activeResults, {
+      suppressed: outcome.suppressed,
+      inlineSuppressed: outcome.inlineSuppressed,
+      inlineSuppressedMissingReason: outcome.inlineSuppressedMissingReason,
+      staleIgnoreFingerprints: outcome.staleIgnoreFingerprints,
+      showFingerprints: printFingerprints,
+      baseline: baselineSummary
+    })
+    // NOTE: console.log stays redirected to stderr until finally so JUnit/push messages cannot corrupt a JSON document on stdout.
+
+    const base = reportRoot(absolutePath)
+    const jsonMeta = {
+      suppressed: outcome.suppressed,
+      inlineSuppressed: outcome.inlineSuppressed,
+      ...(baselineSummary ? {
+        baseline: {
+          existing: baselineSummary.existingCount,
+          resolved: baselineSummary.resolvedCount,
+          total: baselineSummary.baselineTotal
+        }
+      } : {})
+    }
+
+    if (machine) {
+      const doc = format === 'sarif'
+        ? toSarif(activeResults, base)
+        : toJson(activeResults, base, summary.score, summary.details, jsonMeta)
+      const text = JSON.stringify(doc, null, 2)
+      if (output) {
+        writeFileSync(output, text)
+        realLog(`Wrote ${format} report to ${output}`)
+      } else {
+        process.stdout.write(text + '\n')
+      }
+    }
+
+    if (jsonOutput) {
+      const jsonDoc = toJson(activeResults, base, summary.score, summary.details, jsonMeta)
+      writeFileSync(jsonOutput, JSON.stringify(jsonDoc, null, 2))
+    }
+
+    if (sarifOutput) {
+      const sarifDoc = toSarif(activeResults, base)
+      writeFileSync(sarifOutput, JSON.stringify(sarifDoc, null, 2))
+    }
+
+    let scenarioResults: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []
+    if (junitGlob) {
+      const junit = await loadJunitResults(process.cwd(), junitGlob)
+      scenarioResults = junit.results
+      const passed = scenarioResults.filter(s => s.status === 'pass').length
+      const failed = scenarioResults.filter(s => s.status === 'fail' || s.status === 'error').length
+      const skipped = scenarioResults.filter(s => s.status === 'skip').length
+      console.log(`JUnit: ${junit.files.length} file(s) parsed — ${scenarioResults.length} scenarios (${passed} pass, ${failed} fail, ${skipped} skip)\n`)
+    }
+
+    if (pushUrl) {
+      if (!project) {
+        console.error('--push requires --project <slug>')
+        process.exit(2)
+      }
+      try {
+        await pushRun(activeResults, summary, {
+          url: pushUrl,
+          projectSlug: project,
+          endpoints: outcome.endpoints,
+          scenarioResults,
+          rootDir: base,
+          token
+        })
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : err)
+        process.exitCode = 2
+        return
+      }
+    }
+
+    if (summary.critical > 0 && !noExit) process.exitCode = 1
+  } finally {
+    console.log = realLog
+  }
+}

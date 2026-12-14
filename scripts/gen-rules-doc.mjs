@@ -31,6 +31,6 @@ if (rendered !== rules.length) {
   const missing = rules.filter(r => !known.has(r.category)).map(r => `${r.id} (${r.category})`)
   throw new Error(`Rule count mismatch: rendered ${rendered} of ${rules.length} rules (unknown categories: ${missing.join(', ')})`)
 }
-out += '## Not rules, but commands\n\n`security-coverage` (OpenAPI × tests matrix), `ai-coverage` (OWASP LLM test coverage), `audit-mcp` and `judge` are separate commands, documented in [docs/CLI.md](CLI.md).\n'
+out += '## Not rules, but commands\n\n`security-coverage` (OpenAPI × tests matrix, SARIF, diff & scaffolding), `mcp` (built-in stdio MCP server), `baseline` (ratchet mode), `init`, `ai-coverage` (OWASP LLM test coverage), `audit-mcp` and `judge` are separate commands, documented in [docs/CLI.md](CLI.md) and [docs/MCP.md](MCP.md).\n'
 writeFileSync(new URL('../docs/RULES.md', import.meta.url), out)
 console.log(`wrote docs/RULES.md (${rules.length} rules)`)
