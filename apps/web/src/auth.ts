@@ -81,7 +81,34 @@ export async function logout(): Promise<void> {
   setSessionToken(null)
 }
 
-export interface SessionState { configured: boolean; authenticated: boolean }
+export interface SessionState {
+  configured: boolean
+  authenticated: boolean
+  demoReadOnly?: boolean
+  demoProjectSlug?: string
+}
+
+export const DEFAULT_DEMO_PROJECT_SLUG = 'demo-acme-bank'
+
+export function isDemoReadOnly(session: SessionState | null | undefined): boolean {
+  return session?.demoReadOnly === true
+}
+
+export function canEnterDashboard(session: SessionState | null | undefined): boolean {
+  return session?.authenticated === true || isDemoReadOnly(session)
+}
+
+export function resolveDemoProjectSlug(session: SessionState | null | undefined): string {
+  return session?.demoProjectSlug?.trim() || DEFAULT_DEMO_PROJECT_SLUG
+}
+
+export function initialViewForSession(session: SessionState | null | undefined): 'about' | 'dashboard' {
+  return isDemoReadOnly(session) ? 'dashboard' : 'about'
+}
+
+export function shouldShowAdminFeatures(session: SessionState | null | undefined): boolean {
+  return session?.authenticated === true && !isDemoReadOnly(session)
+}
 
 export async function checkSession(): Promise<SessionState> {
   try {

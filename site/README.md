@@ -5,8 +5,12 @@ and `_headers` (security headers, read by Cloudflare Pages and Netlify). The pag
 (`apps/web/src/index.css`), so keep the two in sync if the theme changes. The numbers in "What we measured" come from
 `docs/VALIDATION.md`; update both together.
 
-The CSP in `_headers` is strict (`default-src 'none'`, scripts and styles from the same origin only). That is why the page has no inline
-CSS, JavaScript or `style=` attributes: keep it that way, or the browser will silently drop them.
+The CSP in `_headers` is strict (`default-src 'none'`, scripts and styles from the same origin only, `form-action 'none'`). That is why the page has no inline
+CSS, JavaScript, `style=` attributes, or `<form>` elements: keep it that way, or the browser will silently drop them. Copy-to-clipboard buttons use `[data-copy]` attributes wired by `app.js`.
+
+Before promoting publicly, verify or replace the two marked HTML placeholders in `index.html`:
+- `https://demo.testpulse.app` (public read-only dashboard demo URL)
+- `mailto:hello@testpulse.app?...` (30-minute test audit / Cloud interest contact link)
 
 ## Deploy on Cloudflare Pages
 

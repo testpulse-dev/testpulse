@@ -35,11 +35,13 @@ function stripCwd(file: string): string {
 export function RunDetail({
   data,
   onClose,
-  onIgnore
+  onIgnore,
+  readOnly = false
 }: {
   data: RunDetailData
   onClose: () => void
   onIgnore: (issue: RunIssue, reason: string) => Promise<void>
+  readOnly?: boolean
 }) {
   const { run, issues } = data
   const [showIgnored, setShowIgnored] = useState(false)
@@ -292,13 +294,14 @@ export function RunDetail({
               key={rule}
               rule={rule}
               list={list}
-              onIgnoreClick={setPending}
+              readOnly={readOnly}
+              onIgnoreClick={(issue) => { if (!readOnly) setPending(issue) }}
             />
           ))
         )}
       </div>
 
-      {pending && (
+      {!readOnly && pending && (
         <ConfirmIgnoreModal
           issue={pending}
           onCancel={() => setPending(null)}
@@ -312,10 +315,12 @@ export function RunDetail({
 function RuleGroup({
   rule,
   list,
+  readOnly,
   onIgnoreClick
 }: {
   rule: string
   list: RunIssue[]
+  readOnly: boolean
   onIgnoreClick: (issue: RunIssue) => void
 }) {
   const [open, setOpen] = useState(true)
@@ -337,7 +342,7 @@ function RuleGroup({
                   <code className="file">{stripCwd(i.file)}</code><span className="muted">:{i.line}</span>
                   <div className="issue-msg">{i.message}</div>
                 </div>
-                {!i.isIgnored && i.fingerprint && (
+                {!readOnly && !i.isIgnored && i.fingerprint && (
                   <button
                     className="ghost small"
                     onClick={(e) => { e.stopPropagation(); onIgnoreClick(i) }}

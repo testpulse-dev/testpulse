@@ -24,7 +24,7 @@ function percentTone(p: number): 'good' | 'warn' | 'bad' {
   return 'bad'
 }
 
-export function CoverageView({ project }: { project: string }) {
+export function CoverageView({ project, readOnly = false }: { project: string; readOnly?: boolean }) {
   const [report, setReport] = useState<CoverageReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -93,6 +93,14 @@ export function CoverageView({ project }: { project: string }) {
   if (!report) return null
 
   if (report.stats.totalTargets === 0) {
+    if (readOnly) {
+      return (
+        <div className="panel empty coverage-empty">
+          <h2>No coverage targets yet</h2>
+          <p className="muted">No OpenAPI coverage targets have been seeded for this project yet.</p>
+        </div>
+      )
+    }
     return (
       <div className="panel empty coverage-empty">
         <h2>No coverage targets yet</h2>
@@ -205,6 +213,7 @@ export function CoverageView({ project }: { project: string }) {
       <GapSuggestionsPanel
         suggestions={suggestions}
         projectSlug={project}
+        readOnly={readOnly}
         running={analysisRunning}
         analyzeError={analysisError}
         lastResult={lastResult}
@@ -215,7 +224,7 @@ export function CoverageView({ project }: { project: string }) {
         onDryRun={() => onAnalyze({ dryRun: true })}
       />
 
-      <DocsPanel project={project} />
+      <DocsPanel project={project} readOnly={readOnly} />
 
       {covered.length > 0 && (
         <div className="panel">

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { fetchProjectDocs, deleteProjectDoc, type ProjectDoc } from '../api.js'
 
-export function DocsPanel({ project }: { project: string }) {
+export function DocsPanel({ project, readOnly = false }: { project: string; readOnly?: boolean }) {
   const [docs, setDocs] = useState<ProjectDoc[]>([])
   const [error, setError] = useState<string | null>(null)
 
@@ -11,6 +11,7 @@ export function DocsPanel({ project }: { project: string }) {
   }, [project])
 
   async function remove(id: string) {
+    if (readOnly) return
     setError(null)
     try {
       await deleteProjectDoc(project, id)
@@ -26,20 +27,26 @@ export function DocsPanel({ project }: { project: string }) {
       {error && <div className="error">{error}</div>}
       {docs.length === 0 ? (
         <div className="empty" style={{ padding: 16 }}>
-          <p className="muted">
-            No documents ingested yet. Upload business requirements, specs, or architecture docs
-            to enrich gap analysis with domain context:
-          </p>
-          <pre className="command">testpulse ingest-docs ./docs --push http://your-api --project {project}</pre>
-          <p className="muted small">
-            Supported: <code>.txt</code>, <code>.md</code>, <code>.docx</code>. Documents are chunked and
-            matched to endpoints by keyword overlap when Claude runs gap analysis.
-          </p>
+          {readOnly ? (
+            <p className="muted">No ingested documents for this demo project yet.</p>
+          ) : (
+            <>
+              <p className="muted">
+                No documents ingested yet. Upload business requirements, specs, or architecture docs
+                to enrich gap analysis with domain context:
+              </p>
+              <pre className="command">testpulse ingest-docs ./docs --push http://your-api --project {project}</pre>
+              <p className="muted small">
+                Supported: <code>.txt</code>, <code>.md</code>, <code>.docx</code>. Documents are chunked and
+                matched to endpoints by keyword overlap when Claude runs gap analysis.
+              </p>
+            </>
+          )}
         </div>
       ) : (
         <table>
           <thead>
-            <tr><th>File</th><th className="num">Size</th><th>Source</th><th>Added</th><th></th></tr>
+            <tr><th>File</th><th className="num">Size</th><th>Source</th><th>Added</th>{!readOnly && <th></th>}</tr>
           </thead>
           <tbody>
             {docs.map(d => (
@@ -48,7 +55,9 @@ export function DocsPanel({ project }: { project: string }) {
                 <td className="num muted">{(d.charCount / 1000).toFixed(1)}k chars</td>
                 <td className="muted small">{d.source}</td>
                 <td className="muted small">{new Date(d.createdAt).toLocaleDateString()}</td>
-                <td><button className="ghost small" onClick={() => remove(d.id)} style={{ color: 'var(--bad)' }}>Remove</button></td>
+                {!readOnly && (
+                  <td><button className="ghost small" onClick={() => remove(d.id)} style={{ color: 'var(--bad)' }}>Remove</button></td>
+                )}
               </tr>
             ))}
           </tbody>

@@ -1,6 +1,6 @@
 name: Testpulse (build from this checkout)
 description: 'Internal. Builds the CLI from the repository checkout and analyses a path, to test unreleased changes. The published Action is ./action.yml.'
-author: barurb1996
+author: testpulse-dev
 branding:
   icon: activity
   color: purple

@@ -7,7 +7,7 @@ function formatDuration(ms: number): string {
   return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
 }
 
-export function DigestPanel({ project }: { project: string }) {
+export function DigestPanel({ project, readOnly = false }: { project: string; readOnly?: boolean }) {
   const [open, setOpen] = useState(false)
   const [days, setDays] = useState(7)
   const [digest, setDigest] = useState<DigestReport | null>(null)
@@ -62,9 +62,11 @@ export function DigestPanel({ project }: { project: string }) {
                 onClick={() => setDays(d)}
               >{d}d</button>
             ))}
-            <button className="primary" onClick={send} disabled={sending} style={{ marginLeft: 'auto' }}>
-              {sending ? 'Sending…' : 'Send to Slack'}
-            </button>
+            {!readOnly && (
+              <button className="primary" onClick={send} disabled={sending} style={{ marginLeft: 'auto' }}>
+                {sending ? 'Sending…' : 'Send to Slack'}
+              </button>
+            )}
           </div>
 
           {loading && <div className="empty">Loading…</div>}

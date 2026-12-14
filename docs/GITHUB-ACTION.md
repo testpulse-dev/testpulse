@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }     # needed for changed-since
-      - uses: barurb1996/testpulse@v0.5.0
+      - uses: testpulse-dev/testpulse@v0.5.0
         with:
           path: ./e2e
           changed-since: origin/main
@@ -28,7 +28,7 @@ jobs:
           upload-sarif: true
 ```
 
-Pin the action to a full commit SHA if your policy requires it (`uses: barurb1996/testpulse@<sha> # v0.5.0`).
+Pin the action to a full commit SHA if your policy requires it (`uses: testpulse-dev/testpulse@<sha> # v0.5.0`).
 
 ## Inputs
 

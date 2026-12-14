@@ -12,6 +12,14 @@ function bearer(header: string | undefined): string | null {
 export async function sessionRoutes(app: FastifyInstance) {
   app.get('/api/admin/session', async (req, reply) => {
     reply.header('cache-control', 'no-store')
+    if (process.env.DEMO_READ_ONLY === 'true') {
+      return {
+        configured: Boolean(process.env.ADMIN_PASSWORD),
+        authenticated: false,
+        demoReadOnly: true,
+        demoProjectSlug: process.env.DEMO_PROJECT_SLUG?.trim() || 'demo-acme-bank'
+      }
+    }
     const token = bearer(req.headers.authorization)
     return {
       configured: Boolean(process.env.ADMIN_PASSWORD),

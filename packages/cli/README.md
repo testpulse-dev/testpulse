@@ -44,7 +44,7 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: barurb1996/testpulse@v0.5.0
+  - uses: testpulse-dev/testpulse@v0.5.0
     with:
       path: ./e2e
       min-score: 60
@@ -65,6 +65,6 @@ Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to 
 ## Limits
 
 These are heuristic rules, so expect some false positives. They were tuned on public repositories and a small set of AI-written tests, and
-large real suites keep showing new ones (see `docs/VALIDATION.md` in the repository). The Selenium rules have only been tried on small public projects. Karate and Playwright API tests are supported for the security matrix; other frameworks are not.
+large real suites keep showing new ones (see [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md)). The Selenium rules have only been tried on small public projects. Karate and Playwright API tests are supported for the security matrix; other frameworks are not.
 
-MIT licensed. Source and issues: https://github.com/barurb1996/testpulse
+Early release (v0.5) · MIT licensed · Built in public — read methodology and limits in [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md). Source and issues: https://github.com/testpulse-dev/testpulse

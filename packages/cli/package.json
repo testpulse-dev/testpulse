@@ -19,11 +19,11 @@
   ],
   "homepage": "https://testpulse.app",
   "bugs": {
-    "url": "https://github.com/barurb1996/testpulse/issues"
+    "url": "https://github.com/testpulse-dev/testpulse/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/barurb1996/testpulse.git",
+    "url": "git+https://github.com/testpulse-dev/testpulse.git",
     "directory": "packages/cli"
   },
   "type": "module",

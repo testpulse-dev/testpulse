@@ -1,0 +1,27 @@
+name: Testpulse
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  testpulse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: testpulse-dev/testpulse@v0.5.0
+        with:
+          path: ./tests
+          openapi: ./openapi.yaml
+          upload-sarif: true
+          comment-on-pr: true
+          changed-since: origin/main
+          min-score: 60
+          fail-on-security-gap: critical

@@ -26,28 +26,31 @@
     <a class="logo" href="#">Test<span class="accent">pulse</span></a>
     <nav>
       <a href="#what">What it checks</a>
-      <a href="#proof">Evidence</a>
+      <a href="#mcp">MCP server</a>
       <a href="#start">Get started</a>
+      <a href="#proof">Evidence</a>
       <a href="#privacy">Privacy</a>
-      <a class="gh" href="https://github.com/barurb1996/testpulse">GitHub</a>
+      <a class="gh" href="https://github.com/testpulse-dev/testpulse">GitHub</a>
       <a class="gh" href="https://www.npmjs.com/package/testpulse">npm</a>
     </nav>
   </header>
 
   <section class="panel hero-panel">
-    <div class="eyebrow">Test quality analyser for QA teams</div>
+    <div class="eyebrow">Test quality &amp; security-coverage analyser (v0.5)</div>
     <h1 class="hero-title">Your tests are green.<br>Do they <span class="accent">check anything</span>?</h1>
     <p class="hero-sub">
-      Testpulse is static analysis for Playwright, Karate and Cucumber suites. It finds tests that pass but verify nothing,
-      and shows which security behaviours your tests never exercise: no 401 test, no 403 test, no test of another user's data.
-      It runs on your machine and needs no changes to your CI.
+      Testpulse is static analysis for Playwright, Karate, Cucumber and Selenium suites. It finds tests that pass but verify nothing,
+      and maps your tests against your OpenAPI spec for 401, 403, BOLA/IDOR and input-validation gaps.
+      It runs locally on your machine or inside your AI coding agent via MCP.
     </p>
     <div class="hero-cta">
-      <button class="copy" id="copy-cmd" type="button" aria-label="Copy the command">
+      <button class="copy" id="copy-cmd" data-copy="npx testpulse ./e2e" type="button" aria-label="Copy the command npx testpulse ./e2e">
         <span>npx testpulse ./e2e</span><span class="hint" id="copy-hint">click to copy</span>
       </button>
       <a class="btn primary" href="#start">Get started</a>
-      <a class="btn" href="https://github.com/barurb1996/testpulse">View on GitHub</a>
+      <!-- Placeholder demo URL: replace https://demo.testpulse.app if the public read-only demo is hosted elsewhere -->
+      <a class="btn" href="https://demo.testpulse.app">Live demo</a>
+      <a class="btn" href="https://github.com/testpulse-dev/testpulse">View on GitHub</a>
     </div>
   </section>
 
@@ -115,6 +118,51 @@ Security coverage: 45% (5/11 applicable checks)
     </div>
   </section>
 
+  <section id="mcp" class="split" aria-label="Built-in MCP server">
+    <div class="panel">
+      <h2>Built-in MCP server — close the loop for AI-written tests</h2>
+      <p class="panel-lead">
+        Run <code>npx testpulse mcp</code> over local <code>stdio</code> so your AI coding agent verifies every test it generates against your rules and OpenAPI spec before handing it back to you.
+      </p>
+      <div class="client-pills" aria-label="Supported MCP clients">
+        <span class="pill">Claude Code</span>
+        <span class="pill">Cursor</span>
+        <span class="pill">VS Code</span>
+        <span class="pill">Antigravity</span>
+      </div>
+      <ul class="tool-list">
+        <li><code>testpulse_analyze</code> — static test-quality &amp; security-hygiene analysis returning score, grade, and fix suggestions.</li>
+        <li><code>testpulse_security_coverage</code> — OpenAPI &times; tests matrix (401, 403, BOLA/IDOR, 400/422 input validation) with gaps sorted by risk.</li>
+        <li><code>testpulse_list_rules</code> — query built-in Testpulse rules by framework and category.</li>
+      </ul>
+      <p class="muted small">
+        All 3 tools are read-only, run 100% locally with strict workspace path confinement and secret redaction, and make zero network calls.
+        See <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/MCP.md">docs/MCP.md</a> for client setup details.
+      </p>
+    </div>
+    <div class="panel">
+      <h2>Add Testpulse to your coding agent</h2>
+      <div class="copy-row">
+        <button class="copy compact" data-copy="claude mcp add testpulse -- npx -y testpulse mcp" type="button" aria-label="Copy Claude Code MCP command">
+          <span>claude mcp add testpulse -- npx -y testpulse mcp</span><span class="hint">click to copy</span>
+        </button>
+        <button class="copy compact" data-copy="npx -y testpulse mcp" type="button" aria-label="Copy generic MCP server command">
+          <span>npx -y testpulse mcp</span><span class="hint">click to copy</span>
+        </button>
+      </div>
+<pre class="command"><span class="dim">// .mcp.json / .cursor/mcp.json / Antigravity mcp_config.json</span>
+{
+  "mcpServers": {
+    "testpulse": {
+      "command": "npx",
+      "args": ["-y", "testpulse", "mcp"]
+    }
+  }
+}</pre>
+      <p class="muted small note">For VS Code, place the same <code>npx -y testpulse mcp</code> stdio command under <code>"servers"</code> in <code>.vscode/mcp.json</code>.</p>
+    </div>
+  </section>
+
   <section id="proof" class="panel">
     <h2>What we measured, and how far to trust it</h2>
     <div class="stat-row">
@@ -132,36 +180,51 @@ Security coverage: 45% (5/11 applicable checks)
     </table>
     <p class="caveat">These are small samples. Rules were tuned on the same files they were measured on, the labels come from an AI reviewer rather than a person,
       and the security specs were written for the exercise. Treat the numbers as a regression check, not a benchmark.
-      The full history, including a first run that was wrong, is in <a href="https://github.com/barurb1996/testpulse/blob/master/docs/VALIDATION.md">docs/VALIDATION.md</a>.</p>
+      The full history, including a first run that was wrong, is in <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md">docs/VALIDATION.md</a>.</p>
   </section>
 
   <section id="start" class="split">
     <div class="panel">
-      <h2>Run it</h2>
-<pre class="command"><span class="dim"># analyse a suite (exit code 1 on critical issues)</span>
-npx testpulse ./e2e
+      <h2>Zero-friction onboarding</h2>
+      <p class="panel-lead">
+        Adopt Testpulse in minutes on new or legacy suites without breaking existing builds.
+      </p>
+      <div class="copy-row">
+        <button class="copy compact" data-copy="npx testpulse init" type="button" aria-label="Copy init command">
+          <span>npx testpulse init</span><span class="hint">click to copy</span>
+        </button>
+        <button class="copy compact" data-copy="npx testpulse security-coverage ./tests --openapi openapi.yaml --scaffold playwright" type="button" aria-label="Copy security-coverage scaffold command">
+          <span>npx testpulse security-coverage --scaffold playwright</span><span class="hint">click to copy</span>
+        </button>
+      </div>
+<pre class="command"><span class="dim"># auto-detects tests &amp; OpenAPI spec, writes .testpulse/config.json, prints CI YAML</span>
+npx testpulse init --baseline
 
-<span class="dim"># only what changed in this branch</span>
-npx testpulse ./e2e --changed-since origin/main
+<span class="dim"># ratchet mode for legacy suites: only fail CI on new critical findings</span>
+npx testpulse baseline ./e2e
+npx testpulse baseline ./e2e --prune
 
-<span class="dim"># which security tests are missing?</span>
+<span class="dim"># generate deterministic Playwright or Karate skeletons for 401/403/BOLA/input gaps</span>
 npx testpulse security-coverage ./tests \
-  --openapi openapi.yaml --min-coverage 60
+  --openapi openapi.yaml --scaffold playwright
 
-<span class="dim"># SARIF for GitHub code scanning</span>
-npx testpulse ./e2e --format sarif --output testpulse.sarif</pre>
+<span class="dim"># or scaffold Karate feature files and fail below 60% coverage</span>
+npx testpulse security-coverage ./tests \
+  --openapi openapi.yaml --min-coverage 60 --scaffold karate</pre>
     </div>
     <div class="panel">
-      <h2>In CI</h2>
+      <h2>In CI &amp; SARIF code scanning</h2>
 <pre class="command"><span class="dim"># .github/workflows/quality.yml</span>
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: barurb1996/testpulse@v0.5.0
+- uses: testpulse-dev/testpulse@v0.5.0
   with:
     path: ./e2e
-    min-score: 60</pre>
+    min-score: 60
+    openapi: ./openapi.yaml
+    fail-on-security-gap: critical</pre>
       <p class="muted small note">Node 20 or newer. The quality score is a density (weighted findings per test, 0–100) with a grade from A to F; any critical issue still fails the build.
-        A self-hosted dashboard (history, flaky detection, Slack digests) lives in the same repository.</p>
+        Use <code>--format sarif --output testpulse.sarif</code> for GitHub Code Scanning, or run the self-hosted dashboard (history, flaky detection, Slack digests) from the same repository.</p>
     </div>
   </section>
 
@@ -169,15 +232,31 @@ npx testpulse ./e2e --format sarif --output testpulse.sarif</pre>
     <h2>Privacy</h2>
     <ul>
       <li>Analysis runs <strong>locally</strong>. Nothing is uploaded unless you pass <code>--push</code> with the address of a server you run yourself.</li>
-      <li><code>testpulse judge</code> is opt-in and uses <strong>your</strong> Anthropic API key. Test code is sent only when you run that command, with credentials redacted first.</li>
+      <li><code>npx testpulse mcp</code> runs 100% locally over <code>stdio</code> with workspace path confinement and secret redaction (zero network calls).</li>
+      <li><code>testpulse judge</code> is opt-in and supports <strong>Anthropic</strong> (<code>ANTHROPIC_API_KEY</code>) as well as any <strong>OpenAI-compatible</strong> endpoint (<code>TESTPULSE_JUDGE_PROVIDER=openai</code> — OpenAI, Gemini OpenAI-compat, or local Ollama via <code>TESTPULSE_JUDGE_BASE_URL</code>). Test code is sent only when you run that command, with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation.</li>
       <li><code>audit-mcp --stdio</code> starts the command you give it on your machine, so only audit servers you would run anyway.</li>
-      <li>The dashboard encrypts stored repo tokens and Slack webhooks, and requires a login. See the <a href="https://github.com/barurb1996/testpulse/blob/master/docs/SECURITY.md">security notes</a> for the model and its limits.</li>
+      <li>The dashboard encrypts stored repo tokens and Slack webhooks, and requires a login (or explicit <code>DEMO_READ_ONLY=true</code> for public read-only demos). See the <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/SECURITY.md">security notes</a> for the model and its limits.</li>
     </ul>
   </section>
 
+  <section id="cta" class="panel cta-panel">
+    <h2>Try it live or talk with us</h2>
+    <p class="panel-lead">
+      Explore a seeded project in the public read-only dashboard, open an issue or feature thread on GitHub, or request a free 30-minute test audit / hosted Cloud preview.
+    </p>
+    <div class="cta-actions">
+      <!-- Placeholder demo URL: replace https://demo.testpulse.app if hosted elsewhere -->
+      <a class="btn primary" href="https://demo.testpulse.app">Explore live read-only demo</a>
+      <a class="btn" href="https://github.com/testpulse-dev/testpulse/discussions">GitHub Discussions</a>
+      <a class="btn" href="https://github.com/testpulse-dev/testpulse/issues">GitHub Issues</a>
+      <!-- Placeholder contact email: replace hello@testpulse.app before public campaign if using a different inbox or issue template -->
+      <a class="btn" href="mailto:hello@testpulse.app?subject=Testpulse%2030-min%20test%20audit">Request free 30-min test audit / Cloud access</a>
+    </div>
+  </section>
+
   <footer>
-    <span>MIT licensed · Testpulse is a side project: expect rough edges and read the evidence above before relying on it.</span>
-    <span><a href="https://github.com/barurb1996/testpulse">GitHub</a> · <a href="https://www.npmjs.com/package/testpulse">npm</a></span>
+    <span>Early release (v0.5) · MIT licensed · Built in public — read methodology and limits in <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md">docs/VALIDATION.md</a>.</span>
+    <span><a href="https://github.com/testpulse-dev/testpulse">GitHub</a> · <a href="https://www.npmjs.com/package/testpulse">npm</a></span>
   </footer>
 </div>
 

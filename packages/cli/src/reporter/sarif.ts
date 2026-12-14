@@ -58,7 +58,7 @@ export function toSarif(results: AnalysisResult[], rootDir: string, version = DE
         driver: {
           name: 'Testpulse',
           version,
-          informationUri: 'https://github.com/barurb1996/testpulse',
+          informationUri: 'https://github.com/testpulse-dev/testpulse',
           rules: [...usedRules].map(id => {
             const meta = RULE_REGISTRY[id]
             return {
@@ -138,7 +138,7 @@ export function securityCoverageToSarif(
         driver: {
           name: 'Testpulse Security Coverage',
           version,
-          informationUri: 'https://github.com/barurb1996/testpulse',
+          informationUri: 'https://github.com/testpulse-dev/testpulse',
           rules: [...usedChecks].map(id => {
             const meta = SECURITY_GAP_RULES[id]
             return {

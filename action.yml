@@ -1,6 +1,6 @@
 name: 'Testpulse'
 description: 'Find tests that pass but verify nothing, and security tests you are missing. Static analysis for Playwright, Karate and Cucumber.'
-author: 'barurb1996'
+author: 'testpulse-dev'
 branding:
   icon: 'activity'
   color: 'purple'

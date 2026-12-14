@@ -110,7 +110,7 @@ export function renderWorkflowYaml(testDir: string, openapiFile: string | null):
     '      - uses: actions/checkout@v4',
     '        with:',
     '          fetch-depth: 0',
-    '      - uses: barurb1996/testpulse@v0.5.0',
+    '      - uses: testpulse-dev/testpulse@v0.5.0',
     '        with:',
     `          path: ${testDir}`,
     '          changed-since: origin/main',

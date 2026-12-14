@@ -1,0 +1,44 @@
+# Render Blueprint for the public read-only Testpulse Dashboard demo (https://demo.testpulse.app)
+#
+# Deploy from the Render Dashboard -> New -> Blueprint -> select testpulse-dev/testpulse.
+# When prompted for ENCRYPTION_KEY, paste the output of: openssl rand -hex 32
+# (Do not use generateValue: true — ENCRYPTION_KEY must be exactly 64 hex characters.)
+
+databases:
+  - name: testpulse-demo-db
+    databaseName: testpulse
+    user: testpulse
+    plan: free
+
+services:
+  - type: web
+    name: testpulse-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    domains:
+      - demo.testpulse.app
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "3001"
+      - key: STATIC_DIR
+        value: /app/apps/web/dist
+      - key: DEMO_READ_ONLY
+        value: "true"
+      - key: DEMO_PROJECT_SLUG
+        value: demo-acme-bank
+      - key: AUTO_SEED
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: testpulse-demo-db
+          property: connectionString
+      - key: ENCRYPTION_KEY
+        sync: false

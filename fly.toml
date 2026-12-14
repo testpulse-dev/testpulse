@@ -1,0 +1,45 @@
+# Fly.io configuration for the public read-only Testpulse Dashboard demo (https://demo.testpulse.app)
+#
+# First-time deploy:
+#   fly launch --no-deploy --copy-config --name testpulse-demo
+#   fly postgres create --name testpulse-demo-db --region ams
+#   fly postgres attach testpulse-demo-db --app testpulse-demo
+#   fly secrets set ENCRYPTION_KEY="$(openssl rand -hex 32)" --app testpulse-demo
+#   fly deploy
+#   fly certs add demo.testpulse.app --app testpulse-demo
+
+app = "testpulse-demo"
+primary_region = "ams"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  HOST = "0.0.0.0"
+  PORT = "3001"
+  STATIC_DIR = "/app/apps/web/dist"
+  DEMO_READ_ONLY = "true"
+  DEMO_PROJECT_SLUG = "demo-acme-bank"
+  AUTO_SEED = "true"
+  TRUST_PROXY = "true"
+
+[http_service]
+  internal_port = 3001
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

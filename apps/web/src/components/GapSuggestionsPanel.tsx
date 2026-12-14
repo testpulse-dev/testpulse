@@ -27,6 +27,7 @@ function groupByEndpoint(suggestions: GapSuggestion[]): Array<{ key: string; ver
 export function GapSuggestionsPanel({
   suggestions,
   projectSlug,
+  readOnly = false,
   running,
   analyzeError,
   lastResult,
@@ -38,6 +39,7 @@ export function GapSuggestionsPanel({
 }: {
   suggestions: GapSuggestion[]
   projectSlug: string
+  readOnly?: boolean
   running: boolean
   analyzeError: string | null
   lastResult: GapAnalyzeResult | null
@@ -74,42 +76,48 @@ export function GapSuggestionsPanel({
               Export as Markdown
             </button>
           )}
-          {hasData && (
+          {!readOnly && hasData && (
             <button className="ghost" onClick={onRefresh} disabled={running}>
               {running ? 'Running…' : 'Regenerate all'}
             </button>
           )}
-          <button className="primary" onClick={onAnalyze} disabled={running}>
-            {running ? 'Analysing…' : hasData ? 'Analyse new endpoints' : 'Run gap analysis'}
-          </button>
+          {!readOnly && (
+            <button className="primary" onClick={onAnalyze} disabled={running}>
+              {running ? 'Analysing…' : hasData ? 'Analyse new endpoints' : 'Run gap analysis'}
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="gap-advanced-toggle">
-        <button className="ghost small" onClick={() => setShowAdvanced(!showAdvanced)}>
-          {showAdvanced ? '▾' : '▸'} Privacy / advanced
-        </button>
-      </div>
-      {showAdvanced && (
-        <div className="gap-advanced">
-          <div className="field">
-            <span className="field-label">Blocked path globs (comma-separated) — endpoints matching these are not sent to the LLM</span>
-            <input
-              type="text"
-              className="project"
-              style={{ width: '100%' }}
-              value={blockedText}
-              placeholder="**/internal/**, /admin/**"
-              onChange={e => {
-                setBlockedText(e.target.value)
-                onSetBlockedPaths(e.target.value.split(',').map(s => s.trim()).filter(Boolean))
-              }}
-            />
+      {!readOnly && (
+        <>
+          <div className="gap-advanced-toggle">
+            <button className="ghost small" onClick={() => setShowAdvanced(!showAdvanced)}>
+              {showAdvanced ? '▾' : '▸'} Privacy / advanced
+            </button>
           </div>
-          <button className="ghost small" onClick={onDryRun} disabled={running}>
-            Dry run (see exactly what would be sent, no LLM call)
-          </button>
-        </div>
+          {showAdvanced && (
+            <div className="gap-advanced">
+              <div className="field">
+                <span className="field-label">Blocked path globs (comma-separated) — endpoints matching these are not sent to the LLM</span>
+                <input
+                  type="text"
+                  className="project"
+                  style={{ width: '100%' }}
+                  value={blockedText}
+                  placeholder="**/internal/**, /admin/**"
+                  onChange={e => {
+                    setBlockedText(e.target.value)
+                    onSetBlockedPaths(e.target.value.split(',').map(s => s.trim()).filter(Boolean))
+                  }}
+                />
+              </div>
+              <button className="ghost small" onClick={onDryRun} disabled={running}>
+                Dry run (see exactly what would be sent, no LLM call)
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {analyzeError && <div className="error" style={{ marginTop: 12 }}>Analysis failed: {analyzeError}</div>}
@@ -152,8 +160,14 @@ export function GapSuggestionsPanel({
 
       {!hasData && !running && (
         <div className="empty" style={{ marginTop: 16 }}>
-          No suggestions yet. Upload an OpenAPI spec first, then click <strong>Run gap analysis</strong> above.
-          Each uncovered or thinly-covered endpoint is analysed by Claude Haiku to identify missing test scenarios.
+          {readOnly ? (
+            <>No gap suggestions recorded for this demo project yet.</>
+          ) : (
+            <>
+              No suggestions yet. Upload an OpenAPI spec first, then click <strong>Run gap analysis</strong> above.
+              Each uncovered or thinly-covered endpoint is analysed by Claude Haiku to identify missing test scenarios.
+            </>
+          )}
         </div>
       )}
 

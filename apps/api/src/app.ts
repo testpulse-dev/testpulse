@@ -10,9 +10,10 @@ import { mfaRoutes } from './routes/mfa.js'
 import { sessionRoutes } from './routes/session.js'
 import { registerAuthGate } from './gate.js'
 import { trustProxyOption } from './proxy.js'
+import { isStaticDisabledValue, registerStaticFrontend, resolveStaticDir } from './static.js'
 
 /** Builds the Fastify app without migrating the database or listening, so tests can drive it with `inject`. */
-export async function buildApp(opts: { logger?: boolean } = {}): Promise<FastifyInstance> {
+export async function buildApp(opts: { logger?: boolean; staticDir?: string | false } = {}): Promise<FastifyInstance> {
   // Default body limit is small; ingest endpoints that need more raise it per route.
   // trustProxy is opt-in: behind a reverse proxy (Railway, nginx) set TRUST_PROXY so rate limits and
   // login lockouts key on the real client address instead of the proxy's. See proxy.ts.
@@ -60,6 +61,18 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   await app.register(adminRoutes)
   await app.register(scanRoutes)
   await app.register(mfaRoutes)
+
+  const staticDir = resolveStaticDir(opts.staticDir)
+  if (staticDir) {
+    registerStaticFrontend(app, staticDir)
+  } else if (
+    opts.staticDir === undefined &&
+    process.env.STATIC_DIR &&
+    process.env.STATIC_DIR.trim() !== '' &&
+    !isStaticDisabledValue(process.env.STATIC_DIR)
+  ) {
+    app.log.warn({ staticDir: process.env.STATIC_DIR }, 'STATIC_DIR is set but index.html was not found; static frontend disabled')
+  }
 
   return app
 }

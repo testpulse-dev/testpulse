@@ -1,0 +1,194 @@
+openapi: 3.0.3
+info:
+  title: Booking & Invoicing API
+  version: '1.0.0'
+  description: Sample multi-tenant booking and invoicing service used to demonstrate Testpulse quality and OpenAPI security coverage checks.
+servers:
+  - url: https://api.demo.example.com/v1
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+    CreateBookingRequest:
+      type: object
+      required: [resourceId, checkInDate, nights, guestCount]
+      properties:
+        resourceId:
+          type: string
+          format: uuid
+        checkInDate:
+          type: string
+          format: date
+        nights:
+          type: integer
+          minimum: 1
+          maximum: 30
+        guestCount:
+          type: integer
+          minimum: 1
+          maximum: 10
+        currency:
+          type: string
+          enum: [EUR, USD, GBP]
+    PayInvoiceRequest:
+      type: object
+      required: [paymentMethodId, amountCents, currency]
+      properties:
+        paymentMethodId:
+          type: string
+          minLength: 4
+          maxLength: 64
+        amountCents:
+          type: integer
+          minimum: 100
+          maximum: 10000000
+        currency:
+          type: string
+          enum: [EUR, USD, GBP]
+paths:
+  /health:
+    get:
+      security: []
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Service is healthy
+  /auth/login:
+    post:
+      security: []
+      summary: Authenticate a user and issue a bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Access token issued
+        '401':
+          description: Invalid credentials
+        '422':
+          description: Malformed login payload
+  /users/me:
+    get:
+      summary: Get the authenticated user's profile
+      responses:
+        '200':
+          description: Current user profile
+        '401':
+          description: Missing or invalid bearer token
+  /bookings:
+    get:
+      summary: List bookings owned by the current user
+      responses:
+        '200':
+          description: Array of bookings
+        '401':
+          description: Missing or invalid bearer token
+    post:
+      summary: Create a new booking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+      responses:
+        '201':
+          description: Booking created
+        '400':
+          description: Invalid booking request
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Account is not permitted to create bookings
+  /bookings/{bookingId}:
+    parameters:
+      - name: bookingId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Get booking details (owner or admin only)
+      responses:
+        '200':
+          description: Booking details
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Caller does not own this booking
+        '404':
+          description: Booking not found
+    delete:
+      summary: Cancel a booking (owner or admin only)
+      responses:
+        '204':
+          description: Booking cancelled
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Caller does not own this booking
+        '404':
+          description: Booking not found
+  /invoices/{invoiceId}:
+    parameters:
+      - name: invoiceId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Fetch an invoice (owner or billing role only)
+      responses:
+        '200':
+          description: Invoice details
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Caller cannot view this invoice
+        '404':
+          description: Invoice not found
+  /invoices/{invoiceId}/pay:
+    parameters:
+      - name: invoiceId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      summary: Pay an outstanding invoice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayInvoiceRequest'
+      responses:
+        '200':
+          description: Payment captured
+        '401':
+          description: Missing or invalid bearer token
+        '403':
+          description: Caller is not allowed to pay this invoice
+        '422':
+          description: Invalid payment amount, currency, or method

@@ -322,7 +322,8 @@ function digestDays(raw: unknown): number {
 export async function runsRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth)
 
-  app.get('/api/projects', async () => {
+  app.get('/api/projects', async (req) => {
+    const demoSlug = req.auth?.kind === 'demo' ? req.auth.slug : undefined
     const rows = await db
       .select({
         slug: projects.slug,
@@ -335,6 +336,7 @@ export async function runsRoutes(app: FastifyInstance) {
       })
       .from(projects)
       .leftJoin(runs, eq(runs.projectId, projects.id))
+      .where(demoSlug ? eq(projects.slug, demoSlug) : undefined)
       .groupBy(projects.id, projects.slug, projects.name)
       .orderBy(sql`max(${runs.createdAt}) desc nulls last`)
 

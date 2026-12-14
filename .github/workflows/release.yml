@@ -2,7 +2,7 @@ name: Release (npm)
 
 # Manual on purpose. Publishes with npm trusted publishing (OIDC): no long-lived npm token is stored in GitHub.
 # One-time setup on npmjs.com: package testpulse -> Settings -> Trusted publisher -> GitHub Actions,
-# repository barurb1996/testpulse, workflow file release.yml. Until that is configured this workflow fails at the publish step.
+# repository testpulse-dev/testpulse, workflow file release.yml. Until that is configured this workflow fails at the publish step.
 
 on:
   workflow_dispatch:

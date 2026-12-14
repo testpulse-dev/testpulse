@@ -6,7 +6,10 @@ import { hashToken } from './auth.js'
 import { sessions } from './session.js'
 import { isUuid } from './ids.js'
 
-export type AuthContext = { kind: 'admin' } | { kind: 'token'; slug: string }
+export type AuthContext =
+  | { kind: 'admin' }
+  | { kind: 'token'; slug: string }
+  | { kind: 'demo'; slug?: string }
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -16,6 +19,33 @@ declare module 'fastify' {
 
 /** Routes reachable without credentials. Login itself is protected by the failure limiter. */
 const PUBLIC = new Set(['/api/admin/session', '/api/admin/login', '/api/admin/mfa/status'])
+
+/** Explicit fail-closed GET/HEAD allowlist when DEMO_READ_ONLY=true (plus /api/admin/session). */
+export const DEMO_ALLOWED_GET_ROUTES = new Set([
+  '/api/projects',
+  '/api/runs',
+  '/api/runs/:id',
+  '/api/runs/:id/scenarios',
+  '/api/runs/:id/regressions',
+  '/api/runs/:id/timing-changes',
+  '/api/projects/:slug/health',
+  '/api/projects/:slug/health-trend',
+  '/api/projects/:slug/flaky',
+  '/api/projects/:slug/slowest',
+  '/api/projects/:slug/coverage',
+  '/api/projects/:slug/coverage-history',
+  '/api/projects/:slug/coverage-trend',
+  '/api/projects/:slug/branches',
+  '/api/projects/:slug/branch-comparison',
+  '/api/projects/:slug/digest',
+  '/api/projects/:slug/ignores',
+  '/api/projects/:slug/docs',
+  '/api/projects/:slug/gap-suggestions'
+])
+
+function isDemoScopedRoute(route: string): boolean {
+  return route.startsWith('/api/projects/:slug') || route === '/api/runs' || route.startsWith('/api/runs/')
+}
 
 /** Routes a project token must never reach, even for its own project. `route` is the matched pattern. */
 function adminOnly(method: string, route: string): boolean {
@@ -44,6 +74,10 @@ export interface GateDeps {
   runSlug: (runId: string) => Promise<string | null>
   /** Local development escape hatch. Refused in production. */
   insecureNoAuth: boolean
+  /** Public read-only demo mode override (defaults to process.env.DEMO_READ_ONLY === 'true' per request). */
+  demoReadOnly?: boolean
+  /** Optional demo project slug scope override (defaults to process.env.DEMO_PROJECT_SLUG per request). */
+  demoProjectSlug?: string
 }
 
 export const defaultDeps: GateDeps = {
@@ -84,13 +118,40 @@ async function requestSlug(req: FastifyRequest, route: string, deps: GateDeps): 
 }
 
 export function registerAuthGate(app: FastifyInstance, deps: GateDeps = defaultDeps): void {
-  if (deps.insecureNoAuth) {
+  if (deps.insecureNoAuth && !(deps.demoReadOnly ?? (process.env.DEMO_READ_ONLY === 'true'))) {
     app.log.warn('TESTPULSE_INSECURE_NO_AUTH is set: ALL API AUTHENTICATION IS DISABLED (development only)')
   }
 
   app.addHook('onRequest', async (req, reply) => {
     const route = matchedRoute(req)
-    if (!route?.startsWith('/api/')) return
+    const demoReadOnly = deps.demoReadOnly ?? (process.env.DEMO_READ_ONLY === 'true')
+    if (!route?.startsWith('/api/')) {
+      // Fail closed on any mutating method in public demo mode (including unmatched /api/* write paths).
+      if (demoReadOnly && req.method !== 'GET' && req.method !== 'HEAD') {
+        return deny(reply, 403, 'Demo mode is read-only')
+      }
+      return
+    }
+
+    if (demoReadOnly) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return deny(reply, 403, 'Demo mode is read-only')
+      }
+      if (route !== '/api/admin/session' && !DEMO_ALLOWED_GET_ROUTES.has(route)) {
+        return deny(reply, 403, 'This endpoint is disabled in demo mode')
+      }
+      const rawDemoSlug = deps.demoProjectSlug !== undefined ? deps.demoProjectSlug : process.env.DEMO_PROJECT_SLUG
+      const demoSlug = rawDemoSlug?.trim() || undefined
+      if (demoSlug && isDemoScopedRoute(route)) {
+        const wanted = await requestSlug(req, route, deps)
+        if (wanted !== undefined && wanted !== demoSlug) {
+          return deny(reply, 403, 'Demo mode is scoped to a single project')
+        }
+      }
+      req.auth = { kind: 'demo', slug: demoSlug }
+      return
+    }
+
     if (deps.insecureNoAuth) { req.auth = { kind: 'admin' }; return }
     if (PUBLIC.has(route)) return
 

@@ -1,0 +1,54 @@
+# Production-ready public read-only demo stack for https://demo.testpulse.app
+#
+# Quick start (no secrets committed; pass generated values via env or a local .env file):
+#   ENCRYPTION_KEY=$(openssl rand -hex 32) \
+#   POSTGRES_PASSWORD=$(openssl rand -hex 16) \
+#   docker compose -f docker-compose.demo.yml up --build -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-testpulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}
+      POSTGRES_DB: ${POSTGRES_DB:-testpulse}
+    volumes:
+      - testpulse-demo-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-testpulse} -d ${POSTGRES_DB:-testpulse}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${DEMO_BIND_HOST:-127.0.0.1}:${DEMO_PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3001"
+      DATABASE_URL: postgres://${POSTGRES_USER:-testpulse}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}@postgres:5432/${POSTGRES_DB:-testpulse}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set ENCRYPTION_KEY (generate with openssl rand -hex 32)}
+      STATIC_DIR: /app/apps/web/dist
+      DEMO_READ_ONLY: "true"
+      DEMO_PROJECT_SLUG: demo-acme-bank
+      AUTO_SEED: "true"
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  testpulse-demo-pgdata:

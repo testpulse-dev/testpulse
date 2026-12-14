@@ -1,6 +1,6 @@
 # Testpulse
 
-[![CI](https://github.com/barurb1996/testpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/barurb1996/testpulse/actions/workflows/ci.yml)
+[![CI](https://github.com/testpulse-dev/testpulse/actions/workflows/ci.yml/badge.svg)](https://github.com/testpulse-dev/testpulse/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/testpulse?color=a78bfa)](https://www.npmjs.com/package/testpulse)
 [![license](https://img.shields.io/badge/license-MIT-a78bfa)](LICENSE)
 [![node](https://img.shields.io/node/v/testpulse?color=a78bfa)](package.json)
@@ -60,6 +60,8 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
   ```
 
   Works for Karate and Playwright API tests.
+
+  ![Testpulse OpenAPI security coverage matrix and generated Playwright scaffold](docs/assets/security-coverage-scaffold.svg)
 - **Built-in MCP server (`npx testpulse mcp`).** Let Claude Code, Cursor, VS Code, or Antigravity run `testpulse_analyze`, `testpulse_security_coverage`, and `testpulse_list_rules` locally over stdio with workspace path guardrails and secret redaction. See [docs/MCP.md](docs/MCP.md).
 - **Zero-friction onboarding for legacy suites.** Auto-detect tests and OpenAPI specs with `npx testpulse init`, suppress individual lines with `// testpulse-disable-next-line <rule> -- <reason>` (or `# ...` in Karate), and ratchet down legacy findings with `npx testpulse baseline` / `--prune`.
 - **Security hygiene in test code.** Hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer tokens), disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
@@ -77,16 +79,18 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-      - uses: barurb1996/testpulse@v0.5.0
-        with:
-          path: ./e2e
-          min-score: 60
-          openapi: ./openapi.yaml
-          fail-on-security-gap: critical
+  - uses: testpulse-dev/testpulse@v0.5.0
+    with:
+      path: ./e2e
+      min-score: 60
+      openapi: ./openapi.yaml
+      fail-on-security-gap: critical
 ```
 
 Add `upload-sarif: true` to get findings (and OpenAPI security gaps when `openapi` is set) as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
 only files and OpenAPI operations changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
+
+![Testpulse GitHub Action PR comment preview showing quality score and OpenAPI security coverage table](docs/assets/action-pr-comment.svg)
 
 ## Evidence, and its limits
 
@@ -136,4 +140,4 @@ docs/                     documentation
 
 Run `pnpm run check` from the repository root to typecheck and test all workspaces (`packages/cli`, `apps/api`, `apps/web`), verify the npm tarball, and regenerate `docs/RULES.md`.
 
-Solo side project: expect rough edges. MIT licensed, see [LICENSE](LICENSE).
+Early release (v0.5) · MIT licensed, see [LICENSE](LICENSE) · Built in public — read methodology and limits in [docs/VALIDATION.md](docs/VALIDATION.md).

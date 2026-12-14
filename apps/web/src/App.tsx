@@ -29,7 +29,17 @@ import { LoginGate } from './components/LoginGate.js'
 import { AdminView } from './components/AdminView.js'
 import { RepoScanPanel } from './components/RepoScanPanel.js'
 import { MfaSetupPanel } from './components/MfaSetupPanel.js'
-import { AUTH_EXPIRED_EVENT, checkSession, logout, type SessionState } from './auth.js'
+import {
+  AUTH_EXPIRED_EVENT,
+  canEnterDashboard,
+  checkSession,
+  initialViewForSession,
+  isDemoReadOnly,
+  logout,
+  resolveDemoProjectSlug,
+  shouldShowAdminFeatures,
+  type SessionState
+} from './auth.js'
 import { fetchHealth, fetchHealthTrend, type HealthReport, type HealthTrendPoint } from './api.js'
 
 type View = 'about' | 'dashboard' | 'coverage' | 'flaky' | 'admin'
@@ -55,7 +65,10 @@ export function App() {
   const [view, setView] = useState<View>('about')
   const [health, setHealth] = useState<HealthReport | null>(null)
   const [session, setSession] = useState<SessionState | null>(null)
-  const authed = session?.authenticated === true
+  const demoReadOnly = isDemoReadOnly(session)
+  const canEnter = canEnterDashboard(session)
+  const showAdmin = shouldShowAdminFeatures(session)
+  const demoSlug = resolveDemoProjectSlug(session)
   const [healthTrend, setHealthTrend] = useState<HealthTrendPoint[]>([])
 
   const clearDashboardState = useCallback(() => {
@@ -71,24 +84,30 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    checkSession().then(setSession)
+    checkSession().then(s => {
+      setSession(s)
+      if (isDemoReadOnly(s)) {
+        setView(initialViewForSession(s))
+        setProject(resolveDemoProjectSlug(s))
+      }
+    })
     const onExpired = () => {
-      setSession(s => (s ? { ...s, authenticated: false } : s))
-      setProjects([])
-      setProject('')
-      clearDashboardState()
+      setSession(s => (s ? (isDemoReadOnly(s) ? s : { ...s, authenticated: false }) : s))
     }
     window.addEventListener(AUTH_EXPIRED_EVENT, onExpired)
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
-  }, [clearDashboardState])
+  }, [])
 
-  const loadProjects = useCallback(async () => {
+  const loadProjects = useCallback(async (preferredSlug?: string) => {
     try {
       const list = await fetchProjects()
       setProjects(list)
       setProjectsError(null)
       setProject(current => {
-        if (list.length === 0) return ''
+        if (list.length === 0) return current && preferredSlug ? current : ''
+        if (preferredSlug && list.some(p => p.slug === preferredSlug) && (!current || !list.some(p => p.slug === current))) {
+          return preferredSlug
+        }
         if (!current || !list.some(p => p.slug === current)) return list[0].slug
         return current
       })
@@ -98,14 +117,14 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (authed) {
-      void loadProjects()
+    if (canEnter) {
+      void loadProjects(demoReadOnly ? demoSlug : undefined)
     } else {
       setProjects([])
       setProject('')
       clearDashboardState()
     }
-  }, [authed, loadProjects, clearDashboardState])
+  }, [canEnter, demoReadOnly, demoSlug, loadProjects, clearDashboardState])
 
   const loadIgnores = useCallback(async () => {
     if (!project) return
@@ -116,7 +135,7 @@ export function App() {
   }, [project])
 
   useEffect(() => {
-    if (!project || !authed) {
+    if (!project || !canEnter) {
       clearDashboardState()
       return
     }
@@ -141,7 +160,7 @@ export function App() {
       .catch(e => { if (!cancelled) setRunsError(String(e)) })
       .finally(() => { if (!cancelled) setRunsLoading(false) })
     return () => { cancelled = true }
-  }, [project, authed, clearDashboardState])
+  }, [project, canEnter, clearDashboardState])
 
   useEffect(() => {
     if (!selectedId) { setDetail(null); return }
@@ -155,7 +174,7 @@ export function App() {
   }, [selectedId])
 
   async function handleIgnore(issue: RunIssue, reason: string) {
-    if (!project || !issue.fingerprint) return
+    if (demoReadOnly || !project || !issue.fingerprint) return
     try {
       await addIgnore(project, {
         fingerprint: issue.fingerprint,
@@ -171,7 +190,7 @@ export function App() {
   }
 
   async function handleUnignore(fingerprint: string) {
-    if (!project) return
+    if (demoReadOnly || !project) return
     try {
       await removeIgnore(project, fingerprint)
       await Promise.all([loadIgnores(), selectedId ? fetchRunDetail(selectedId).then(setDetail) : Promise.resolve()])
@@ -183,12 +202,20 @@ export function App() {
   const latest = runs[0]
 
   if (session === null) return <div className="container"><div className="empty">Loading…</div></div>
-  if (!authed) {
+  if (!canEnter) {
     return <LoginGate configured={session.configured} onLogin={() => setSession({ configured: true, authenticated: true })} />
   }
 
   return (
     <div className="container">
+      {demoReadOnly && (
+        <div className="demo-banner" role="status">
+          <span>
+            Public read-only demo · <strong>{demoSlug}</strong> · Try it on your suite:{' '}
+            <code>npx testpulse ./e2e</code>
+          </span>
+        </div>
+      )}
       <header>
         <h1>Test<span className="accent">pulse</span></h1>
         <nav className="tabs">
@@ -196,36 +223,46 @@ export function App() {
           <button className={view === 'dashboard' ? 'tab active' : 'tab'} onClick={() => setView('dashboard')}>Dashboard</button>
           <button className={view === 'coverage' ? 'tab active' : 'tab'} onClick={() => setView('coverage')}>Coverage</button>
           <button className={view === 'flaky' ? 'tab active' : 'tab'} onClick={() => setView('flaky')}>Flaky</button>
-          <button className={view === 'admin' ? 'tab active' : 'tab'} onClick={() => setView('admin')}>Admin</button>
+          {showAdmin && (
+            <button className={view === 'admin' ? 'tab active' : 'tab'} onClick={() => setView('admin')}>Admin</button>
+          )}
         </nav>
-        <input
-          className="project"
-          value={projectDraft}
-          placeholder="project-slug"
-          onChange={e => setProjectDraft(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') setProject(projectDraft.trim()) }}
-          onBlur={() => setProject(projectDraft.trim())}
-        />
-        <button className="ghost" onClick={async () => { await logout(); setProjects([]); setProject(''); clearDashboardState(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
+        {demoReadOnly ? (
+          <span className="demo-project-pill"><code>{project || demoSlug}</code></span>
+        ) : (
+          <input
+            className="project"
+            value={projectDraft}
+            placeholder="project-slug"
+            onChange={e => setProjectDraft(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter') setProject(projectDraft.trim()) }}
+            onBlur={() => setProject(projectDraft.trim())}
+          />
+        )}
+        {!demoReadOnly && (
+          <button className="ghost" onClick={async () => { await logout(); setProjects([]); setProject(''); clearDashboardState(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
+        )}
       </header>
 
       {view === 'about' && (
-        <LandingView onTryDemo={() => { setProject(DEMO_PROJECT_SLUG); setView('dashboard') }} />
+        <LandingView onTryDemo={() => { setProject(demoReadOnly ? demoSlug : DEMO_PROJECT_SLUG); setView('dashboard') }} />
       )}
       {view !== 'about' && (<>
       {projectsError && <div className="error">Failed to load projects: {projectsError}</div>}
       {!projectsError && projects.length === 0 && (
         <div className="panel empty">
-          No projects yet — run the CLI with <code>--push</code> to record a run.
+          No projects yet{demoReadOnly ? '.' : <> — run the CLI with <code>--push</code> to record a run.</>}
         </div>
       )}
 
-      <ProjectPicker projects={projects} selected={project} onSelect={setProject} />
+      {(!demoReadOnly || (!session?.demoProjectSlug && projects.length > 1)) && (
+        <ProjectPicker projects={projects} selected={project} onSelect={setProject} />
+      )}
 
       {/* keyed by project: nothing typed, selected or loaded for one project survives into another */}
-      {view === 'coverage' && project && <CoverageView key={project} project={project} />}
+      {view === 'coverage' && project && <CoverageView key={project} project={project} readOnly={demoReadOnly} />}
       {view === 'flaky' && project && <FlakyView key={project} project={project} />}
-      {view === 'admin' && (
+      {showAdmin && view === 'admin' && (
         <>
           <AdminView onProjectsChanged={loadProjects} />
           {project && <RepoScanPanel key={project} project={project} />}
@@ -263,13 +300,14 @@ export function App() {
           data={detail}
           onClose={() => setSelectedId(null)}
           onIgnore={handleIgnore}
+          readOnly={demoReadOnly}
         />
       )}
 
-      <IgnoresPanel ignores={ignores} onRemove={handleUnignore} />
-      {project && <ProjectSettingsPanel key={`settings:${project}`} project={project} hasWebhook={projects.find(p => p.slug === project)?.hasSlackWebhook ?? false} onSaved={loadProjects} />}
+      <IgnoresPanel ignores={ignores} onRemove={handleUnignore} readOnly={demoReadOnly} />
+      {!demoReadOnly && project && <ProjectSettingsPanel key={`settings:${project}`} project={project} hasWebhook={projects.find(p => p.slug === project)?.hasSlackWebhook ?? false} onSaved={loadProjects} />}
       {project && <BranchCompare key={`branches:${project}`} project={project} />}
-      {project && <DigestPanel key={`digest:${project}`} project={project} />}
+      {project && <DigestPanel key={`digest:${project}`} project={project} readOnly={demoReadOnly} />}
       </>)}
       </>)}
     </div>

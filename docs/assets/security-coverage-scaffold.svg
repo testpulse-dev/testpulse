@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 600" width="920" height="600" role="img" aria-labelledby="title desc">
+  <title id="title">Testpulse OpenAPI security coverage matrix and Playwright scaffold</title>
+  <desc id="desc">Real CLI output from running testpulse security-coverage with an OpenAPI specification on the bookings fixture, showing the 401/403/BOLA/INPUT coverage matrix (45%, 5/11 checks) and the generated Playwright security test scaffold.</desc>
+
+  <!-- Background -->
+  <rect width="920" height="600" rx="12" fill="#0f1115"/>
+  <rect x="0.5" y="0.5" width="919" height="599" rx="11.5" fill="none" stroke="#262a33"/>
+
+  <!-- Top Card: Security Coverage Matrix -->
+  <rect x="20" y="20" width="880" height="284" rx="10" fill="#181b22" stroke="#262a33"/>
+
+  <!-- Window Header -->
+  <circle cx="40" cy="40" r="5" fill="#f87171"/>
+  <circle cx="58" cy="40" r="5" fill="#fbbf24"/>
+  <circle cx="76" cy="40" r="5" fill="#4ade80"/>
+  <text x="98" y="44" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">$ npx testpulse security-coverage ./tests --openapi openapi.yaml</text>
+  <rect x="752" y="29" width="132" height="22" rx="6" fill="#231f36" stroke="#a78bfa" stroke-opacity="0.4"/>
+  <text x="818" y="44" text-anchor="middle" fill="#a78bfa" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">Coverage Matrix</text>
+  <line x1="20" y1="60" x2="900" y2="60" stroke="#262a33"/>
+
+  <!-- CLI Matrix Output -->
+  <text x="36" y="84" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">Testpulse — security coverage (5 operations, 18 test calls)</text>
+
+  <!-- Table Header -->
+  <text x="36" y="110" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">ENDPOINT</text>
+  <text x="278" y="110" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">AUTH</text>
+  <text x="348" y="110" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">401</text>
+  <text x="412" y="110" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">403</text>
+  <text x="478" y="110" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">BOLA</text>
+  <text x="548" y="110" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">INPUT</text>
+  <line x1="36" y1="118" x2="584" y2="118" stroke="#262a33"/>
+
+  <!-- Row 1: GET /health -->
+  <text x="36" y="136" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">GET /health</text>
+  <text x="278" y="136" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">—</text>
+  <text x="348" y="136" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="412" y="136" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="478" y="136" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="548" y="136" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+
+  <!-- Row 2: GET /bookings -->
+  <text x="36" y="156" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">GET /bookings</text>
+  <g transform="translate(272, 145)" fill="none" stroke="#a78bfa" stroke-width="1.3">
+    <rect x="2" y="5" width="8" height="6" rx="1.2"/>
+    <path d="M4 5V3.2a2 2 0 0 1 4 0V5"/>
+  </g>
+  <text x="348" y="156" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✓</text>
+  <text x="412" y="156" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="478" y="156" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="548" y="156" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+
+  <!-- Row 3: POST /bookings -->
+  <text x="36" y="176" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">POST /bookings</text>
+  <g transform="translate(272, 165)" fill="none" stroke="#a78bfa" stroke-width="1.3">
+    <rect x="2" y="5" width="8" height="6" rx="1.2"/>
+    <path d="M4 5V3.2a2 2 0 0 1 4 0V5"/>
+  </g>
+  <text x="348" y="176" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✓</text>
+  <text x="412" y="176" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+  <text x="478" y="176" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+  <text x="548" y="176" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✓</text>
+
+  <!-- Row 4: GET /bookings/:id -->
+  <text x="36" y="196" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">GET /bookings/:id</text>
+  <g transform="translate(272, 185)" fill="none" stroke="#a78bfa" stroke-width="1.3">
+    <rect x="2" y="5" width="8" height="6" rx="1.2"/>
+    <path d="M4 5V3.2a2 2 0 0 1 4 0V5"/>
+  </g>
+  <text x="348" y="196" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✓</text>
+  <text x="412" y="196" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+  <text x="478" y="196" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+  <text x="548" y="196" text-anchor="middle" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">·</text>
+
+  <!-- Row 5: DELETE /bookings/:id -->
+  <text x="36" y="216" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">DELETE /bookings/:id</text>
+  <g transform="translate(272, 205)" fill="none" stroke="#a78bfa" stroke-width="1.3">
+    <rect x="2" y="5" width="8" height="6" rx="1.2"/>
+    <path d="M4 5V3.2a2 2 0 0 1 4 0V5"/>
+  </g>
+  <text x="348" y="216" text-anchor="middle" fill="#4ade80" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✓</text>
+  <text x="412" y="216" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+  <text x="478" y="216" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+  <text x="548" y="216" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">✗</text>
+
+  <!-- Summary Pill on Right -->
+  <rect x="612" y="96" width="272" height="122" rx="8" fill="#0f1115" stroke="#262a33"/>
+  <text x="628" y="118" fill="#8b93a7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">SECURITY COVERAGE</text>
+  <text x="628" y="150" fill="#fbbf24" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="28" font-weight="700">45%</text>
+  <text x="694" y="148" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">5/11 checks</text>
+  <text x="628" y="176" fill="#e7e9ef" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12"><tspan fill="#f87171" font-weight="700">1 critical</tspan>  ·  <tspan fill="#fbbf24" font-weight="700">5 warning</tspan></text>
+  <text x="628" y="200" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">✓ tested  ✗ missing  · n/a</text>
+
+  <!-- Gaps lines -->
+  <text x="36" y="241" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">Gaps (highest risk first):</text>
+  <text x="48" y="258" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">✗ [missing-object-level-authz-test] <tspan fill="#e7e9ef">DELETE /bookings/:id — no test accesses another user's resource (BOLA/IDOR)</tspan></text>
+  <text x="48" y="275" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">⚠ [missing-forbidden-test] <tspan fill="#e7e9ef">POST /bookings documents 403 but no test uses an under-privileged token</tspan></text>
+  <text x="48" y="292" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">… +4 warnings (GET /bookings/:id 403 &amp; BOLA, DELETE /bookings/:id 403 &amp; INPUT)</text>
+
+  <!-- Bottom Card: Playwright Scaffold -->
+  <rect x="20" y="320" width="880" height="260" rx="10" fill="#181b22" stroke="#262a33"/>
+  <circle cx="40" cy="340" r="5" fill="#f87171"/>
+  <circle cx="58" cy="340" r="5" fill="#fbbf24"/>
+  <circle cx="76" cy="340" r="5" fill="#4ade80"/>
+  <text x="98" y="344" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600">$ npx testpulse security-coverage ./tests --openapi openapi.yaml --scaffold playwright</text>
+  <rect x="742" y="329" width="142" height="22" rx="6" fill="#231f36" stroke="#a78bfa" stroke-opacity="0.4"/>
+  <text x="813" y="344" text-anchor="middle" fill="#a78bfa" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">Generated Scaffold</text>
+  <line x1="20" y1="360" x2="900" y2="360" stroke="#262a33"/>
+
+  <!-- Code block inner box -->
+  <rect x="34" y="372" width="852" height="194" rx="8" fill="#0f1115" stroke="#262a33"/>
+  <text x="48" y="392" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">import <tspan fill="#e7e9ef">{ test, expect }</tspan> from <tspan fill="#4ade80">'@playwright/test'</tspan></text>
+  <text x="48" y="409" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">// Auto-generated by `testpulse security-coverage --scaffold playwright`.</text>
+  <text x="48" y="426" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">const <tspan fill="#e7e9ef">BASE_URL = process.env.API_BASE_URL ?? </tspan><tspan fill="#4ade80">'http://localhost:3000'</tspan></text>
+  <text x="48" y="443" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">const <tspan fill="#e7e9ef">USER_B_TOKEN = process.env.TEST_USER_B_TOKEN ?? </tspan><tspan fill="#4ade80">'replace-with-user-b-token'</tspan></text>
+  <text x="48" y="464" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">test.describe(<tspan fill="#4ade80">"Security: DELETE /bookings/:id"</tspan>, () =&gt; {</text>
+  <text x="64" y="481" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">test(<tspan fill="#4ade80">"DELETE /bookings/:id blocks another user from accessing foreign resource (BOLA/IDOR)"</tspan>, async ({ request }) =&gt; {</text>
+  <text x="80" y="498" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">const <tspan fill="#e7e9ef">otherUserResourceId = process.env.TEST_USER_A_RESOURCE_ID ?? </tspan><tspan fill="#4ade80">'123'</tspan></text>
+  <text x="80" y="515" fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">const <tspan fill="#e7e9ef">res = </tspan>await <tspan fill="#e7e9ef">request.delete(`${BASE_URL}/v1/bookings/${otherUserResourceId}`, {</tspan></text>
+  <text x="96" y="532" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">headers: { Authorization: <tspan fill="#4ade80">`Bearer ${USER_B_TOKEN}`</tspan> },</text>
+  <text x="80" y="549" fill="#e7e9ef" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8">}); <tspan fill="#fbbf24">expect</tspan>([403, 404]).toContain(res.status())</text>
+  <text x="64" y="562" fill="#8b93a7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">})  // + 403 &amp; 400/422 tests for DELETE /bookings/:id, POST /bookings, GET /bookings/:id</text>
+</svg>

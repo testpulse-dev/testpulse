@@ -2,10 +2,12 @@ import type { IgnoreEntry } from '../api.js'
 
 export function IgnoresPanel({
   ignores,
-  onRemove
+  onRemove,
+  readOnly = false
 }: {
   ignores: IgnoreEntry[]
   onRemove: (fingerprint: string) => void
+  readOnly?: boolean
 }) {
   if (ignores.length === 0) return null
 
@@ -20,7 +22,7 @@ export function IgnoresPanel({
             <th>Fingerprint</th>
             <th>Reason</th>
             <th>Added</th>
-            <th></th>
+            {!readOnly && <th></th>}
           </tr>
         </thead>
         <tbody>
@@ -34,9 +36,11 @@ export function IgnoresPanel({
               <td><code>{ig.fingerprint}</code></td>
               <td className="ignore-reason">{ig.reason || <span className="muted">—</span>}</td>
               <td className="muted small">{new Date(ig.createdAt).toLocaleDateString()}</td>
-              <td>
-                <button className="ghost small" onClick={() => onRemove(ig.fingerprint)}>Unignore</button>
-              </td>
+              {!readOnly && (
+                <td>
+                  <button className="ghost small" onClick={() => onRemove(ig.fingerprint)}>Unignore</button>
+                </td>
+              )}
             </tr>
           ))}
         </tbody>
