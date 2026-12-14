@@ -11,7 +11,7 @@ Testpulse is static analysis for Playwright, Karate and Cucumber suites. It find
 security behaviours your tests never exercise (no 401 test, no 403 test, no test of another user's data). It runs on your machine,
 needs no changes to your CI, and nothing leaves it unless you ask. Selenium (Java: JUnit, TestNG, Page Objects) support is early.
 
-Site: **[testpulse.app](https://testpulse.app)**
+Site: **[testpulse.app](https://testpulse.app)** · Live PR demo: **[testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1)**
 
 ## Try it
 
@@ -90,6 +90,8 @@ steps:
 Add `upload-sarif: true` to get findings (and OpenAPI security gaps when `openapi` is set) as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
 only files and OpenAPI operations changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
 
+See a live PR comment and SARIF code-scanning annotations on [testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1).
+
 ![Testpulse GitHub Action PR comment preview showing quality score and OpenAPI security coverage table](docs/assets/action-pr-comment.svg)
 
 ## Evidence, and its limits
@@ -122,6 +124,7 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 | [docs/MCP.md](docs/MCP.md) | built-in MCP server for Claude Code, Cursor, VS Code & Antigravity |
 | [docs/RULES.md](docs/RULES.md) | every rule (54 rules) |
 | [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, security coverage, SARIF, PR comments, GHES |
+| [docs/DEMO-REPO.md](docs/DEMO-REPO.md) | live PR demo repo blueprint (`testpulse-dev/testpulse-demo`) |
 | [docs/CONFIG.md](docs/CONFIG.md) | inline ignores, baseline ratchet mode, rule config, v2 density scoring |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | how the rules were measured |
 | [docs/DASHBOARD.md](docs/DASHBOARD.md) | the self-hosted dashboard (history, flaky detection, Slack digests); early |

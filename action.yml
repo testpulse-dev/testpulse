@@ -1,5 +1,5 @@
 name: 'Testpulse'
-description: 'Find tests that pass but verify nothing, and security tests you are missing. Static analysis for Playwright, Karate and Cucumber.'
+description: 'Find tests that verify nothing and missing API security tests. Static analysis for Playwright, Karate and Cucumber.'
 author: 'testpulse-dev'
 branding:
   icon: 'activity'
