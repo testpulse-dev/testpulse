@@ -124,7 +124,7 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 | [docs/MCP.md](docs/MCP.md) | built-in MCP server for Claude Code, Cursor, VS Code & Antigravity |
 | [docs/RULES.md](docs/RULES.md) | every rule (54 rules) |
 | [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, security coverage, SARIF, PR comments, GHES |
-| [docs/DEMO-REPO.md](docs/DEMO-REPO.md) | live PR demo repo blueprint (`testpulse-dev/testpulse-demo`) |
+| [examples/demo-repo/](examples/demo-repo/) | live PR demo suite ([testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1)) |
 | [docs/CONFIG.md](docs/CONFIG.md) | inline ignores, baseline ratchet mode, rule config, v2 density scoring |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | how the rules were measured |
 | [docs/DASHBOARD.md](docs/DASHBOARD.md) | the self-hosted dashboard (history, flaky detection, Slack digests); early |

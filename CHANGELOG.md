@@ -5,11 +5,11 @@
 Organization migration to `testpulse-dev/testpulse`, public read-only Dashboard demo hosting, showcase demo blueprint, and README/landing visual updates.
 
 ### Changed
-- **Organization migration (`testpulse-dev/testpulse`)**: Updated repository, SARIF `informationUri`, npm package metadata, GitHub Action author/snippets, CLI `init` template, documentation, and landing page references from the personal GitHub account to `testpulse-dev/testpulse` (see `docs/ORG-MIGRATION.md`).
+- **Organization migration (`testpulse-dev/testpulse`)**: Updated repository, SARIF `informationUri`, npm package metadata, GitHub Action author/snippets, CLI `init` template, documentation, and landing page references from the personal GitHub account to `testpulse-dev/testpulse`.
 
 ### Added
 - **Public read-only Dashboard demo & single-origin hosting**: Added `DEMO_READ_ONLY=true` / `DEMO_PROJECT_SLUG` / `AUTO_SEED=true` read-only mode with fail-closed API gating, single-origin static frontend serving in `apps/api`, and deployment configs for Docker (`Dockerfile`, `docker-compose.demo.yml`), Render (`render.yaml`), and Fly.io (`fly.toml`) (see `docs/DASHBOARD.md`).
-- **Showcase demo blueprint (`examples/demo-repo/`, `docs/DEMO-REPO.md`)**: Added the Booking & Invoicing OpenAPI + Playwright showcase blueprint powering `testpulse-dev/testpulse-demo` (live PR comments, security coverage matrix, and SARIF code scanning annotations).
+- **Showcase demo blueprint (`examples/demo-repo/`)**: Added the Booking & Invoicing OpenAPI + Playwright showcase blueprint powering `testpulse-dev/testpulse-demo` (live PR comments, security coverage matrix, and SARIF code scanning annotations).
 - **Landing page & README visual evidence**: Added inline SVG previews (`docs/assets/action-pr-comment.svg`, `docs/assets/security-coverage-scaffold.svg`) and updated `site/index.html` with MCP, onboarding, and live demo links while keeping strict CSP compliance.
 
 ## 0.5.0 — 2026-12-14
