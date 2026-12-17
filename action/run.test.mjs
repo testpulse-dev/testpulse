@@ -179,15 +179,19 @@ test('openapi input runs security-coverage, embeds Markdown table in summary & P
   }, passF.deps)
   assert.equal(passState.exitCode, 0)
 
-  // Pipe escaping in Markdown table
+  // Pipe and backslash escaping in Markdown table
   const md = renderSecurityCoverageMarkdown({
     coveragePct: 100,
     satisfiedChecks: 1,
     applicableChecks: 1,
-    rows: [{ verb: 'GET', path: '/a|b`c', secured: false, covered: {}, applicable: {} }],
+    rows: [
+      { verb: 'GET', path: '/a|b`c', secured: false, covered: {}, applicable: {} },
+      { verb: 'GET', path: '/a\\|b', secured: false, covered: {}, applicable: {} }
+    ],
     gaps: []
   })
   assert.match(md, /GET \/a\\\|b'c/)
+  assert.match(md, /GET \/a\\\\\\\|b/)
 })
 
 test('PR comment is created once and then updated in place; read-only tokens only warn', async () => {

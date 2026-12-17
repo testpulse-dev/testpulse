@@ -1,9 +1,10 @@
-import { createHash, timingSafeEqual } from 'crypto'
+import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
 
-/** Constant-time string comparison that does not leak length (both sides are hashed first). */
+/** Constant-time string comparison that does not leak length (both sides are derived via scrypt with a per-call salt). */
 export function safeEqual(a: string, b: string): boolean {
-  const ha = createHash('sha256').update(a).digest()
-  const hb = createHash('sha256').update(b).digest()
+  const salt = randomBytes(16)
+  const ha = scryptSync(a, salt, 32)
+  const hb = scryptSync(b, salt, 32)
   return timingSafeEqual(ha, hb)
 }
 

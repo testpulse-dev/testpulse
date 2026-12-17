@@ -9,7 +9,7 @@ const titles = {
   'ai-app': 'Tests of LLM-backed apps'
 }
 const sevIcon = { critical: '✗ critical', warning: '⚠ warning', info: 'ℹ info' }
-const escapeCell = (s) => String(s).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+const escapeCell = (s) => String(s).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 const rules = Object.values(RULE_REGISTRY)
 let rendered = 0
 let out = `# Rule reference\n\n_Generated from \`packages/cli/src/rule-registry.ts\` (${rules.length} rules). Do not edit by hand: run \`node scripts/gen-rules-doc.mjs\`._\n\n`

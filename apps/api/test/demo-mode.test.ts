@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import Fastify from 'fastify'
+import rateLimit from '@fastify/rate-limit'
 import { DEMO_ALLOWED_GET_ROUTES, registerAuthGate, requireAdmin, requireAuth, type GateDeps } from '../src/gate.js'
 
 process.env.DATABASE_URL = process.env.DATABASE_URL ?? 'postgres://unused:unused@127.0.0.1:1/unused'
 
-function buildGateTestApp(overrides: Partial<GateDeps> = {}) {
+async function buildGateTestApp(overrides: Partial<GateDeps> = {}) {
   const app = Fastify()
+  await app.register(rateLimit, { max: 1000, timeWindow: '1 minute' })
   const deps: GateDeps = {
     insecureNoAuth: false,
     tokenSlug: async raw => (raw === 'tp_alpha' ? 'alpha' : null),
@@ -81,7 +83,7 @@ function sendRaw(port: number, method: string, target: string): Promise<number> 
 test('DEMO_READ_ONLY allows safe dashboard GET and HEAD routes and sets demo auth context', async () => {
   const savedPw = process.env.ADMIN_PASSWORD
   delete process.env.ADMIN_PASSWORD
-  const app = buildGateTestApp({ demoReadOnly: true })
+  const app = await buildGateTestApp({ demoReadOnly: true })
   try {
     const getUrls = [
       '/health',
@@ -123,7 +125,7 @@ test('DEMO_READ_ONLY allows safe dashboard GET and HEAD routes and sets demo aut
 })
 
 test('DEMO_READ_ONLY hard-blocks all mutating methods, admin routes, repo/scan/digest routes, and unlisted GETs with 403', async () => {
-  const app = buildGateTestApp({ demoReadOnly: true, insecureNoAuth: true })
+  const app = await buildGateTestApp({ demoReadOnly: true, insecureNoAuth: true })
   try {
     const blocked: Array<[string, string, unknown?]> = [
       ['POST', '/api/admin/login', { password: 'x' }],
@@ -170,7 +172,7 @@ test('DEMO_READ_ONLY hard-blocks all mutating methods, admin routes, repo/scan/d
 })
 
 test('DEMO_READ_ONLY holds under percent-encoding on real HTTP sockets', async () => {
-  const app = buildGateTestApp({ demoReadOnly: true, demoProjectSlug: 'demo-acme-bank' })
+  const app = await buildGateTestApp({ demoReadOnly: true, demoProjectSlug: 'demo-acme-bank' })
   await app.listen({ port: 0, host: '127.0.0.1' })
   const port = (app.server.address() as AddressInfo).port
   try {
@@ -188,7 +190,7 @@ test('DEMO_READ_ONLY holds under percent-encoding on real HTTP sockets', async (
 })
 
 test('demoProjectSlug scopes project and run routes while exempting session and /api/projects', async () => {
-  const app = buildGateTestApp({ demoReadOnly: true, demoProjectSlug: 'demo-acme-bank' })
+  const app = await buildGateTestApp({ demoReadOnly: true, demoProjectSlug: 'demo-acme-bank' })
   try {
     // Exempt routes
     assert.equal((await app.inject({ method: 'GET', url: '/api/admin/session' })).statusCode, 200)
