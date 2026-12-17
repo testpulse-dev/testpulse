@@ -78,7 +78,7 @@ export const MCP_TOOLS = [
         testsPath: {
           type: 'string',
           maxLength: 500,
-          description: 'Workspace-relative path to the Playwright or Karate test directory'
+          description: 'Workspace-relative path to the test directory (Playwright, Karate, Cypress, Vitest/Jest API, or REST Assured)'
         },
         openapiPath: {
           type: 'string',
@@ -105,7 +105,7 @@ export const MCP_TOOLS = [
       properties: {
         framework: {
           type: 'string',
-          enum: ['playwright', 'karate', 'cucumber', 'selenium'],
+          enum: ['playwright', 'karate', 'cucumber', 'selenium', 'cypress', 'vitest', 'jest'],
           description: 'Filter rules to a specific test framework'
         },
         category: {

@@ -61,7 +61,7 @@ inputs:
   testpulse-version:
     description: 'npm version range or dist-tag of the testpulse CLI to run'
     required: false
-    default: '~0.5.0'
+    default: '~0.6.0'
 
 outputs:
   score:

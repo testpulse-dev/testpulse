@@ -15,6 +15,8 @@ export interface TestpulseConfig {
   productionDomains?: string[]
   /** When true, inline `testpulse-disable-next-line` directives must include `-- <reason>` to take effect. */
   requireIgnoreReason?: boolean
+  /** When true, plain Vitest/Jest unit tests without an HTTP layer are also analysed (default: false). */
+  scanUnitTests?: boolean
 }
 
 export interface IgnoreEntry {

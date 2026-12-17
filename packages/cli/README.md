@@ -1,7 +1,7 @@
 # testpulse
 
 Static analysis for test suites. It finds tests that pass but verify nothing, and shows which security behaviours your tests never exercise.
-Works on Playwright, Karate and Cucumber (JS/TS and Java). Selenium (Java: JUnit, TestNG, Page Objects) support is early.
+Works on Playwright, Cypress, Vitest/Jest API (`supertest`, `fetch`, `axios`, `ky`), Karate, Cucumber (JS/TS and Java), and REST Assured (Java, for `security-coverage`). Selenium (Java: JUnit, TestNG, Page Objects) support is early.
 
 ```bash
 npx testpulse ./e2e
@@ -12,7 +12,7 @@ Exit codes: `0` clean (or `--no-exit`), `1` critical findings or gate threshold 
 The report shows a 0–100 score (v2 density: weighted findings per test, so large suites do not collapse to 0), a grade A–F, the share of files
 with no findings, and findings per 100 tests. The weights (10 / 3 / 1) are a judgement; details are in the repository's `docs/CONFIG.md`.
 
-## What it checks (54 rules)
+## What it checks (56 rules)
 
 - **Test quality**: missing or tautological assertions, swallowed errors, status-only API tests, commented-out assertions, duplicated scenarios, flaky waits and more (`testpulse --help` lists every command; full list in `docs/RULES.md`).
 - **Security hygiene in tests**: hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer auth), disabled TLS verification, production targets, real-looking PII, secrets in test output.
@@ -27,8 +27,8 @@ npx testpulse init [--baseline]                        # detect tests/OpenAPI, c
 npx testpulse baseline <path> [--prune]                # snapshot or prune legacy findings baseline
 npx testpulse mcp                                      # start built-in read-only MCP server (stdio)
 npx testpulse <path> --changed-since origin/main       # only files changed vs a git ref
-npx testpulse <path> --format sarif --output out.sarif # SARIF for GitHub code scanning (also: json)
-npx testpulse security-coverage <tests> --openapi openapi.yaml [--format sarif] [--openapi-base origin/main] [--scaffold playwright|karate]
+npx testpulse <path> --format sarif --output out.sarif # SARIF for GitHub code scanning (also: json, html, markdown)
+npx testpulse security-coverage <tests> --openapi openapi.yaml [--format sarif|html|markdown] [--openapi-base origin/main] [--scaffold playwright|karate]
 npx testpulse ai-coverage <tests>
 npx testpulse audit-mcp --stdio "npx -y some-mcp-server"
 npx testpulse judge <path>                             # optional LLM review (Anthropic or OpenAI-compatible)
@@ -44,7 +44,7 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: testpulse-dev/testpulse@v0.5.2
+  - uses: testpulse-dev/testpulse@v0.6.0
     with:
       path: ./e2e
       min-score: 60
@@ -65,6 +65,6 @@ Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to 
 ## Limits
 
 These are heuristic rules, so expect some false positives. They were tuned on public repositories and a small set of AI-written tests, and
-large real suites keep showing new ones (see [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md)). The Selenium rules have only been tried on small public projects. Karate and Playwright API tests are supported for the security matrix; other frameworks are not.
+large real suites keep showing new ones (see [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md)). The Selenium rules have only been tried on small public projects. Karate, Playwright API, Cypress (`cy.request`), Vitest/Jest API, and REST Assured (Java) tests are supported for the security matrix.
 
-Early release (v0.5) · MIT licensed · Built in public — read methodology and limits in [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md). Source and issues: https://github.com/testpulse-dev/testpulse
+Early release (v0.6) · MIT licensed · Built in public — read methodology and limits in [docs/VALIDATION.md](https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md). Source and issues: https://github.com/testpulse-dev/testpulse

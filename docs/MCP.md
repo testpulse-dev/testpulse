@@ -22,8 +22,8 @@ Every tool is read-only and declares MCP annotations (`readOnlyHint: true`, `des
 | Tool | Purpose | Key parameters |
 | --- | --- | --- |
 | `testpulse_analyze` | Static test-quality & security-hygiene analysis on a directory or file(s); returns score, grade, counts, and findings with fix suggestions. | `path` (default `.`), `files` (optional array), `skipIgnores`, `skipInlineIgnores`, `maxFindings` (1–500, default 100) |
-| `testpulse_security_coverage` | OpenAPI × tests matrix (401, 403, BOLA/IDOR, 400/422 input validation) returning gaps sorted by risk. | `testsPath` (required), `openapiPath` (required), `openapiBase` (optional git ref for diff-only mode) |
-| `testpulse_list_rules` | Lists built-in Testpulse rules with category, frameworks, default severity, enabled-by-default flag, and description. | `framework` (`playwright\|karate\|cucumber\|selenium`), `category` (`ai-slop\|security-hygiene\|ai-app`) |
+| `testpulse_security_coverage` | OpenAPI × tests matrix (401, 403, BOLA/IDOR, 400/422 input validation) across Playwright, Karate, Cypress, Vitest/Jest API, and REST Assured tests, returning gaps sorted by risk. | `testsPath` (required), `openapiPath` (required), `openapiBase` (optional git ref for diff-only mode) |
+| `testpulse_list_rules` | Lists built-in Testpulse rules with category, frameworks, default severity, enabled-by-default flag, and description. | `framework` (`playwright\|karate\|cucumber\|selenium\|cypress\|vitest\|jest`), `category` (`ai-slop\|security-hygiene\|ai-app`) |
 
 ---
 

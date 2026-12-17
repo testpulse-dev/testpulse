@@ -62,7 +62,7 @@ test('inputs are validated: option injection, bad numbers, bad refs, bad version
   for (const bad of ['1.0.0; rm -rf /', '$(x)', 'a b']) assert.throws(() => parseInputs({ TP_VERSION: bad }), /testpulse-version/, bad)
   assert.throws(() => parseInputs({ TP_API_URL: 'https://x.example' }), /together/)
   assert.throws(() => parseInputs({ TP_API_URL: 'http://x.example', TP_PROJECT: 'p' }), /https/)
-  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.5.0'])
+  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.6.0'])
   assert.equal(parseInputs({ TP_VERSION: 'latest' }).version, 'latest')
   assert.equal(parseInputs({ TP_FAIL_ON_SECURITY_GAP: 'critical', TP_MIN_SECURITY_COVERAGE: '75' }).minSecurityCoverage, 75)
 })
@@ -76,11 +76,11 @@ test('invalid input fails the run before anything is installed or executed', asy
 
 test('clean run: single CLI pass exposes score/critical, writes summary and outputs, exits 0', async () => {
   const f = fakes({ score: 92, criticals: 0 })
-  const env = { TP_PATH: 'e2e', TP_VERSION: '^0.5', GITHUB_OUTPUT: '/out', GITHUB_STEP_SUMMARY: '/sum' }
+  const env = { TP_PATH: 'e2e', TP_VERSION: '^0.6', GITHUB_OUTPUT: '/out', GITHUB_STEP_SUMMARY: '/sum' }
   const s = await main(env, f.deps)
   assert.equal(s.exitCode, 0)
   assert.deepEqual(s.outputs, { score: '92', critical: '0' })
-  assert.deepEqual(f.calls[0].args.slice(-1), ['testpulse@^0.5'])
+  assert.deepEqual(f.calls[0].args.slice(-1), ['testpulse@^0.6'])
   const cliCalls = f.calls.filter(c => c.cmd !== 'npm')
   assert.equal(cliCalls.length, 1, 'analysis must run in a single CLI invocation')
   assert.match(f.files.get('/out'), /score=92\ncritical=0\n/)

@@ -126,7 +126,7 @@ export function parseInputs(env) {
     failOnSecurityGap,
     apiUrl: env.TP_API_URL || '',
     project: env.TP_PROJECT || '',
-    version: env.TP_VERSION || '~0.5.0',
+    version: env.TP_VERSION || '~0.6.0',
     localCli: env.TP_LOCAL_CLI || ''
   }
   if (i.path.startsWith('-')) throw new Error('path must not start with "-"')
@@ -135,7 +135,7 @@ export function parseInputs(env) {
   if (!Number.isInteger(i.minScore) || i.minScore < 0 || i.minScore > 100) throw new Error('min-score must be an integer between 0 and 100')
   if (!Number.isInteger(i.minSecurityCoverage) || i.minSecurityCoverage < 0 || i.minSecurityCoverage > 100) throw new Error('min-security-coverage must be an integer between 0 and 100')
   if (!['critical', 'warning', 'none'].includes(i.failOnSecurityGap)) throw new Error('fail-on-security-gap must be critical, warning, or none')
-  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver range or dist-tag such as ~0.5.0, ^0.5 or latest')
+  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver range or dist-tag such as ~0.6.0, ^0.6 or latest')
   if (i.changedSince && !/^[A-Za-z0-9_./~^@-]+$/.test(i.changedSince)) throw new Error('changed-since must be a plain git ref')
   if ((i.apiUrl && !i.project) || (!i.apiUrl && i.project)) throw new Error('api-url and project must be set together')
   if (i.apiUrl && !/^https:\/\//.test(i.apiUrl)) throw new Error('api-url must be an https URL')

@@ -14,7 +14,7 @@ const USAGE = `Usage: testpulse <path> [options]          analyse a directory or
        testpulse init [path] [--baseline] [--force]  detect tests/OpenAPI, create config & CI snippet
        testpulse baseline [path] [--prune] [--output <file>]  snapshot or prune legacy findings baseline
        testpulse mcp [--root <dir>]        start built-in MCP server over stdio
-       testpulse security-coverage <path> --openapi <spec> [options]  endpoint x security-test matrix (text|json|sarif, diff, --scaffold)
+       testpulse security-coverage <path> --openapi <spec> [options]  endpoint x security-test matrix (text|json|sarif|html|markdown, diff, --scaffold)
        testpulse ai-coverage <path> [--fail-on critical]  OWASP LLM test coverage
        testpulse audit-mcp (--stdio "<cmd args>" | --url <endpoint>) [--tests <dir>] [--fail-on critical]  audit an MCP server's tools
        testpulse judge <path> [--changed-since <ref>] [--max-files N] [--min-score 1-5]  LLM review (Anthropic or OpenAI-compatible)
@@ -34,8 +34,8 @@ Analyse options:
   --no-baseline               disable automatic .testpulse/baseline.json filtering
   --print-fingerprints        show each issue's fingerprint inline
   --junit <glob>              parse JUnit XML result files and push per-scenario pass/fail
-  --format <text|sarif|json>  output format (default text; sarif/json need --output or print to stdout)
-  --output <file>             write sarif/json to a file instead of stdout
+  --format <text|sarif|json|html|markdown>  output format (default text)
+  --output <file>             write report output to a file instead of stdout
   --json-output <file>        additionally write JSON report to a file in the same run
   --sarif-output <file>       additionally write SARIF report to a file in the same run
   --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)
@@ -45,7 +45,8 @@ Config files (project root):
   .testpulse/baseline.json    ratchet baseline of legacy issue fingerprints (non-blocking)
   .testpulse/config.json      { rules?: {<name>: "off" | { off?, severity? }},
                                 ignoreFiles?: [<glob>, ...],
-                                requireIgnoreReason?: boolean }`
+                                requireIgnoreReason?: boolean,
+                                scanUnitTests?: boolean }`
 
 async function main(): Promise<void> {
   const raw = process.argv.slice(2)

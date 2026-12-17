@@ -7,11 +7,11 @@
 
 **Your tests are green. Do they check anything?**
 
-Testpulse is static analysis for Playwright, Karate and Cucumber suites. It finds tests that pass but verify nothing, and shows which
+Testpulse is static analysis for Playwright, Cypress, Vitest/Jest API, Karate and Cucumber suites. It finds tests that pass but verify nothing, and shows which
 security behaviours your tests never exercise (no 401 test, no 403 test, no test of another user's data). It runs on your machine,
-needs no changes to your CI, and nothing leaves it unless you ask. Selenium (Java: JUnit, TestNG, Page Objects) support is early.
+needs no changes to your CI, and nothing leaves it unless you ask. REST Assured (Java) feeds `security-coverage`, and Selenium (Java: JUnit, TestNG, Page Objects) support is early.
 
-Site: **[testpulse.app](https://testpulse.app)** · Live PR demo: **[testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1)**
+Site: **[testpulse.app](https://testpulse.app)** · Interactive Playground: **[testpulse.app/playground](https://testpulse.app/playground/)** · Live PR demo: **[testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1)**
 
 ## Try it
 
@@ -41,7 +41,7 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
 ## What it finds
 
 - **Tests that pass but verify nothing.** Missing, tautological and weak assertions, swallowed errors, commented-out assertions (`// expect(...)` and `// await expect(...)`), API tests that check a 2xx
-  status and never look at the data, duplicated scenarios, flaky waits. Supports Playwright (including 3-argument `test(title, { tag, annotation }, fn)`), Karate, Cucumber (JS/TS and Java), and early Selenium (Java).
+  status and never look at the data, overly broad status checks (`< 500` or mixing 2xx/4xx), overmocked E2E routes, duplicated scenarios, flaky waits. Supports Playwright (with cross-file Page Object/helper resolution and 3-argument `test(title, { tag, annotation }, fn)`), Cypress, Vitest/Jest API tests (`supertest`, `fetch`, `axios`, `ky`), Karate, Cucumber (JS/TS and Java), and early Selenium (Java).
 - **Security gaps against your OpenAPI spec.** Which endpoints have no test for 401, 403, another user's resource (BOLA/IDOR) or invalid input — with SARIF output (`--format sarif`), git-diff mode (`--openapi-base origin/main`), and deterministic test scaffolding (`--scaffold playwright|karate`):
 
   ```bash
@@ -59,7 +59,7 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
   Security coverage: 45% (5/11 applicable checks)
   ```
 
-  Works for Karate and Playwright API tests.
+  Works for Karate, Playwright API, Cypress (`cy.request`), Vitest/Jest API (`supertest`, `fetch`, `axios`, `ky`), and REST Assured (Java) tests.
 
   ![Testpulse OpenAPI security coverage matrix and generated Playwright scaffold](docs/assets/security-coverage-scaffold.svg)
 - **Built-in MCP server (`npx testpulse mcp`).** Let Claude Code, Cursor, VS Code, or Antigravity run `testpulse_analyze`, `testpulse_security_coverage`, and `testpulse_list_rules` locally over stdio with workspace path guardrails and secret redaction. See [docs/MCP.md](docs/MCP.md).
@@ -67,7 +67,7 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
 - **Security hygiene in test code.** Hardcoded secrets (AWS, GitHub, Stripe, Slack, Google, Anthropic, OpenAI, GitLab, npm, HuggingFace, JWTs, PEM keys, Basic/Bearer tokens), disabled TLS verification, production URLs, real-looking PII, secrets printed to test output.
 - **Tests of AI apps and MCP servers.** OWASP LLM test coverage (`ai-coverage`) and an audit of an MCP server's tool descriptions (`audit-mcp`).
 
-The full list is in [docs/RULES.md](docs/RULES.md) (54 rules, generated from the code).
+The full list is in [docs/RULES.md](docs/RULES.md) (56 rules, generated from the code).
 
 ## In CI
 
@@ -79,7 +79,7 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with: { fetch-depth: 0 }
-  - uses: testpulse-dev/testpulse@v0.5.2
+  - uses: testpulse-dev/testpulse@v0.6.0
     with:
       path: ./e2e
       min-score: 60
@@ -88,7 +88,7 @@ steps:
 ```
 
 Add `upload-sarif: true` to get findings (and OpenAPI security gaps when `openapi` is set) as GitHub code-scanning alerts (needs `security-events: write`), and `changed-since: origin/main` to report
-only files and OpenAPI operations changed in the branch. On the command line these are `--format sarif --output testpulse.sarif` and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) and [docs/CLI.md](docs/CLI.md).
+only files and OpenAPI operations changed in the branch. On the command line these are `--format sarif --output testpulse.sarif`, `--format html --output report.html`, `--format markdown`, and `--changed-since origin/main`. See [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md), [docs/CI.md](docs/CI.md) (GitLab CI & Azure DevOps), and [docs/CLI.md](docs/CLI.md).
 
 See a live PR comment and SARIF code-scanning annotations on [testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1).
 
@@ -122,8 +122,9 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 | --- | --- |
 | [docs/CLI.md](docs/CLI.md) | all flags, exit codes and subcommands |
 | [docs/MCP.md](docs/MCP.md) | built-in MCP server for Claude Code, Cursor, VS Code & Antigravity |
-| [docs/RULES.md](docs/RULES.md) | every rule (54 rules) |
+| [docs/RULES.md](docs/RULES.md) | every rule (56 rules) |
 | [docs/GITHUB-ACTION.md](docs/GITHUB-ACTION.md) | GitHub Action inputs, security coverage, SARIF, PR comments, GHES |
+| [docs/CI.md](docs/CI.md) | GitLab CI and Azure DevOps Pipelines templates |
 | [examples/demo-repo/](examples/demo-repo/) | live PR demo suite ([testpulse-dev/testpulse-demo#1](https://github.com/testpulse-dev/testpulse-demo/pull/1)) |
 | [docs/CONFIG.md](docs/CONFIG.md) | inline ignores, baseline ratchet mode, rule config, v2 density scoring |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | how the rules were measured |
@@ -143,4 +144,4 @@ docs/                     documentation
 
 Run `pnpm run check` from the repository root to typecheck and test all workspaces (`packages/cli`, `apps/api`, `apps/web`), verify the npm tarball, and regenerate `docs/RULES.md`.
 
-Early release (v0.5) · MIT licensed, see [LICENSE](LICENSE) · Built in public — read methodology and limits in [docs/VALIDATION.md](docs/VALIDATION.md).
+Early release (v0.6) · MIT licensed, see [LICENSE](LICENSE) · Built in public — read methodology and limits in [docs/VALIDATION.md](docs/VALIDATION.md).

@@ -1,6 +1,6 @@
 # Rule reference
 
-_Generated from `packages/cli/src/rule-registry.ts` (54 rules). Do not edit by hand: run `node scripts/gen-rules-doc.mjs`._
+_Generated from `packages/cli/src/rule-registry.ts` (56 rules). Do not edit by hand: run `node scripts/gen-rules-doc.mjs`._
 
 Severity scoring (v2 density): weights are critical 10, warning 3, info 1 over the number of analysed tests (minimum 10), mapped to a 0–100 score and A–F grade (any critical caps the grade at B and exits 1 unless `--no-exit` is passed). See [docs/CONFIG.md](CONFIG.md) for the exact formula.
 Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) for how they were measured and [docs/CONFIG.md](CONFIG.md) to silence or re-grade one.
@@ -9,14 +9,15 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 
 | Rule | Severity | Frameworks | What it catches |
 | --- | --- | --- | --- |
-| `commented-out-assertion` | ⚠ warning | playwright | expect() commented out — assertion not running |
+| `broad-status-assertion` | ⚠ warning | playwright, cypress, vitest, jest | Overly broad HTTP status check (e.g. < 500 or mixing 2xx and 4xx) passes on both success and failure |
+| `commented-out-assertion` | ⚠ warning | playwright, cypress, vitest, jest | expect() commented out — assertion not running |
 | `copy-paste-variant` | ⚠ warning | playwright | Several tests differ only in data values: consolidate with a for (const ... of ...) loop |
 | `cucumber-console-in-step` | ℹ info | cucumber | console.log left in a step definition |
 | `cucumber-empty-step-body` | ✗ critical | cucumber | Step implementation is empty — always passes |
 | `cucumber-java-empty-step-body` | ✗ critical | cucumber | Cucumber Java step method body is empty — silently passes |
 | `cucumber-java-explicit-sleep` | ⚠ warning | cucumber | Thread.sleep / TimeUnit.sleep / helper sleep inside a Cucumber Java step — use explicit waits or retry |
 | `cucumber-java-print-in-step` | ℹ info | cucumber | System.out / System.err print left in a Cucumber Java step |
-| `happy-path-only` | ⚠ warning | playwright | API test file where no asserted call expects a 4xx / unauthorised outcome |
+| `happy-path-only` | ⚠ warning | playwright, vitest, jest | API test file where no asserted call expects a 4xx / unauthorised outcome |
 | `karate-configure-retry-in-scenario` | ⚠ warning | karate | Ad-hoc configure retry/timeout in scenario — move to karate-config.js |
 | `karate-data-variation-duplicate` | ⚠ warning | karate | Same structure, different literals — use Scenario Outline |
 | `karate-duplicate-assertion` | ⚠ warning | karate | Same match repeated on the same HTTP response window |
@@ -34,11 +35,12 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 | `karate-status-only-success` | ⚠ warning | karate | Scenario asserts only a 2xx status and never checks the response body |
 | `karate-unchecked-http-call` | ⚠ warning | karate | HTTP method call with no subsequent status/match assertion |
 | `missing-await` | ✗ critical | playwright, cucumber | Async Playwright method called without await |
-| `name-body-mismatch` | ⚠ warning | playwright | Test name promises a failure (reject, 401, expired…) but the test asserts a 2xx response |
-| `no-assertion` | ✗ critical | playwright, cucumber | Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert) |
+| `name-body-mismatch` | ⚠ warning | playwright, vitest, jest | Test name promises a failure (reject, 401, expired…) but the test asserts a 2xx response |
+| `no-assertion` | ✗ critical | playwright, cucumber, cypress, vitest, jest | Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert) |
 | `no-css-selector` | ⚠ warning | playwright | CSS selector — prefer getByRole / getByTestId |
 | `no-generic-name` | ⚠ warning | playwright | Generic test name (test, foo, under 5 chars) |
-| `no-hard-wait` | ⚠ warning | playwright | page.waitForTimeout() — use auto-waiting locators |
+| `no-hard-wait` | ⚠ warning | playwright, cypress | page.waitForTimeout() — use auto-waiting locators |
+| `overmocked-e2e` | ⚠ warning | playwright | Test statically mocks its sole endpoint via page.route() without verifying the outgoing request or exercising UI logic |
 | `playwright-conditional-in-test` | ⚠ warning | playwright | if/switch at top level of test — tests should be deterministic |
 | `playwright-hardcoded-timeout` | ⚠ warning | playwright | **Off by default.** test.setTimeout(N > 30s) can mask flakiness (off by default: long end-to-end flows legitimately need it; 144 findings on one real suite, none checked as a defect) |
 | `playwright-test-only` | ✗ critical | playwright | test.only() left in code — skips all other tests in CI |
@@ -48,11 +50,11 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 | `selenium-tautological-assertion` | ✗ critical | selenium | assertTrue(true), assertFalse(false), assertEquals(x, x): can never fail |
 | `selenium-thread-sleep` | ⚠ warning | selenium | Thread.sleep() in tests, steps or page objects instead of WebDriverWait |
 | `snapshot-only` | ℹ info | playwright | All assertions are snapshots — intent hidden, regressions silent |
-| `status-only-success` | ⚠ warning | playwright | API test asserts only a 2xx status — returned/changed data never verified |
-| `swallowed-error` | ✗ critical | playwright | Empty catch block or .catch(() => {}) silences failures |
-| `tautological-assertion` | ✗ critical | playwright | Assertion that can never fail (expect(true).toBe(true)) |
-| `vacuous-loop-assertion` | ⚠ warning | playwright | Assertions inside a loop over a list never checked for emptiness |
-| `weak-assertion-only` | ⚠ warning | playwright | Only toBeDefined / toBeTruthy assertions: nothing about the value is verified |
+| `status-only-success` | ⚠ warning | playwright, cypress, vitest, jest | API test asserts only a 2xx status — returned/changed data never verified |
+| `swallowed-error` | ✗ critical | playwright, cypress, vitest, jest | Empty catch block or .catch(() => {}) silences failures |
+| `tautological-assertion` | ✗ critical | playwright, cypress, vitest, jest | Assertion that can never fail (expect(true).toBe(true)) |
+| `vacuous-loop-assertion` | ⚠ warning | playwright, cypress, vitest, jest | Assertions inside a loop over a list never checked for emptiness |
+| `weak-assertion-only` | ⚠ warning | playwright, vitest, jest | Only toBeDefined / toBeTruthy assertions: nothing about the value is verified |
 
 ## Security hygiene in test code
 

@@ -1,9 +1,11 @@
 import type { IssueSeverity, RuleCategory } from './types.js'
 
+export type RuleFramework = 'playwright' | 'karate' | 'cucumber' | 'selenium' | 'cypress' | 'vitest' | 'jest'
+
 export interface RuleMeta {
   id: string
   category: RuleCategory
-  frameworks: Array<'playwright' | 'karate' | 'cucumber' | 'selenium'>
+  frameworks: RuleFramework[]
   severity: IssueSeverity
   description: string
   /** Off unless the project enables it in .testpulse/config.json (`"rule": {}` or `{ "off": false }`). */
@@ -13,11 +15,11 @@ export interface RuleMeta {
 export const RULE_REGISTRY: Record<string, RuleMeta> = {
   // ── Playwright: existing ────────────────────────────────────────────────
   'no-assertion': {
-    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cucumber'],
+    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cucumber', 'cypress', 'vitest', 'jest'],
     severity: 'critical', description: 'Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert)'
   },
   'no-hard-wait': {
-    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright', 'cypress'],
     severity: 'warning', description: 'page.waitForTimeout() — use auto-waiting locators'
   },
   'missing-await': {
@@ -48,19 +50,19 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
 
   // ── Playwright: Faza 1 — AI slop ───────────────────────────────────────
   'tautological-assertion': {
-    id: 'tautological-assertion', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'tautological-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'critical', description: 'Assertion that can never fail (expect(true).toBe(true))'
   },
   'swallowed-error': {
-    id: 'swallowed-error', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'swallowed-error', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'critical', description: 'Empty catch block or .catch(() => {}) silences failures'
   },
   'commented-out-assertion': {
-    id: 'commented-out-assertion', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'commented-out-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'warning', description: 'expect() commented out — assertion not running'
   },
   'weak-assertion-only': {
-    id: 'weak-assertion-only', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'weak-assertion-only', category: 'ai-slop', frameworks: ['playwright', 'vitest', 'jest'],
     severity: 'warning', description: 'Only toBeDefined / toBeTruthy assertions: nothing about the value is verified'
   },
   'snapshot-only': {
@@ -68,16 +70,24 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'info', description: 'All assertions are snapshots — intent hidden, regressions silent'
   },
   'happy-path-only': {
-    id: 'happy-path-only', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'happy-path-only', category: 'ai-slop', frameworks: ['playwright', 'vitest', 'jest'],
     severity: 'warning', description: 'API test file where no asserted call expects a 4xx / unauthorised outcome'
   },
   'name-body-mismatch': {
-    id: 'name-body-mismatch', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'name-body-mismatch', category: 'ai-slop', frameworks: ['playwright', 'vitest', 'jest'],
     severity: 'warning', description: 'Test name promises a failure (reject, 401, expired…) but the test asserts a 2xx response'
   },
   'copy-paste-variant': {
     id: 'copy-paste-variant', category: 'ai-slop', frameworks: ['playwright'],
     severity: 'warning', description: 'Several tests differ only in data values: consolidate with a for (const ... of ...) loop'
+  },
+  'broad-status-assertion': {
+    id: 'broad-status-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
+    severity: 'warning', description: 'Overly broad HTTP status check (e.g. < 500 or mixing 2xx and 4xx) passes on both success and failure'
+  },
+  'overmocked-e2e': {
+    id: 'overmocked-e2e', category: 'ai-slop', frameworks: ['playwright'],
+    severity: 'warning', description: 'Test statically mocks its sole endpoint via page.route() without verifying the outgoing request or exercising UI logic'
   },
 
   // ── Karate: existing ────────────────────────────────────────────────────
@@ -210,7 +220,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
 
   'status-only-success': {
-    id: 'status-only-success', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'status-only-success', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'warning', description: 'API test asserts only a 2xx status — returned/changed data never verified'
   },
   'karate-status-only-success': {
@@ -219,7 +229,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
 
   'vacuous-loop-assertion': {
-    id: 'vacuous-loop-assertion', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'vacuous-loop-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'warning', description: 'Assertions inside a loop over a list never checked for emptiness'
   },
   // ── Selenium (Java: JUnit, TestNG, Cucumber steps, Page Objects) ────────────

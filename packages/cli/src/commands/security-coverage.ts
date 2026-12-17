@@ -2,6 +2,8 @@ import { writeFileSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { diffOpenApiTargets, parseOpenApiFile } from '../openapi.js'
+import { securityCoverageToHtml } from '../reporter/html.js'
+import { securityCoverageToMarkdown } from '../reporter/markdown.js'
 import { securityCoverageToSarif } from '../reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from '../security/coverage.js'
 import { scaffoldSecurityTests, type ScaffoldFramework } from '../security/scaffold.js'
@@ -11,9 +13,9 @@ import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot } from './shar
 const USAGE = `Usage: testpulse security-coverage <tests-path> --openapi <spec.yaml|json> [options]
 
 Options:
-  --openapi <file>               OpenAPI 3.x specification (.yaml, .yml, .json) [required]
-  --format <text|json|sarif>     output format (default: text)
-  --output <file>                write json, sarif, or scaffold output to a file
+  --openapi <file>                        OpenAPI 3.x specification (.yaml, .yml, .json) [required]
+  --format <text|json|sarif|html|markdown>  output format (default: text)
+  --output <file>                         write json, sarif, html, markdown, or scaffold output to a file
   --json-output <file>           additionally write JSON report to a file in the same run
   --sarif-output <file>          additionally write SARIF report to a file in the same run
   --fail-on <critical|warning>   exit 1 on gaps at or above this severity
@@ -73,11 +75,11 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   }
 
   const rawFormat = typeof values.format === 'string' ? values.format : 'text'
-  if (rawFormat !== 'text' && rawFormat !== 'json' && rawFormat !== 'sarif') {
-    console.error('--format must be text, json or sarif')
+  if (rawFormat !== 'text' && rawFormat !== 'json' && rawFormat !== 'sarif' && rawFormat !== 'html' && rawFormat !== 'markdown') {
+    console.error('--format must be text, json, sarif, html or markdown')
     process.exit(2)
   }
-  const format: 'text' | 'json' | 'sarif' = rawFormat
+  const format: 'text' | 'json' | 'sarif' | 'html' | 'markdown' = rawFormat
 
   let failOn: 'critical' | 'warning' | undefined
   if (typeof values['fail-on'] === 'string') {
@@ -146,8 +148,9 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
     return
   }
 
-  const enrichedReport = baseRef
-    ? { ...report, diff: { baseRef, changedOperations: targets.length, totalOperations } }
+  const diffMeta = baseRef ? { baseRef, changedOperations: targets.length, totalOperations } : undefined
+  const enrichedReport = diffMeta
+    ? { ...report, diff: diffMeta }
     : report
 
   if (format === 'json') {
@@ -166,6 +169,22 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
       console.log(`Wrote sarif report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
+    }
+  } else if (format === 'html') {
+    const text = securityCoverageToHtml(report, specFile, rootDir, diffMeta)
+    if (output) {
+      writeFileSync(output, text)
+      console.log(`Wrote html report to ${output}`)
+    } else {
+      process.stdout.write(text + '\n')
+    }
+  } else if (format === 'markdown') {
+    const text = securityCoverageToMarkdown(report, diffMeta)
+    if (output) {
+      writeFileSync(output, text)
+      console.log(`Wrote markdown report to ${output}`)
+    } else {
+      process.stdout.write(text.endsWith('\n') ? text : text + '\n')
     }
   } else {
     const diffLabel = baseRef ? `, diff vs ${baseRef}: ${targets.length}/${totalOperations} changed` : ''

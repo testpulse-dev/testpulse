@@ -12,6 +12,7 @@ export interface JavaMethod {
   line: number               // line of the first annotation
   bodyLine: number
   body: string               // masked body, without the outer braces
+  rawBody?: string           // comment-blanked body with string literals preserved
 }
 
 export interface JavaFile {
@@ -93,9 +94,10 @@ export function parseJava(source: string): JavaFile {
   const noComments = scan(source, true)
   const closing = braceMap(masked)
   const lineAt = lineIndex(masked)
-  const bodyOf = (from: number): string | null => {
+  const bodyOf = (from: number): { body: string; rawBody: string } | null => {
     const end = closing.get(from)
-    return end === undefined || end - from > MAX_BODY_CHARS ? null : masked.slice(from, end)
+    if (end === undefined || end - from > MAX_BODY_CHARS) return null
+    return { body: masked.slice(from, end), rawBody: noComments.slice(from, end) }
   }
 
   // Annotated methods: walk each run of annotations once, then require a method signature right after it.
@@ -112,8 +114,8 @@ export function parseJava(source: string): JavaFile {
     SIGNATURE.lastIndex = i
     const sig = SIGNATURE.exec(masked)
     if (sig) {
-      const body = bodyOf(SIGNATURE.lastIndex)
-      if (body !== null) {
+      const bodies = bodyOf(SIGNATURE.lastIndex)
+      if (bodies !== null) {
         const annotationText = masked.slice(at, i)
         methods.push({
           name: sig[1],
@@ -122,7 +124,8 @@ export function parseJava(source: string): JavaFile {
           rawAnnotationText: noComments.slice(at, i),
           line: lineAt(at),
           bodyLine: lineAt(SIGNATURE.lastIndex),
-          body
+          body: bodies.body,
+          rawBody: bodies.rawBody
         })
       }
     }
@@ -136,8 +139,8 @@ export function parseJava(source: string): JavaFile {
   while (allMethods.length < MAX_METHODS && (pm = PLAIN_METHOD.exec(masked)) !== null) {
     const name = pm[1] ?? pm[2]
     if (!name || NOT_A_METHOD.has(name)) { PLAIN_METHOD.lastIndex = pm.index + 1; continue }
-    const body = bodyOf(PLAIN_METHOD.lastIndex)
-    if (body !== null) allMethods.push({ name, annotations: [], annotationText: '', rawAnnotationText: '', line: lineAt(pm.index), bodyLine: lineAt(PLAIN_METHOD.lastIndex), body })
+    const bodies = bodyOf(PLAIN_METHOD.lastIndex)
+    if (bodies !== null) allMethods.push({ name, annotations: [], annotationText: '', rawAnnotationText: '', line: lineAt(pm.index), bodyLine: lineAt(PLAIN_METHOD.lastIndex), body: bodies.body, rawBody: bodies.rawBody })
   }
 
   const cls = /\b(?:class|enum)\s{1,200}(\w{1,200})/.exec(masked)

@@ -7,6 +7,11 @@ export interface AssertInfo {
   line: number
 }
 
+export interface HelperCallInfo {
+  receiver: string | null
+  method: string
+}
+
 export interface PlaywrightTestCase {
   name: string
   line: number
@@ -17,6 +22,8 @@ export interface PlaywrightTestCase {
   hasErrorStatusAssertion: boolean   // asserts a 4xx/5xx status somewhere in the test
   vacuousLoops: number[]             // lines of loops asserting over a list never checked for emptiness
   hasHelperAssertion: boolean     // calls expectFoo()/assertFoo() page-object helpers
+  helperCalls?: HelperCallInfo[]  // project helper / page-object calls for cross-file resolution
+  receiverTypes?: Map<string, string> // test-local variable/param -> class name
 }
 
 // Only matchers that say "something exists" without saying what. toBeNull/toBeUndefined/toBeFalsy
@@ -27,6 +34,140 @@ const NEGATIVE_MATCHERS = new Set(['toBeHidden', 'toBeDisabled', 'toBeEmpty', 't
 const HELPER_ASSERTION = /^(expect|assert|verify|ensure)[A-Z_]/
 /** Page-object matchers (`post.toBeVisible()`); only when the chain does not start at `expect(...)`, whose matchers are ordinary assertions. */
 const PAGE_OBJECT_MATCHER = /^to(Be|Have|Contain|Equal|Match)([A-Z_]|$)/
+const MODEL_BUILTIN_ROOTS = new Set([
+  'page', 'request', 'context', 'browser', 'test', 'expect', 'assert',
+  'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number',
+  'Set', 'Map', 'RegExp', 'Error', 'URL', 'URLSearchParams', 'Buffer'
+])
+const MODEL_BUILTIN_METHODS = new Set([
+  'status', 'statusCode', 'ok', 'json', 'text', 'headers', 'allHeaders', 'headerValue', 'body', 'url',
+  'then', 'catch', 'finally', 'map', 'filter', 'forEach', 'reduce', 'find', 'findIndex', 'some', 'every',
+  'includes', 'indexOf', 'push', 'pop', 'shift', 'unshift', 'slice', 'splice', 'join', 'split', 'trim',
+  'toLowerCase', 'toUpperCase', 'replace', 'match', 'toString', 'valueOf', 'keys', 'values', 'entries',
+  'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'fetch', 'require'
+])
+
+function extractTypeName(typeNode: TSESTree.TypeNode | undefined): string | null {
+  if (!typeNode) return null
+  if (typeNode.type === 'TSTypeReference') {
+    if (typeNode.typeName.type === 'Identifier') return typeNode.typeName.name
+    if (typeNode.typeName.type === 'TSQualifiedName' && typeNode.typeName.right.type === 'Identifier') {
+      return typeNode.typeName.right.name
+    }
+    return null
+  }
+  if (typeNode.type === 'TSUnionType') {
+    const nonNullish = typeNode.types.filter(
+      t => t.type !== 'TSNullKeyword' && t.type !== 'TSUndefinedKeyword' && t.type !== 'TSVoidKeyword'
+    )
+    if (nonNullish.length === 1) return extractTypeName(nonNullish[0])
+  }
+  return null
+}
+
+function extractExprType(expr: TSESTree.Node | null | undefined): string | null {
+  if (!expr) return null
+  if (expr.type === 'AwaitExpression') return extractExprType(expr.argument)
+  if (expr.type === 'NewExpression' && expr.callee.type === 'Identifier') return expr.callee.name
+  if (expr.type === 'TSAsExpression') return extractTypeName(expr.typeAnnotation)
+  if (expr.type === 'TSTypeAssertion') return extractTypeName(expr.typeAnnotation)
+  return null
+}
+
+function collectPatternTypes(
+  pattern: TSESTree.Node,
+  out: Map<string, string>,
+  namedTypeLiterals: Map<string, TSESTree.TSTypeLiteral>
+): void {
+  if (pattern.type === 'Identifier') {
+    const t = extractTypeName(pattern.typeAnnotation?.typeAnnotation)
+    if (t) out.set(pattern.name, t)
+    return
+  }
+  if (pattern.type === 'AssignmentPattern') {
+    collectPatternTypes(pattern.left, out, namedTypeLiterals)
+    return
+  }
+  if (pattern.type === 'ObjectPattern') {
+    const ann = pattern.typeAnnotation?.typeAnnotation
+    let lit: TSESTree.TSTypeLiteral | undefined
+    if (ann?.type === 'TSTypeLiteral') {
+      lit = ann
+    } else if (ann?.type === 'TSTypeReference' && ann.typeName.type === 'Identifier') {
+      lit = namedTypeLiterals.get(ann.typeName.name)
+    }
+    if (!lit) return
+    const propTypes = new Map<string, string>()
+    for (const member of lit.members) {
+      if (member.type === 'TSPropertySignature' && member.key.type === 'Identifier') {
+        const t = extractTypeName(member.typeAnnotation?.typeAnnotation)
+        if (t) propTypes.set(member.key.name, t)
+      }
+    }
+    for (const prop of pattern.properties) {
+      if (prop.type === 'Property' && prop.key.type === 'Identifier') {
+        const localName = prop.value.type === 'Identifier' ? prop.value.name : prop.key.name
+        const t = propTypes.get(prop.key.name)
+        if (t) out.set(localName, t)
+      }
+    }
+  }
+}
+
+/** Extract best-effort variable/parameter -> class name bindings from an AST subtree. */
+export function extractReceiverTypes(root: TSESTree.Node): Map<string, string> {
+  const out = new Map<string, string>()
+  const namedTypeLiterals = new Map<string, TSESTree.TSTypeLiteral>()
+
+  simpleTraverse(root, {
+    enter(node) {
+      if (node.type === 'TSInterfaceDeclaration') {
+        // Convert interface members into a synthetic TSTypeLiteral-like lookup via a small map below
+        // by storing a dummy TSTypeLiteral view if needed.
+        const members = node.body.body
+        namedTypeLiterals.set(node.id.name, {
+          type: 'TSTypeLiteral',
+          members,
+          loc: node.loc,
+          range: node.range
+        } as TSESTree.TSTypeLiteral)
+      } else if (node.type === 'TSTypeAliasDeclaration' && node.typeAnnotation.type === 'TSTypeLiteral') {
+        namedTypeLiterals.set(node.id.name, node.typeAnnotation)
+      }
+    }
+  })
+
+  simpleTraverse(root, {
+    enter(node) {
+      if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') {
+        const annType = extractTypeName(node.id.typeAnnotation?.typeAnnotation)
+        const initType = extractExprType(node.init)
+        const resolved = annType ?? initType
+        if (resolved) out.set(node.id.name, resolved)
+      } else if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier') {
+        const t = extractExprType(node.right)
+        if (t) out.set(node.left.name, t)
+      } else if (node.type === 'PropertyDefinition' && node.key.type === 'Identifier') {
+        const annType = extractTypeName(node.typeAnnotation?.typeAnnotation)
+        const initType = extractExprType(node.value)
+        const resolved = annType ?? initType
+        if (resolved) out.set(node.key.name, resolved)
+      } else if (node.type === 'TSParameterProperty') {
+        collectPatternTypes(node.parameter, out, namedTypeLiterals)
+      } else if (
+        node.type === 'FunctionDeclaration' ||
+        node.type === 'FunctionExpression' ||
+        node.type === 'ArrowFunctionExpression'
+      ) {
+        for (const p of node.params) {
+          if (p.type !== 'TSParameterProperty') collectPatternTypes(p, out, namedTypeLiterals)
+        }
+      }
+    }
+  })
+
+  return out
+}
 function chainRootName(node: TSESTree.Node): string | null {
   let cur: TSESTree.Node = node
   for (;;) {
@@ -161,7 +302,9 @@ export function extractTestCases(ast: TSESTree.Program, source: string): Playwri
         hasSuccessStatusAssertion: false,
         hasErrorStatusAssertion: false,
         vacuousLoops: [],
-        hasHelperAssertion: false
+        hasHelperAssertion: false,
+        helperCalls: [],
+        receiverTypes: extractReceiverTypes(callback)
       }
 
       simpleTraverse(callback.body as TSESTree.Node, {
@@ -223,8 +366,27 @@ export function extractTestCases(ast: TSESTree.Program, source: string): Playwri
           if (inner.type === 'CallExpression') {
             const c = inner.callee
             const leaf = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && c.property.type === 'Identifier' ? c.property.name : ''
+            const root = chainRootName(inner)
             if (HELPER_ASSERTION.test(leaf)) tc.hasHelperAssertion = true
-            else if (PAGE_OBJECT_MATCHER.test(leaf) && chainRootName(inner) !== 'expect') tc.hasHelperAssertion = true
+            else if (PAGE_OBJECT_MATCHER.test(leaf) && root !== 'expect') tc.hasHelperAssertion = true
+
+            if (leaf && root !== 'expect' && root !== 'assert' && !MODEL_BUILTIN_METHODS.has(leaf)) {
+              if (c.type === 'Identifier') {
+                if (!MODEL_BUILTIN_ROOTS.has(c.name)) {
+                  tc.helperCalls!.push({ receiver: null, method: c.name })
+                }
+              } else if (c.type === 'MemberExpression' && c.property.type === 'Identifier') {
+                if (c.object.type === 'Identifier') {
+                  if (!MODEL_BUILTIN_ROOTS.has(c.object.name)) {
+                    tc.helperCalls!.push({ receiver: c.object.name, method: leaf })
+                  }
+                } else if (c.object.type === 'NewExpression' && c.object.callee.type === 'Identifier') {
+                  tc.helperCalls!.push({ receiver: c.object.callee.name, method: leaf })
+                } else if (root && !MODEL_BUILTIN_ROOTS.has(root)) {
+                  tc.helperCalls!.push({ receiver: null, method: leaf })
+                }
+              }
+            }
           }
 
           // .rejects accessor

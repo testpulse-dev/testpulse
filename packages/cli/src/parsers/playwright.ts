@@ -18,9 +18,12 @@ import { nameBodyMismatch } from '../rules/name-body-mismatch.js'
 import { statusOnlySuccess } from '../rules/status-only-success.js'
 import { vacuousLoopAssertion } from '../rules/vacuous-loop-assertion.js'
 import { copyPasteVariant } from '../rules/copy-paste-variant.js'
-import { countPlaywrightTests, extractTestCases } from './playwright-model.js'
+import { broadStatusAssertion } from '../rules/broad-status-assertion.js'
+import { overmockedE2e } from '../rules/overmocked-e2e.js'
+import { countPlaywrightTests, extractReceiverTypes, extractTestCases } from './playwright-model.js'
 import { extractPlaywrightEndpoints } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
+import type { TsProjectIndex } from './ts-project.js'
 
 export interface PlaywrightParseOutput {
   issues: Issue[]
@@ -28,20 +31,25 @@ export interface PlaywrightParseOutput {
   testCount: number
 }
 
-export function parsePlaywrightDetailed(source: string, filePath: string): PlaywrightParseOutput {
+export function parsePlaywrightDetailed(
+  source: string,
+  filePath: string,
+  tsIndex?: TsProjectIndex
+): PlaywrightParseOutput {
   const ast = parse(source, {
     loc: true,
     range: true,
     jsx: isJsxFile(filePath),
   })
 
+  const fileReceiverTypes = extractReceiverTypes(ast)
   const issues: Issue[] = []
 
   // Per-node rules — run on every AST node
   simpleTraverse(ast, {
     enter(node, parent) {
       issues.push(...noHardWait(node))
-      issues.push(...noAssertion(node))
+      issues.push(...noAssertion(node, tsIndex, fileReceiverTypes))
       issues.push(...noCssSelector(node))
       issues.push(...noGenericName(node))
       issues.push(...missingAwait(node, parent))
@@ -49,6 +57,8 @@ export function parsePlaywrightDetailed(source: string, filePath: string): Playw
       issues.push(...playwrightConditionalInTest(node))
       issues.push(...playwrightHardcodedTimeout(node))
       issues.push(...tautologicalAssertion(node))
+      issues.push(...broadStatusAssertion(node))
+      issues.push(...overmockedE2e(node))
       issues.push(...swallowedError(node, parent as import('@typescript-eslint/typescript-estree').TSESTree.Node | undefined, source))
     }
   })
@@ -64,7 +74,7 @@ export function parsePlaywrightDetailed(source: string, filePath: string): Playw
     issues.push(...snapshotOnly(tc))
     issues.push(...nameBodyMismatch(tc))
     issues.push(...vacuousLoopAssertion(tc))
-    issues.push(...statusOnlySuccess(tc, apiCalls.some(c => c.scenarioName === tc.name)))
+    issues.push(...statusOnlySuccess(tc, apiCalls.some(c => c.scenarioName === tc.name), tsIndex, fileReceiverTypes))
   }
 
   // File-level rules — need all test cases at once
@@ -76,6 +86,6 @@ export function parsePlaywrightDetailed(source: string, filePath: string): Playw
   return { issues, endpoints: apiCalls, testCount: countPlaywrightTests(ast) }
 }
 
-export function parsePlaywright(source: string, filePath: string): Issue[] {
-  return parsePlaywrightDetailed(source, filePath).issues
+export function parsePlaywright(source: string, filePath: string, tsIndex?: TsProjectIndex): Issue[] {
+  return parsePlaywrightDetailed(source, filePath, tsIndex).issues
 }

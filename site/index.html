@@ -30,13 +30,14 @@
       <a href="#start">Get started</a>
       <a href="#proof">Evidence</a>
       <a href="#privacy">Privacy</a>
+      <a href="/playground/">Playground</a>
       <a class="gh" href="https://github.com/testpulse-dev/testpulse">GitHub</a>
       <a class="gh" href="https://www.npmjs.com/package/testpulse">npm</a>
     </nav>
   </header>
 
   <section class="panel hero-panel">
-    <div class="eyebrow">Test quality &amp; security-coverage analyser (v0.5)</div>
+    <div class="eyebrow">Test quality &amp; security-coverage analyser (v0.6)</div>
     <h1 class="hero-title">Your tests are green.<br>Do they <span class="accent">check anything</span>?</h1>
     <p class="hero-sub">
       Testpulse is static analysis for Playwright, Karate, Cucumber and Selenium suites. It finds tests that pass but verify nothing,
@@ -48,6 +49,7 @@
         <span>npx testpulse ./e2e</span><span class="hint" id="copy-hint">click to copy</span>
       </button>
       <a class="btn primary" href="#start">Get started</a>
+      <a class="btn" href="/playground/">Try Playground</a>
       <!-- Placeholder demo URL: replace https://demo.testpulse.app if the public read-only demo is hosted elsewhere -->
       <a class="btn" href="https://demo.testpulse.app">Live demo</a>
       <a class="btn" href="https://github.com/testpulse-dev/testpulse">View on GitHub</a>
@@ -217,7 +219,7 @@ npx testpulse security-coverage ./tests \
 <pre class="command"><span class="dim"># .github/workflows/quality.yml</span>
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: testpulse-dev/testpulse@v0.5.2
+- uses: testpulse-dev/testpulse@v0.6.0
   with:
     path: ./e2e
     min-score: 60
@@ -255,7 +257,7 @@ npx testpulse security-coverage ./tests \
   </section>
 
   <footer>
-    <span>Early release (v0.5) · MIT licensed · Built in public — read methodology and limits in <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md">docs/VALIDATION.md</a>.</span>
+    <span>Early release (v0.6) · MIT licensed · Built in public — read methodology and limits in <a href="https://github.com/testpulse-dev/testpulse/blob/master/docs/VALIDATION.md">docs/VALIDATION.md</a>.</span>
     <span><a href="https://github.com/testpulse-dev/testpulse">GitHub</a> · <a href="https://www.npmjs.com/package/testpulse">npm</a></span>
   </footer>
 </div>

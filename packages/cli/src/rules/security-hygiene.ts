@@ -53,6 +53,40 @@ function shannon(s: string): number {
   return h
 }
 
+const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+function decodeBase64Utf8(b64: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(b64, 'base64').toString('utf-8')
+  }
+  if (typeof atob === 'function' && typeof TextDecoder === 'function') {
+    try {
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4)
+      const bin = atob(padded)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+    } catch {
+      return ''
+    }
+  }
+  const clean = b64.replace(/=+$/, '')
+  let bits = 0
+  let bitCount = 0
+  const bytes: number[] = []
+  for (let i = 0; i < clean.length; i++) {
+    const val = B64_ALPHA.indexOf(clean[i])
+    if (val < 0) continue
+    bits = (bits << 6) | val
+    bitCount += 6
+    if (bitCount >= 8) {
+      bitCount -= 8
+      bytes.push((bits >> bitCount) & 0xff)
+    }
+  }
+  return bytes.map(b => String.fromCharCode(b)).join('')
+}
+
 export const hardcodedSecret: LineRule = (line, lineNo) => {
   for (const { name, re } of SECRET_PATTERNS) {
     const m = re.exec(line)
@@ -74,7 +108,7 @@ export const hardcodedSecret: LineRule = (line, lineNo) => {
   }
   const basic = BASIC_CREDENTIAL.exec(line)
   if (basic) {
-    const decoded = Buffer.from(basic[1], 'base64').toString('utf-8')
+    const decoded = decodeBase64Utf8(basic[1])
     // only a printable `user:password` pair counts; other base64 after the word "Basic" is not a credential
     if (/^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !FAKE_WORD.test(decoded) && !isPlaceholderValue(decoded.slice(decoded.indexOf(':') + 1))) {
       return [{

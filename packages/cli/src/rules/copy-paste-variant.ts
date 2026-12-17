@@ -1,6 +1,9 @@
 import type { Issue } from '../types.js'
 import type { PlaywrightTestCase } from '../parsers/playwright-model.js'
-import path from 'path'
+
+function fileBaseName(filePath: string): string {
+  return filePath.split(/[\\/]/).pop() ?? filePath
+}
 
 /** Replace string/number literals so we can detect structural duplicates. */
 function normalizeName(name: string): string {
@@ -30,7 +33,7 @@ export function copyPasteVariant(testCases: PlaywrightTestCase[], filePath: stri
   }
 
   const issues: Issue[] = []
-  const fileName = path.basename(filePath)
+  const fileName = fileBaseName(filePath)
 
   for (const group of groups.values()) {
     if (group.length < 2) continue

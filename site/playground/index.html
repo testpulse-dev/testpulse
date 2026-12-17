@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testpulse Playground — Run static test analysis in your browser</title>
+<meta name="description" content="Try Testpulse directly in your browser. Analyse Playwright TypeScript/JavaScript and Karate .feature tests 100% client-side with zero network calls.">
+<meta name="theme-color" content="#0f1115">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/playground/playground.css">
+</head>
+<body>
+<div class="container">
+
+  <header class="top">
+    <a class="logo" href="/">Test<span class="accent">pulse</span></a>
+    <nav aria-label="Main navigation">
+      <a href="/#what">What it checks</a>
+      <a href="/#mcp">MCP server</a>
+      <a href="/#start">Get started</a>
+      <a href="/playground/">Playground</a>
+      <a class="gh" href="https://github.com/testpulse-dev/testpulse">GitHub</a>
+      <a class="gh" href="https://www.npmjs.com/package/testpulse">npm</a>
+    </nav>
+  </header>
+
+  <section class="panel pg-intro">
+    <div class="eyebrow">100% client-side AST &amp; rule engine · Zero network requests</div>
+    <h1>Interactive <span class="accent">Playground</span></h1>
+    <p>
+      Paste a Playwright (TS/JS) or Karate (<code>.feature</code>) test below or load one of the examples.
+      Everything runs locally inside your browser using the same static analyser as <code>npx testpulse</code>.
+    </p>
+  </section>
+
+  <section class="panel" aria-label="Example selector and controls">
+    <div class="pg-toolbar">
+      <div class="pg-presets" role="group" aria-label="Predefined test examples">
+        <span class="pg-label">Examples:</span>
+        <button type="button" class="pg-preset-btn active" data-preset="playwright-ai" aria-pressed="true">AI-generated Playwright API</button>
+        <button type="button" class="pg-preset-btn" data-preset="karate-api" aria-pressed="false">Karate .feature</button>
+        <button type="button" class="pg-preset-btn" data-preset="clean-playwright" aria-pressed="false">Clean test (100/A)</button>
+      </div>
+      <div class="pg-controls">
+        <label class="pg-label" for="pg-framework">Framework</label>
+        <select id="pg-framework" class="pg-select">
+          <option value="auto">Auto-detect</option>
+          <option value="playwright">Playwright (TS/JS)</option>
+          <option value="karate">Karate (.feature)</option>
+        </select>
+        <button type="button" id="pg-analyze" class="pg-analyze-btn">Analyze</button>
+      </div>
+    </div>
+
+    <div class="pg-workspace">
+      <div class="panel">
+        <div class="pg-panel-head">
+          <h2>Test source</h2>
+          <span id="pg-detected" class="pg-detected-badge">playwright</span>
+        </div>
+        <label class="pg-label" for="pg-editor">Test code to analyse</label>
+        <textarea id="pg-editor" class="pg-editor" spellcheck="false" autocomplete="off" aria-label="Test code to analyse"></textarea>
+      </div>
+
+      <div class="panel" aria-live="polite">
+        <div class="pg-panel-head">
+          <h2>Analysis results</h2>
+          <span id="pg-status-text" class="muted small">Ready</span>
+        </div>
+
+        <div class="pg-summary">
+          <div class="pg-metric">
+            <div class="pg-metric-label">Score</div>
+            <div id="pg-score" class="pg-metric-value">—</div>
+          </div>
+          <div class="pg-metric">
+            <div class="pg-metric-label">Grade</div>
+            <div><span id="pg-grade" class="pg-grade">—</span></div>
+          </div>
+          <div class="pg-metric">
+            <div class="pg-metric-label">Tests</div>
+            <div id="pg-tests" class="pg-metric-value">0</div>
+          </div>
+        </div>
+
+        <div class="pg-counts">
+          <span id="pg-count-critical" class="pg-count-pill critical">0 critical</span>
+          <span id="pg-count-warning" class="pg-count-pill warning">0 warning</span>
+          <span id="pg-count-info" class="pg-count-pill info">0 info</span>
+        </div>
+
+        <div id="pg-parse-error" class="pg-parse-error hidden" role="alert"></div>
+        <div id="pg-empty" class="pg-empty hidden">No quality or security-hygiene issues found.</div>
+        <ul id="pg-findings" class="pg-findings"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel pg-note">
+    <h2>Run on your full repository</h2>
+    <p class="panel-lead">
+      Want cross-file Page Object analysis, Vitest/Jest/Cypress/Selenium support, OpenAPI security-coverage matrices, or SARIF/HTML CI reports?
+      Run <code>npx testpulse ./e2e</code> locally or wire <code>npx testpulse mcp</code> into your AI coding agent.
+    </p>
+  </section>
+
+  <footer>
+    <span>Testpulse Playground · Runs 100% in your browser · No data leaves your machine</span>
+    <span><a href="/">Home</a> · <a href="https://github.com/testpulse-dev/testpulse">GitHub</a> · <a href="https://www.npmjs.com/package/testpulse">npm</a></span>
+  </footer>
+
+</div>
+<script type="module" src="/playground/playground.js" defer></script>
+</body>
+</html>

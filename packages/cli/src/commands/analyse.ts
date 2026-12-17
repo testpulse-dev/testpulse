@@ -4,6 +4,8 @@ import { analyzeDirectory } from '../analyzer.js'
 import { loadJunitResults } from '../junit.js'
 import { pushRun } from '../pusher.js'
 import { reporter, type BaselineSummary } from '../reporter/index.js'
+import { toHtml } from '../reporter/html.js'
+import { toMarkdown } from '../reporter/markdown.js'
 import { toJson, toSarif } from '../reporter/sarif.js'
 import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
 import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot } from './shared.js'
@@ -21,8 +23,8 @@ Options:
   --no-baseline               disable automatic .testpulse/baseline.json filtering
   --print-fingerprints        show each issue's fingerprint inline
   --junit <glob>              parse JUnit XML result files and push per-scenario pass/fail
-  --format <text|sarif|json>  output format (default: text)
-  --output <file>             write sarif/json to a file instead of stdout
+  --format <text|sarif|json|html|markdown>  output format (default: text)
+  --output <file>             write report output to a file instead of stdout
   --json-output <file>        additionally write JSON report to a file in the same run
   --sarif-output <file>       additionally write SARIF report to a file in the same run
   --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)`
@@ -80,11 +82,11 @@ export async function runAnalyse(argv: string[]): Promise<void> {
   }
 
   const rawFormat = typeof values.format === 'string' ? values.format : 'text'
-  if (rawFormat !== 'text' && rawFormat !== 'sarif' && rawFormat !== 'json') {
-    console.error('--format must be text, sarif or json')
+  if (rawFormat !== 'text' && rawFormat !== 'sarif' && rawFormat !== 'json' && rawFormat !== 'html' && rawFormat !== 'markdown') {
+    console.error('--format must be text, sarif, json, html or markdown')
     process.exit(2)
   }
-  const format: 'text' | 'sarif' | 'json' = rawFormat
+  const format: 'text' | 'sarif' | 'json' | 'html' | 'markdown' = rawFormat
   const output = typeof values.output === 'string' ? values.output : undefined
   const jsonOutput = typeof values['json-output'] === 'string' ? values['json-output'] : undefined
   const sarifOutput = typeof values['sarif-output'] === 'string' ? values['sarif-output'] : undefined
@@ -174,15 +176,22 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     }
 
     if (machine) {
-      const doc = format === 'sarif'
-        ? toSarif(activeResults, base)
-        : toJson(activeResults, base, summary.score, summary.details, jsonMeta)
-      const text = JSON.stringify(doc, null, 2)
+      let text: string
+      if (format === 'html') {
+        text = toHtml(activeResults, base, summary.score, summary.details, jsonMeta)
+      } else if (format === 'markdown') {
+        text = toMarkdown(activeResults, base, summary.score, summary.details, jsonMeta)
+      } else {
+        const doc = format === 'sarif'
+          ? toSarif(activeResults, base)
+          : toJson(activeResults, base, summary.score, summary.details, jsonMeta)
+        text = JSON.stringify(doc, null, 2)
+      }
       if (output) {
         writeFileSync(output, text)
         realLog(`Wrote ${format} report to ${output}`)
       } else {
-        process.stdout.write(text + '\n')
+        process.stdout.write(text.endsWith('\n') ? text : text + '\n')
       }
     }
 

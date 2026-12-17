@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.6.0] — 2026-12-17
+
+Expanded framework coverage (Vitest/Jest API, Cypress, REST Assured), cross-file TS/JS Page Object & helper resolution, new LLM-pattern rules, standalone HTML & Markdown reporting, non-GitHub CI templates, and a 100% client-side browser Playground.
+
+### Added
+- **Vitest / Jest API test analysis (`packages/cli/src/parsers/vitest-api.ts`)**:
+  - Automatically detects API test files combining `supertest`, `vitest`, or `@jest/globals` imports with HTTP calls (`supertest`, `fetch`, `axios`, `ky`) while skipping plain unit tests by default unless `scanUnitTests: true` is configured in `.testpulse/config.json`.
+  - Feeds extracted HTTP calls into `security-coverage` (401/403/BOLA/input-validation classification) and applies applicable quality rules (`status-only-success`, `no-assertion`, `vacuous-loop-assertion`, `tautological-assertion`, `broad-status-assertion`, `security-hygiene`).
+- **Cypress support (`packages/cli/src/parsers/cypress.ts`)**:
+  - Detects `*.cy.{ts,tsx,js,jsx}` files and `cy.` usage inside `it()`/`describe()` blocks.
+  - Adds dedicated Cypress mappings for `no-hard-wait` (`cy.wait(number)` while excluding `cy.wait('@alias')`), `no-assertion`, `status-only-success` on `cy.request(...)` (with anti-false-positive guards for `cy.visit()` + UI assertions), `broad-status-assertion`, shared quality/hygiene rules, and `cy.request(...)` extraction for `security-coverage`.
+- **REST Assured (Java) for `security-coverage` (`packages/cli/src/parsers/rest-assured.ts`, `java-model.ts`)**:
+  - Extracts `given()...when().get/post/put/patch/delete(...)` / `.request(...)` and `.then().statusCode(...)` from Java test files into the OpenAPI `security-coverage` matrix while distinguishing REST Assured from `BDDMockito.given(...)`.
+- **Cross-file Page Object & helper resolution for TS/JS (`packages/cli/src/parsers/ts-project.ts`)**:
+  - Indexes exported Page Object classes, functions, and helper objects with depth limits (`maxDepth = 6`) and cycle-safe backtracking.
+  - Integrated into `no-assertion` and `status-only-success` so real assertions inside Page Object methods (e.g., `await loginPage.expectLoggedIn()`) do not trigger false positives, while no-op helpers such as `verifyX()` are still flagged.
+- **New LLM-pattern rules (`56` rules total)**:
+  - `broad-status-assertion` (`warning`): flags overly broad status checks (e.g., `expect(res.status()).toBeLessThan(500)` or `expect([200, 201, 400, 404]).toContain(res.status())`) that mix 2xx and 4xx codes.
+  - `overmocked-e2e` (`warning`): flags Playwright tests where `page.route()` returns a static mock for the sole tested endpoint without verifying the outgoing request or UI logic.
+- **Standalone HTML & Markdown reporters (`packages/cli/src/reporter/html.ts`, `markdown.ts`)**:
+  - Added `--format html` emitting a single self-contained HTML5 file (inline CSS, zero external CDNs, strict HTML escaping against XSS, safe DOM filtering without `eval`/`innerHTML`, score card, filterable findings with suggestions, and OpenAPI `AUTH | 401 | 403 | BOLA | INPUT` security matrix).
+  - Added `--format markdown` for pasting directly into GitLab MR, Azure DevOps PR, or Jira comments.
+- **Non-GitHub CI templates (`docs/CI.md`)**:
+  - Added ready-to-use GitLab CI (report artifacts + exit-code gate) and Azure DevOps Pipelines templates.
+- **Interactive client-side Playground (`site/playground/`, `scripts/build-playground.mjs`)**:
+  - Added `/playground/` on `testpulse.app` running 100% in the browser with predefined examples (AI-generated Playwright API test, Karate `.feature`, clean test), live analysis, score/grade output, and findings list while preserving the strict `site/_headers` CSP (zero `eval`, zero inline scripts).
+
+### Changed
+- Updated `action.yml`, `action/run.mjs`, `testpulse init`, and documentation defaults to `~0.6.0` / `@v0.6.0`; rebuilt `docs/RULES.md` (`56` rules) and updated `testpulse_list_rules` MCP schema with new framework identifiers.
+
 ## [0.5.2] — 2026-12-17
 
 Security hardening resolving all CodeQL code-scanning alerts across the API, GitHub Action, and documentation scripts.

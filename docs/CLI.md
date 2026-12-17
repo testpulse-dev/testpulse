@@ -22,14 +22,23 @@ npx testpulse [path] [options]
 | `--baseline [file]` | Apply a baseline file (auto-applied when `.testpulse/baseline.json` exists) |
 | `--no-baseline` | Ignore `.testpulse/baseline.json` and report all issues |
 | `--print-fingerprints` | Show issue fingerprints inline |
-| `--format <text\|sarif\|json>` | Output format; `sarif` feeds GitHub code scanning |
-| `--output <file>` | Write sarif/json to a file |
+| `--format <text\|sarif\|json\|html\|markdown>` | Output format; `sarif` feeds GitHub code scanning, `html` emits a standalone report, `markdown` emits pure GFM/CommonMark |
+| `--output <file>` | Write report output (`sarif`, `json`, `html`, `markdown`) to a file |
 | `--json-output <file>` | Additionally write JSON report to a file in the same run |
 | `--sarif-output <file>` | Additionally write SARIF report to a file in the same run |
 | `--changed-since <ref>` | Only report files changed vs a git ref (CI: `fetch-depth: 0`) |
 
 `node_modules`, `dist`, `build`, `target` and Playwright report directories are not analysed. A file that cannot be parsed is listed under
 "Could not be analysed" and does not count as clean; it does not change the exit code.
+
+### Supported frameworks
+
+- **Playwright** (`*.spec.ts`, `*.spec.tsx`, or `@playwright/test` imports) with cross-file TypeScript/JavaScript Page Object & helper resolution
+- **Cypress** (`*.cy.{ts,tsx,js,jsx}`, `'cypress'` imports, or `cy.*` inside `it`/`describe`)
+- **Vitest / Jest API tests** (`supertest`, `fetch`, `axios`, `ky`); plain unit tests without an HTTP layer are skipped unless `scanUnitTests: true` is set in `.testpulse/config.json` (see [docs/CONFIG.md](CONFIG.md))
+- **Karate** (`.feature`), **Cucumber** (TS & Java steps), **Selenium** (Java), and **REST Assured** (Java, extracted for `security-coverage`)
+
+For GitLab CI and Azure DevOps Pipelines templates (HTML report artifacts, exit gates, and Markdown MR/PR comments), see [docs/CI.md](CI.md).
 
 ### Exit codes
 
@@ -84,19 +93,21 @@ Starts a read-only stdio MCP server exposing `testpulse_analyze`, `testpulse_sec
 
 ```bash
 npx testpulse security-coverage ./tests --openapi openapi.yaml \
-  [--format text|json|sarif] [--output <file>] \
+  [--format text|json|sarif|html|markdown] [--output <file>] \
   [--json-output <file>] [--sarif-output <file>] \
   [--openapi-base <ref> | --changed-since <ref>] \
   [--scaffold [playwright|karate]] \
   [--fail-on critical|warning] [--min-coverage 70]
 ```
 
-Reads `security`, `responses` and input constraints from the spec, classifies every Karate or Playwright API test call
+Reads `security`, `responses` and input constraints from the spec, classifies every Playwright, Karate, Cypress, Vitest/Jest API, or REST Assured (Java) test call
 (happy / 401 / 403 / cross-user / invalid-input) and prints an endpoint × test-kind matrix with gaps sorted by risk:
 `missing-unauthenticated-test`, `missing-forbidden-test`, `missing-object-level-authz-test` (BOLA/IDOR),
 `missing-input-validation-test`, `undocumented-endpoint-tested`.
 
 - **`--format sarif --output security.sarif`**: emits SARIF 2.1.0 with each gap anchored to the operation's line in the OpenAPI file (for GitHub Code Scanning).
+- **`--format html --output security-coverage.html`**: emits a self-contained single-file HTML report (zero external CDNs, inline CSS, color-coded endpoint matrix, and filterable gaps).
+- **`--format markdown`**: emits pure CommonMark/GFM Markdown suitable for GitLab MR notes, Azure DevOps PR comments, and Jira comments (see [docs/CI.md](CI.md)).
 - **`--openapi-base <ref>`** (or `--changed-since <ref>`): diffs the OpenAPI spec against a base git ref and checks only endpoints added or security-modified on the current branch.
 - **`--scaffold [playwright|karate]`**: deterministically generates runnable skeleton tests (no LLM) for missing 401, 403, BOLA/IDOR, and 400/422 validation checks (writes to stdout or `--output <file>`).
 

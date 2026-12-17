@@ -152,3 +152,14 @@ Only a handful of findings per rule were read by hand, so the reduction shows th
 slows and destabilises a test but does not make it pass without verifying anything, which is what a blocking finding should mean. One of my own fixes briefly broke the labelled corpus (page-object matcher names also matched `expect(x).toBeDefined()`),
 which the regression tests caught; the fix is scoped to chains that do not start at `expect`.
 
+## `v0.6.0` additions: synthetic fixture validation (not yet re-measured on public suites)
+
+The `v0.6.0` additions expand framework coverage and precision on TypeScript/JavaScript and Java suites:
+
+- **Framework parsers (`packages/cli/test/unit/r1-frameworks.test.ts`):** Vitest/Jest API (`supertest`, `fetch`, `axios`, `ky`) with comment/string-safe HTTP detection so plain unit tests are skipped by default; Cypress (`no-hard-wait` excluding `cy.wait('@alias')`, `no-assertion`, `status-only-success` excluding `cy.visit` UI setup, and `cy.request` security-coverage extraction); and REST Assured (Java) endpoint extraction excluding Mockito `BDDMockito.given(...)`.
+- **Cross-file TS/JS Page Object resolution (`packages/cli/test/unit/r2-precision.test.ts`):** Light AST index (`ts-project.ts`) with cycle protection, per-branch backtracking for diamond call graphs, a depth limit of 6, `this.*` receiver binding, and a conservative `'unknown'` tie-break when untyped fixture receivers match conflicting method names across classes. Suppresses `no-assertion` and `status-only-success` when real assertions live in Page Object methods while catching no-op `verify*()` helpers.
+- **`broad-status-assertion` (`warning`, enabled by default):** Flags ranges like `< 500` or `<= 400` and mixed 2xx/4xx/5xx sets (`[200, 404]`), while excluding homogeneous 2xx sets (`[200, 201]`), homogeneous 4xx sets (`[400, 422]`), strict `< 300` / `< 400` bounds, non-status subjects (`duration`), and negated `.not` assertions.
+- **`overmocked-e2e` (`warning`, enabled by default):** Scoped strictly to Playwright tests with a single static 2xx `page.route()` / `context.route()` `fulfill()` and zero request verification (`route.request()`, `waitForRequest()`), zero error simulation (`>= 400`, `route.abort()`), zero interactive UI actions beyond `goto()`, and zero Page Object / real API calls.
+
+These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `precision-2026-11.test.ts` (120 labelled AI-generated tests) and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
+

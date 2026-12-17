@@ -84,11 +84,13 @@ Create a starter config automatically with `npx testpulse init` (or `npx testpul
   },
   "ignoreFiles": ["**/legacy/**", "**/generated/**"],
   "productionDomains": ["api.mycompany.com"],
-  "requireIgnoreReason": false
+  "requireIgnoreReason": false,
+  "scanUnitTests": false
 }
 ```
 
-Some rules are **off by default** because they measured as noise on real suites (marked in [RULES.md](RULES.md)); enable one with `"karate-endpoint-coverage-overlap": {}` or `{ "off": false }`.
+- `scanUnitTests` defaults to `false`: plain Vitest/Jest unit tests that do not make HTTP calls (`supertest`, `fetch`, `axios`, `ky`) are skipped unless `scanUnitTests: true` is configured.
+- Some rules are **off by default** because they measured as noise on real suites (marked in [RULES.md](RULES.md)); enable one with `"karate-endpoint-coverage-overlap": {}` or `{ "off": false }`.
 
 ---
 

@@ -13,3 +13,9 @@
   Cache-Control: public, max-age=3600
 /favicon.svg
   Cache-Control: public, max-age=86400
+/playground/playground.js
+  Cache-Control: public, max-age=3600
+/playground/playground.css
+  Cache-Control: public, max-age=3600
+/playground/engine.js
+  Cache-Control: public, max-age=3600

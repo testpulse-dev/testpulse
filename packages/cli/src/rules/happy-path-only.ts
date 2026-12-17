@@ -1,6 +1,9 @@
-import path from 'path'
 import type { Issue, EndpointCoverage } from '../types.js'
 import type { PlaywrightTestCase } from '../parsers/playwright-model.js'
+
+function fileBaseName(filePath: string): string {
+  return filePath.split(/[\\/]/).pop() ?? filePath
+}
 
 /**
  * Only meaningful for API-style test files: UI end-to-end flows are legitimately mostly positive,
@@ -14,7 +17,7 @@ export function happyPathOnly(testCases: PlaywrightTestCase[], filePath: string,
   if (apiCalls.some(c => (c.kinds ?? []).some(k => k !== 'happy'))) return []
   if (testCases.some(tc => tc.hasErrorPattern || tc.hasNegativeAssertion)) return []
 
-  const fileName = path.basename(filePath)
+  const fileName = fileBaseName(filePath)
   return [{
     rule: 'happy-path-only',
     severity: 'warning',

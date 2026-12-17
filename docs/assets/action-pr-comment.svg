@@ -22,7 +22,7 @@
   <text x="68" y="47" fill="#e7e9ef" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">github-actions</text>
   <rect x="166" y="33" width="32" height="18" rx="9" fill="none" stroke="#262a33"/>
   <text x="182" y="45.5" text-anchor="middle" fill="#8b93a7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600">bot</text>
-  <text x="208" y="47" fill="#8b93a7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">commented via <tspan fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">testpulse-dev/testpulse@v0.5.2</tspan></text>
+  <text x="208" y="47" fill="#8b93a7" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">commented via <tspan fill="#a78bfa" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5">testpulse-dev/testpulse@v0.6.0</tspan></text>
 
   <!-- Right Score Pill -->
   <rect x="756" y="31" width="128" height="24" rx="6" fill="#0f1115" stroke="#4ade80" stroke-opacity="0.45"/>
