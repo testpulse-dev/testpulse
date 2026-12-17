@@ -1,6 +1,6 @@
 # Testpulse Demo — Booking & Invoicing API
 
-Live demonstration repository for [Testpulse](https://github.com/testpulse-dev/testpulse) (`v0.5.1`).
+Live demonstration repository for [Testpulse](https://github.com/testpulse-dev/testpulse) (`v0.5.2`).
 
 It pairs a realistic OpenAPI 3.0.3 specification (`openapi.yaml`) for a multi-tenant Booking & Invoicing API with a Playwright API test suite (`tests/`) that passes naive CI checks while leaving classic test-quality and authorization gaps:
 

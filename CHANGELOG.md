@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.2] — 2026-12-17
+
+Security hardening resolving all CodeQL code-scanning alerts across the API, GitHub Action, and documentation scripts.
+
+### Security
+- **Password comparison (`apps/api/src/limiter.ts`)**: Replaced `createHash('sha256')` in `safeEqual` with `scryptSync` using a fresh per-call 16-byte salt and `timingSafeEqual`, resolving CodeQL `js/insufficient-password-hash` alerts.
+- **Markdown cell escaping (`action/run.mjs`, `scripts/gen-rules-doc.mjs`)**: Escaped backslash characters (`\`) before pipe characters (`|`) in Markdown table cells to prevent escaping bypasses, resolving CodeQL `js/incomplete-sanitization` alerts.
+- **Test rate-limiting parity (`apps/api/test/demo-mode.test.ts`)**: Registered `@fastify/rate-limit` on the demo-mode gate test app, resolving CodeQL `js/missing-rate-limiting` test alerts.
+
+### Changed
+- **Documentation cleanup**: Removed obsolete migration and demo-repo guide files and dead references.
+
 ## [0.5.1] — 2026-12-14
 
 Organization migration to `testpulse-dev/testpulse`, public read-only Dashboard demo hosting, showcase demo blueprint, and README/landing visual updates.
