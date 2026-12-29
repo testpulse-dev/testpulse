@@ -78,7 +78,9 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
-    with: { fetch-depth: 0 }
+    with:
+      fetch-depth: 0
+      persist-credentials: false
   - uses: testpulse-dev/testpulse@v0.6.0
     with:
       path: ./e2e

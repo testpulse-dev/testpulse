@@ -30,16 +30,18 @@
 # 1. Postgres
 docker compose up -d postgres
 
-# 2. API (port 3001) — migrations run automatically on startup
+# 2. Install workspace deps and build the CLI engine (imported by @testpulse/api)
+pnpm install --frozen-lockfile
+pnpm --filter testpulse run build
+
+# 3. API (port 3001) — migrations run automatically on startup
 cd apps/api
 cp .env.example .env   # then fill in ADMIN_PASSWORD and ENCRYPTION_KEY
-pnpm install
 set -a && . ./.env && set +a   # the API reads real environment variables, not .env files
 pnpm dev
 
-# 3. Dashboard (port 5173, proxies /api → :3001)
+# 4. Dashboard (port 5173, proxies /api → :3001)
 cd apps/web
-pnpm install
 pnpm dev
 ```
 

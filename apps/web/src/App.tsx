@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   addIgnore,
   fetchIgnores,
@@ -70,6 +70,10 @@ export function App() {
   const showAdmin = shouldShowAdminFeatures(session)
   const demoSlug = resolveDemoProjectSlug(session)
   const [healthTrend, setHealthTrend] = useState<HealthTrendPoint[]>([])
+  const activeProjectRef = useRef(project)
+  const activeSelectedIdRef = useRef(selectedId)
+  useEffect(() => { activeProjectRef.current = project }, [project])
+  useEffect(() => { activeSelectedIdRef.current = selectedId }, [selectedId])
 
   const clearDashboardState = useCallback(() => {
     setRuns([])
@@ -84,7 +88,9 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    let cancelled = false
     checkSession().then(s => {
+      if (cancelled) return
       setSession(s)
       if (isDemoReadOnly(s)) {
         setView(initialViewForSession(s))
@@ -95,7 +101,10 @@ export function App() {
       setSession(s => (s ? (isDemoReadOnly(s) ? s : { ...s, authenticated: false }) : s))
     }
     window.addEventListener(AUTH_EXPIRED_EVENT, onExpired)
-    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
+    return () => {
+      cancelled = true
+      window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired)
+    }
   }, [])
 
   const loadProjects = useCallback(async (preferredSlug?: string) => {
@@ -126,11 +135,11 @@ export function App() {
     }
   }, [canEnter, demoReadOnly, demoSlug, loadProjects, clearDashboardState])
 
-  const loadIgnores = useCallback(async () => {
-    if (!project) return
+  const loadIgnores = useCallback(async (targetProject = project) => {
+    if (!targetProject) return
     try {
-      const list = await fetchIgnores(project)
-      setIgnores(list)
+      const list = await fetchIgnores(targetProject)
+      if (activeProjectRef.current === targetProject) setIgnores(list)
     } catch { /* non-fatal */ }
   }, [project])
 
@@ -139,63 +148,87 @@ export function App() {
       clearDashboardState()
       return
     }
-    let cancelled = false
+    const controller = new AbortController()
     setRunsLoading(true)
     setRunsError(null)
     setSelectedId(null)
     setDetail(null)
     Promise.all([
-      fetchRuns(project),
-      fetchIgnores(project).catch(() => [] as IgnoreEntry[]),
-      fetchHealth(project).catch(() => null as HealthReport | null),
-      fetchHealthTrend(project).catch(() => [] as HealthTrendPoint[])
+      fetchRuns(project, 50, controller.signal),
+      fetchIgnores(project, controller.signal).catch(() => [] as IgnoreEntry[]),
+      fetchHealth(project, controller.signal).catch(() => null as HealthReport | null),
+      fetchHealthTrend(project, controller.signal).catch(() => [] as HealthTrendPoint[])
     ])
       .then(([r, igs, h, ht]) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         setRuns(r)
         setIgnores(igs)
         setHealth(h)
         setHealthTrend(ht)
       })
-      .catch(e => { if (!cancelled) setRunsError(String(e)) })
-      .finally(() => { if (!cancelled) setRunsLoading(false) })
-    return () => { cancelled = true }
+      .catch(e => { if (!controller.signal.aborted) setRunsError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setRunsLoading(false) })
+    return () => controller.abort()
   }, [project, canEnter, clearDashboardState])
 
   useEffect(() => {
     if (!selectedId) { setDetail(null); return }
-    let cancelled = false
+    const controller = new AbortController()
     setDetailLoading(true)
-    fetchRunDetail(selectedId)
-      .then(d => { if (!cancelled) setDetail(d) })
-      .catch(e => { if (!cancelled) setRunsError(String(e)) })
-      .finally(() => { if (!cancelled) setDetailLoading(false) })
-    return () => { cancelled = true }
+    fetchRunDetail(selectedId, controller.signal)
+      .then(d => { if (!controller.signal.aborted) setDetail(d) })
+      .catch(e => { if (!controller.signal.aborted) setRunsError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setDetailLoading(false) })
+    return () => controller.abort()
   }, [selectedId])
 
   async function handleIgnore(issue: RunIssue, reason: string) {
     if (demoReadOnly || !project || !issue.fingerprint) return
+    const reqProject = project
+    const reqSelectedId = selectedId
     try {
-      await addIgnore(project, {
+      await addIgnore(reqProject, {
         fingerprint: issue.fingerprint,
         rule: issue.rule,
         file: issue.file,
         line: issue.line,
         reason: reason || undefined
       })
-      await Promise.all([loadIgnores(), selectedId ? fetchRunDetail(selectedId).then(setDetail) : Promise.resolve()])
+      if (activeProjectRef.current !== reqProject) return
+      await Promise.all([
+        loadIgnores(reqProject),
+        reqSelectedId
+          ? fetchRunDetail(reqSelectedId).then(d => {
+            if (activeProjectRef.current === reqProject && activeSelectedIdRef.current === reqSelectedId) {
+              setDetail(d)
+            }
+          })
+          : Promise.resolve()
+      ])
     } catch (e) {
-      setRunsError(String(e))
+      if (activeProjectRef.current === reqProject) setRunsError(String(e))
     }
   }
 
   async function handleUnignore(fingerprint: string) {
     if (demoReadOnly || !project) return
+    const reqProject = project
+    const reqSelectedId = selectedId
     try {
-      await removeIgnore(project, fingerprint)
-      await Promise.all([loadIgnores(), selectedId ? fetchRunDetail(selectedId).then(setDetail) : Promise.resolve()])
+      await removeIgnore(reqProject, fingerprint)
+      if (activeProjectRef.current !== reqProject) return
+      await Promise.all([
+        loadIgnores(reqProject),
+        reqSelectedId
+          ? fetchRunDetail(reqSelectedId).then(d => {
+            if (activeProjectRef.current === reqProject && activeSelectedIdRef.current === reqSelectedId) {
+              setDetail(d)
+            }
+          })
+          : Promise.resolve()
+      ])
     } catch (e) {
-      setRunsError(String(e))
+      if (activeProjectRef.current === reqProject) setRunsError(String(e))
     }
   }
 
@@ -203,7 +236,13 @@ export function App() {
 
   if (session === null) return <div className="container"><div className="empty">Loading…</div></div>
   if (!canEnter) {
-    return <LoginGate configured={session.configured} onLogin={() => setSession({ configured: true, authenticated: true })} />
+    return (
+      <LoginGate
+        configured={session.configured}
+        networkError={session.networkError}
+        onLogin={() => setSession({ configured: true, authenticated: true })}
+      />
+    )
   }
 
   return (

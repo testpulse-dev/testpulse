@@ -18,20 +18,34 @@ function severityEmoji(sev: string): string {
   return '🔵'
 }
 
+function singleLine(value: string): string {
+  return value.replace(/[\r\n\u2028\u2029]+/g, ' ')
+}
+
+function codeFenceFor(lines: string[]): string {
+  let maxRun = 2
+  for (const line of lines) {
+    for (const match of line.matchAll(/`+/g)) {
+      if (match[0].length > maxRun) maxRun = match[0].length
+    }
+  }
+  return '`'.repeat(maxRun + 1)
+}
+
 export function formatSuggestionsAsMarkdown(
   projectSlug: string,
   suggestions: GapSuggestion[]
 ): string {
   const byEndpoint = new Map<string, GapSuggestion[]>()
   for (const s of suggestions) {
-    const key = `${s.targetVerb} ${s.targetPath}`
+    const key = `${singleLine(s.targetVerb)} ${singleLine(s.targetPath)}`
     const bucket = byEndpoint.get(key) ?? []
     bucket.push(s)
     byEndpoint.set(key, bucket)
   }
 
   const lines: string[] = []
-  lines.push(`# Testpulse — gap analysis for \`${projectSlug}\``)
+  lines.push(`# Testpulse — gap analysis for \`${singleLine(projectSlug)}\``)
   lines.push('')
   lines.push(`Generated on ${new Date().toISOString().slice(0, 10)}. ${suggestions.length} suggested missing tests across ${byEndpoint.size} endpoints.`)
   lines.push('')
@@ -50,20 +64,22 @@ export function formatSuggestionsAsMarkdown(
   for (const [endpoint, items] of byEndpoint) {
     const first = items[0]
     lines.push(`## \`${endpoint}\``)
-    if (first.targetSummary) lines.push(`_${first.targetSummary}_`)
-    if (first.targetDomain) lines.push(`Domain: \`${first.targetDomain}\``)
+    if (first.targetSummary) lines.push(`_${singleLine(first.targetSummary)}_`)
+    if (first.targetDomain) lines.push(`Domain: \`${singleLine(first.targetDomain)}\``)
     lines.push('')
 
     for (const s of items) {
-      lines.push(`### ${severityEmoji(s.severity)} ${s.title}`)
+      const cleanSteps = s.steps.map(singleLine)
+      const fence = codeFenceFor(cleanSteps)
+      lines.push(`### ${severityEmoji(s.severity)} ${singleLine(s.title)}`)
       lines.push('')
       if (s.rationale) {
-        lines.push(`**Why it matters:** ${s.rationale}`)
+        lines.push(`**Why it matters:** ${singleLine(s.rationale)}`)
         lines.push('')
       }
-      lines.push('```gherkin')
-      for (const step of s.steps) lines.push(step)
-      lines.push('```')
+      lines.push(`${fence}gherkin`)
+      for (const step of cleanSteps) lines.push(step)
+      lines.push(fence)
       lines.push('')
     }
     lines.push('---')
@@ -79,24 +95,27 @@ function safeFilenameFor(endpoint: string, title: string): string {
 }
 
 export function formatSuggestionAsFeature(s: GapSuggestion): { filename: string; content: string } {
-  const endpointLabel = `${s.targetVerb} ${s.targetPath}`
+  const endpointLabel = `${singleLine(s.targetVerb)} ${singleLine(s.targetPath)}`
+  const title = singleLine(s.title)
+  const severity = singleLine(String(s.severity))
   const lines: string[] = []
-  lines.push(`# Auto-scaffolded by Testpulse gap analysis (Claude Haiku suggestion).`)
-  lines.push(`# Severity: ${s.severity}`)
-  if (s.rationale) lines.push(`# Rationale: ${s.rationale}`)
+  lines.push('# Auto-scaffolded by Testpulse gap analysis (Claude Haiku suggestion).')
+  lines.push('# REVIEW BEFORE RUNNING: heuristic LLM output — verify steps, URLs, and assertions manually.')
+  lines.push(`# Severity: ${severity}`)
+  if (s.rationale) lines.push(`# Rationale: ${singleLine(s.rationale)}`)
   lines.push('')
-  lines.push(`@testpulse-suggestion @${s.severity}`)
-  lines.push(`Feature: ${s.title}`)
+  lines.push(`@testpulse-suggestion @${severity}`)
+  lines.push(`Feature: ${title}`)
   lines.push('')
   lines.push(`  # Endpoint: ${endpointLabel}`)
-  if (s.targetSummary) lines.push(`  # Summary: ${s.targetSummary}`)
+  if (s.targetSummary) lines.push(`  # Summary: ${singleLine(s.targetSummary)}`)
   lines.push('')
-  lines.push(`  Scenario: ${s.title}`)
-  for (const step of s.steps) lines.push(`    ${step}`)
+  lines.push(`  Scenario: ${title}`)
+  for (const step of s.steps) lines.push(`    ${singleLine(step)}`)
   lines.push('')
 
   return {
-    filename: safeFilenameFor(endpointLabel, s.title),
+    filename: safeFilenameFor(endpointLabel, title),
     content: lines.join('\n')
   }
 }

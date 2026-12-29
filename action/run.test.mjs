@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { escapeWorkflowCommand, main, parseInputs, renderSecurityCoverageMarkdown, withoutSecrets } from './run.mjs'
@@ -317,4 +317,244 @@ test('PR comments support GITHUB_API_URL and pagination via Link header', async 
     { url: 'https://ghe.example/api/v3/repos/org/repo/issues/42/comments?per_page=100&page=2', method: 'GET' },
     { url: 'https://ghe.example/api/v3/repos/org/repo/issues/comments/77', method: 'PATCH' }
   ])
+})
+
+test('security-coverage exit failure and bad JSON still flush main outputs, summary, and PR comment before exiting 1', async () => {
+  for (const mode of ['nonzero', 'bad-json']) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-sec-fail-'))
+    try {
+      const event = path.join(dir, 'event.json')
+      writeFileSync(event, JSON.stringify({ pull_request: { number: 15 } }))
+      const posted = []
+      const fetch = async (_url, opts = {}) => {
+        if (!opts.method) return { ok: true, status: 200, json: async () => [] }
+        posted.push(JSON.parse(opts.body).body)
+        return { ok: true, status: 201, json: async () => ({}) }
+      }
+      const f = fakes({ score: 88, criticals: 0 })
+      const run = (cmd, args) => {
+        if (cmd !== 'npm' && args[1] === 'security-coverage') {
+          if (mode === 'bad-json') {
+            const o = args.indexOf('--output')
+            if (o >= 0) writeFileSync(args[o + 1], '{not valid json')
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          return { code: 2, stdout: '', stderr: 'invalid spec' }
+        }
+        return f.deps.run(cmd, args)
+      }
+      const state = await main({
+        TP_PATH: 'tests',
+        TP_OPENAPI: 'openapi.yaml',
+        TP_UPLOAD_SARIF: 'true',
+        GITHUB_OUTPUT: '/out',
+        GITHUB_STEP_SUMMARY: '/sum',
+        GITHUB_EVENT_NAME: 'pull_request',
+        GITHUB_EVENT_PATH: event,
+        GITHUB_TOKEN: 'tok',
+        GITHUB_REPOSITORY: 'org/repo'
+      }, { ...f.deps, run, fetch })
+
+      assert.equal(state.exitCode, 1, mode)
+      assert.equal(state.outputs.score, '88', mode)
+      assert.equal(state.outputs.critical, '0', mode)
+      assert.ok(state.outputs['sarif-file'], mode)
+      assert.match(f.files.get('/out') ?? '', /score=88\ncritical=0\nsarif-file=/, mode)
+      assert.match(f.files.get('/sum') ?? '', /quality score 88\/100/, mode)
+      assert.match(f.files.get('/sum') ?? '', /security-coverage/i, mode)
+      assert.equal(posted.length, 1, mode)
+      assert.match(posted[0], /quality score 88\/100/, mode)
+      assert.match(posted[0], /security-coverage/i, mode)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('PR comment body is strictly <= 65536 chars with 100-row OpenAPI table and 60000-char CLI stdout', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-size-'))
+  try {
+    const event = path.join(dir, 'event.json')
+    writeFileSync(event, JSON.stringify({ pull_request: { number: 21 } }))
+    const posted = []
+    const fetch = async (_url, opts = {}) => {
+      if (!opts.method) return { ok: true, status: 200, json: async () => [] }
+      posted.push(JSON.parse(opts.body).body)
+      return { ok: true, status: 201, json: async () => ({}) }
+    }
+    const bigSecReport = {
+      coveragePct: 40,
+      satisfiedChecks: 40,
+      applicableChecks: 100,
+      rows: Array.from({ length: 100 }, (_, idx) => ({
+        verb: 'GET',
+        path: `/api/v1/resources/${idx}/${'segment-'.repeat(10)}item`,
+        secured: true,
+        covered: { unauth: idx % 2 === 0, forbidden: false, 'cross-user': false, 'invalid-input': true },
+        applicable: { unauth: true, forbidden: true, 'cross-user': true, 'invalid-input': true }
+      })),
+      gaps: [{ check: 'missing-forbidden-test', severity: 'warning', verb: 'GET', path: '/x', detail: 'd' }]
+    }
+    const f = fakes({ score: 75, criticals: 0, secReport: bigSecReport })
+    const hugeStdout = 'x'.repeat(60_000)
+    const run = (cmd, args) => {
+      const r = f.deps.run(cmd, args)
+      return cmd !== 'npm' && args[1] !== 'security-coverage' ? { ...r, stdout: hugeStdout } : r
+    }
+    const state = await main({
+      TP_OPENAPI: 'openapi.yaml',
+      GITHUB_STEP_SUMMARY: '/sum',
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_TOKEN: 'tok',
+      GITHUB_REPOSITORY: 'org/repo'
+    }, { ...f.deps, run, fetch })
+
+    assert.equal(state.exitCode, 0)
+    assert.equal(posted.length, 1)
+    assert.ok(posted[0].length <= 65_536, `expected <= 65536 chars, got ${posted[0].length}`)
+    assert.match(posted[0], /Security coverage: 40%/)
+    assert.match(posted[0], /output truncated/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('main(env) passes allowlisted env from the provided env object, not global process.env', async () => {
+  const f = fakes()
+  const seen = []
+  const prevSha = process.env.GITHUB_SHA
+  const prevPath = process.env.PATH
+  process.env.GITHUB_SHA = 'global-sha-must-not-leak'
+  process.env.PATH = '/global-path'
+  try {
+    await main({
+      PATH: '/injected-path',
+      GITHUB_SHA: 'injected-sha',
+      GITHUB_TOKEN: 'env-secret',
+      TP_API_URL: 'https://tp.example',
+      TP_PROJECT: 'proj',
+      TP_TOKEN: 'push-token'
+    }, {
+      ...f.deps,
+      run: (cmd, args, opts) => {
+        seen.push({ cmd, env: opts.env })
+        return f.deps.run(cmd, args)
+      }
+    })
+  } finally {
+    if (prevSha === undefined) delete process.env.GITHUB_SHA
+    else process.env.GITHUB_SHA = prevSha
+    if (prevPath === undefined) delete process.env.PATH
+    else process.env.PATH = prevPath
+  }
+  assert.equal(seen[0].env.GITHUB_SHA, 'injected-sha')
+  assert.equal(seen[0].env.PATH, '/injected-path')
+  assert.equal(seen[0].env.GITHUB_TOKEN, undefined)
+  assert.equal(seen[1].env.GITHUB_SHA, 'injected-sha')
+  assert.equal(seen[1].env.TESTPULSE_TOKEN, 'push-token')
+  assert.equal(seen[1].env.GITHUB_TOKEN, undefined)
+})
+
+test('parseInputs rejects leading dashes in changedSince/junit/project, invalid apiUrl, and missing TP_TOKEN', () => {
+  assert.throws(() => parseInputs({ TP_CHANGED_SINCE: '--output=/tmp/x' }), /plain git ref/)
+  assert.throws(() => parseInputs({ TP_JUNIT: '--evil' }), /junit must not start/)
+  assert.throws(() => parseInputs({ TP_API_URL: 'https://tp.example', TP_PROJECT: '--evil', TP_TOKEN: 'tok' }), /project must not start/)
+  assert.throws(() => parseInputs({ TP_API_URL: 'https://not a url', TP_PROJECT: 'p', TP_TOKEN: 'tok' }), /api-url/)
+  assert.throws(() => parseInputs({ TP_API_URL: 'https://tp.example', TP_PROJECT: 'p' }), /token/i)
+  assert.equal(parseInputs({ TP_API_URL: 'https://tp.example', TP_PROJECT: 'p', TP_TOKEN: 'tok' }).apiUrl, 'https://tp.example')
+})
+
+test('upsertComment rejects cross-origin Link rel="next", sets timeout signal, and handles non-array JSON safely', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-link-'))
+  try {
+    const event = path.join(dir, 'event.json')
+    writeFileSync(event, JSON.stringify({ pull_request: { number: 33 } }))
+    const env = {
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_TOKEN: 'super-secret-gh-token',
+      GITHUB_REPOSITORY: 'org/repo',
+      GITHUB_API_URL: 'https://api.github.com'
+    }
+
+    const seen = []
+    const f1 = fakes()
+    const state1 = await main(env, {
+      ...f1.deps,
+      fetch: async (url, opts = {}) => {
+        seen.push({ url, signal: opts.signal, auth: opts.headers?.authorization })
+        if (!opts.method) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ link: '<https://evil.example/steal?page=2>; rel="next"' }),
+            json: async () => [{ id: 1, user: { type: 'User' }, body: 'hi' }]
+          }
+        }
+        return { ok: true, status: 201, json: async () => ({}) }
+      }
+    })
+    assert.equal(state1.exitCode, 0)
+    assert.ok(!seen.some(c => c.url.includes('evil.example')), 'must never follow cross-origin Link header')
+    assert.ok(seen.every(c => c.signal instanceof AbortSignal), 'every fetch call must pass an AbortSignal timeout')
+    assert.ok(f1.lines.some(l => l.startsWith('::warning::') && l.includes('cross-origin')))
+
+    const f2 = fakes()
+    const state2 = await main(env, {
+      ...f2.deps,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({ message: 'unexpected object' })
+      })
+    })
+    assert.equal(state2.exitCode, 0)
+    assert.ok(f2.lines.some(l => l.startsWith('::warning::')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('temp dir cleanup deletes node_modules while preserving sarif-file when uploadSarif is true, and removes all when false', async () => {
+  const createdTmps = []
+  const mkRunner = () => (cmd, args) => {
+    if (cmd === 'npm') {
+      const pIdx = args.indexOf('--prefix')
+      const tmpDir = args[pIdx + 1]
+      createdTmps.push(tmpDir)
+      mkdirSync(path.join(tmpDir, 'node_modules', 'testpulse', 'dist'), { recursive: true })
+      writeFileSync(path.join(tmpDir, 'node_modules', 'testpulse', 'dist', 'index.js'), '')
+      writeFileSync(path.join(tmpDir, 'package.json'), '{}')
+      writeFileSync(path.join(tmpDir, 'package-lock.json'), '{}')
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    const j = args.indexOf('--json-output')
+    if (j >= 0) writeFileSync(args[j + 1], JSON.stringify(report(90, 0)))
+    const s = args.indexOf('--sarif-output')
+    if (s >= 0) writeFileSync(args[s + 1], JSON.stringify({ version: '2.1.0', runs: [] }))
+    return { code: 0, stdout: 'Quality score: 90/100\n', stderr: '' }
+  }
+
+  // Case 1: uploadSarif = true -> sarif-file survives, node_modules and intermediates deleted
+  const s1 = await main({ TP_UPLOAD_SARIF: 'true' }, { run: mkRunner(), out: () => {}, write: () => {} })
+  const tmp1 = createdTmps[0]
+  try {
+    assert.equal(s1.exitCode, 0)
+    assert.ok(s1.outputs['sarif-file'])
+    assert.ok(existsSync(s1.outputs['sarif-file']), 'sarif-file must be preserved for upload-sarif step')
+    assert.ok(!existsSync(path.join(tmp1, 'node_modules')), 'node_modules must be removed')
+    assert.ok(!existsSync(path.join(tmp1, 'result.json')), 'intermediate result.json must be removed')
+    assert.ok(!existsSync(path.join(tmp1, 'package.json')), 'package.json must be removed')
+    assert.ok(!existsSync(path.join(tmp1, 'package-lock.json')), 'package-lock.json must be removed')
+  } finally {
+    if (tmp1) rmSync(tmp1, { recursive: true, force: true })
+  }
+
+  // Case 2: uploadSarif = false -> entire temp dir deleted
+  const s2 = await main({ TP_UPLOAD_SARIF: 'false' }, { run: mkRunner(), out: () => {}, write: () => {} })
+  const tmp2 = createdTmps[1]
+  assert.equal(s2.exitCode, 0)
+  assert.ok(!existsSync(tmp2), 'entire temp dir must be removed when uploadSarif is false')
 })

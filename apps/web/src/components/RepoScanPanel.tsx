@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ensureOk } from '../api.js'
+
+const JSON_HEADERS: Record<string, string> = { 'content-type': 'application/json' }
 
 interface RepoConfig {
   repoUrl: string | null
@@ -21,16 +23,17 @@ export function RepoScanPanel({ project }: { project: string }) {
   const [scanning, setScanning] = useState(false)
   const [scanLog, setScanLog] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
-  const headers: Record<string, string> = { 'content-type': 'application/json' }
-
   // `fillForm` is off after saving: the form already holds what was sent
-  async function loadConfig(fillForm: boolean) {
-    const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { headers })
+  const loadConfig = useCallback(async (fillForm: boolean, signal?: AbortSignal) => {
+    const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { headers: JSON_HEADERS, signal })
     await ensureOk(res)
     const d = await res.json() as RepoConfig
+    if (signal?.aborted) return
     setConfig(d)
+    setLoadError(null)
     if (fillForm) {
       setForm({
         repoUrl: d.repoUrl ?? '',
@@ -41,13 +44,16 @@ export function RepoScanPanel({ project }: { project: string }) {
         junitPath: d.junitPath ?? ''
       })
     }
-  }
+  }, [project])
 
   useEffect(() => {
-    loadConfig(true).catch(e => setError(`Could not load the repo config: ${String(e)}`))
-    // the panel is remounted for each project (keyed in App)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project])
+    const controller = new AbortController()
+    loadConfig(true, controller.signal).catch(e => {
+      if (controller.signal.aborted) return
+      setLoadError(`Could not load the repo config: ${String(e)}`)
+    })
+    return () => controller.abort()
+  }, [loadConfig])
 
   async function saveConfig() {
     setSaving(true); setError(null); setMessage(null)
@@ -61,7 +67,7 @@ export function RepoScanPanel({ project }: { project: string }) {
         junitPath: form.junitPath
       }
       if (form.repoToken) body.repoToken = form.repoToken
-      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { method: 'PATCH', headers, body: JSON.stringify(body) })
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { method: 'PATCH', headers: JSON_HEADERS, body: JSON.stringify(body) })
       await ensureOk(res)
       setMessage('Repo config saved.')
       setForm(prev => ({ ...prev, repoToken: '' }))
@@ -74,7 +80,7 @@ export function RepoScanPanel({ project }: { project: string }) {
     setScanning(true); setScanLog([]); setError(null); setMessage(null)
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(project)}/scan`, {
-        method: 'POST', headers,
+        method: 'POST', headers: JSON_HEADERS,
         body: JSON.stringify({ scanCodebase: true })
       })
       const data = await res.json().catch(() => ({})) as { runId?: string; score?: number; log?: string[]; error?: string }
@@ -127,6 +133,20 @@ export function RepoScanPanel({ project }: { project: string }) {
         {config?.lastScanAt && <span className="muted small">Last scan: {new Date(config.lastScanAt).toLocaleString()}</span>}
       </div>
 
+      {loadError && !config && (
+        <div className="error" style={{ marginTop: 8, display: 'flex', gap: 12, alignItems: 'center' }}>
+          <span>{loadError}</span>
+          <button
+            className="ghost small"
+            onClick={() => {
+              setLoadError(null)
+              void loadConfig(true).catch(e => setLoadError(`Could not load the repo config: ${String(e)}`))
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {error && <div className="error" style={{ marginTop: 8 }}>{error}</div>}
       {message && <div className="muted small" style={{ marginTop: 8 }}>{message}</div>}
 

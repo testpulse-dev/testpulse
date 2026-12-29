@@ -1,7 +1,15 @@
 import { useState } from 'react'
 import { login } from '../auth.js'
 
-export function LoginGate({ onLogin, configured = true }: { onLogin: () => void; configured?: boolean }) {
+export function LoginGate({
+  onLogin,
+  configured = true,
+  networkError = false
+}: {
+  onLogin: () => void
+  configured?: boolean
+  networkError?: boolean
+}) {
   const [pw, setPw] = useState('')
   const [mfaCode, setMfaCode] = useState('')
   const [mfaRequired, setMfaRequired] = useState(false)
@@ -33,7 +41,11 @@ export function LoginGate({ onLogin, configured = true }: { onLogin: () => void;
     <div className="container">
       <div className="panel login-panel">
         <h1>Test<span className="accent">pulse</span></h1>
-        {!configured && <div className="error">This server has no ADMIN_PASSWORD configured, so the API refuses all requests. Set it and restart.</div>}
+        {networkError ? (
+          <div className="error">Could not reach the Testpulse API to check server status. Make sure the server is running and try again.</div>
+        ) : !configured ? (
+          <div className="error">This server has no ADMIN_PASSWORD configured, so the API refuses all requests. Set it and restart.</div>
+        ) : null}
         <p className="muted">Dashboard access requires the admin password{mfaRequired ? ' and your authenticator code' : ''}.</p>
         <form onSubmit={submit}>
           <input

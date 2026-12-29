@@ -16,7 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }     # needed for changed-since
+        with:
+          fetch-depth: 0     # needed for changed-since
+          persist-credentials: false
       - uses: testpulse-dev/testpulse@v0.6.0
         with:
           path: ./e2e
@@ -45,7 +47,7 @@ Pin the action to a full commit SHA if your policy requires it (`uses: testpulse
 | `fail-on-security-gap` | `none` | Fail on security-coverage gaps at or above this level: `critical`, `warning`, or `none` (used with `openapi`) |
 | `junit` | | JUnit XML glob for per-scenario pass/fail |
 | `api-url`, `project`, `token` | | Push the run to your own self-hosted Testpulse server (https only; set all three) |
-| `testpulse-version` | `~0.6.0` | npm version range or dist-tag of the CLI to run |
+| `testpulse-version` | `~0.6.0` | npm version range or dist-tag of the CLI to run (pin an exact version such as `0.6.0` for strict reproducibility) |
 
 ## Outputs
 

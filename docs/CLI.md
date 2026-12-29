@@ -43,7 +43,7 @@ For GitLab CI and Azure DevOps Pipelines templates (HTML report artifacts, exit 
 ### Exit codes
 
 - `0` — no blocking findings (or `--no-exit` passed)
-- `1` — critical findings (new findings when a baseline is active) or a configured gate (`--min-coverage`, `--min-score`, `--fail-on`) did not pass
+- `1` — critical findings (new findings when a baseline is active) or a configured subcommand gate (`security-coverage --min-coverage`, `judge --min-score`, `--fail-on`) did not pass
 - `2` — invalid arguments, runtime failure, or failed HTTP upload (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`)
 
 Uploads carrying an authentication token require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`); set `TESTPULSE_ALLOW_INSECURE_HTTP=1` only on a trusted private network.
@@ -116,7 +116,7 @@ Reads `security`, `responses` and input constraints from the spec, classifies ev
 ```bash
 # Anthropic (default)
 export ANTHROPIC_API_KEY=...
-npx testpulse judge ./e2e --changed-since origin/main [--max-files 10] [--min-score 3] [--format json]
+npx testpulse judge ./e2e --changed-since origin/main [--max-files 10] [--min-score 3] [--no-cache] [--format json]
 
 # OpenAI-compatible (OpenAI, Gemini OpenAI-compat, local Ollama)
 export TESTPULSE_JUDGE_PROVIDER=openai
@@ -130,7 +130,7 @@ npx testpulse judge-eval labels.json ./e2e        # agreement with your own huma
 
 Reviews each test against the behaviour its name promises (score 1–5, missing cases, a suggested test for weak ones),
 using the static findings and locally imported modules as context. Test code is sent **only when you run `judge`**,
-with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation; LLM responses are strictly validated against the evaluation schema. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`).
+with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation; LLM responses are strictly validated against the evaluation schema. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`); pass `--no-cache` to bypass the cache. `--min-score <1-5>` applies to `judge` only (the GitHub Action exposes a 0–100 `min-score` input for overall quality score).
 
 ### Testing AI apps and auditing MCP servers
 

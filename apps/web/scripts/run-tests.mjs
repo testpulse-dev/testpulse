@@ -29,7 +29,7 @@ function emit(relFile) {
 
 try {
   writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ type: 'module' }))
-  for (const f of ['src/auth.ts', 'src/format.ts']) emit(f)
+  for (const f of ['src/auth.ts', 'src/format.ts', 'src/api.ts', 'src/components/gap-export.ts']) emit(f)
   const testDir = path.join(root, 'test')
   const testFiles = readdirSync(testDir)
     .filter(f => f.endsWith('.test.ts'))

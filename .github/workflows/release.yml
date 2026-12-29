@@ -30,17 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24 # trusted publishing needs npm 11.5.1+; Node 22 ships npm 10
           registry-url: https://registry.npmjs.org
           cache: pnpm
-      - name: Version input must match the package
+      - name: Version input must match the package (master only)
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          [ "${GITHUB_REF}" = "refs/heads/master" ] || { echo "::error::releases may only be published from refs/heads/master (got ${GITHUB_REF})"; exit 1; }
           pkg=$(node -p "require('./packages/cli/package.json').version")
           [ "$pkg" = "$INPUT_VERSION" ] || { echo "::error::package.json is $pkg, input is $INPUT_VERSION"; exit 1; }
           git ls-remote --exit-code --tags origin "refs/tags/v$pkg" >/dev/null 2>&1 || echo "::warning::tag v$pkg does not exist yet"

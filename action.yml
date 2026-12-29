@@ -1,5 +1,5 @@
 name: 'Testpulse'
-description: 'Find tests that verify nothing and missing API security tests. Static analysis for Playwright, Karate and Cucumber.'
+description: 'Find tests that verify nothing and missing API security tests. Static analysis for Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured, and Selenium.'
 author: 'testpulse-dev'
 branding:
   icon: 'activity'
@@ -59,7 +59,7 @@ inputs:
     required: false
     default: ''
   testpulse-version:
-    description: 'npm version range or dist-tag of the testpulse CLI to run'
+    description: 'npm version range or dist-tag of the testpulse CLI to run (pin an exact version such as 0.6.0 for strict reproducibility)'
     required: false
     default: '~0.6.0'
 

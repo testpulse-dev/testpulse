@@ -12,7 +12,8 @@ export function LandingView({
           Do they <span className="accent">actually test</span>?
         </h1>
         <p className="hero-sub">
-          Testpulse is a static analyser + coverage agent for Playwright, Karate, and Cucumber suites.
+          Testpulse is a static analyser + coverage agent for Playwright, Cypress, Vitest/Jest API, Karate,
+          Cucumber (JS/TS + Java), Selenium (Java, early), and REST Assured (Java, <code>security-coverage</code>).
           It catches silent assertion-less scenarios, flags flaky patterns, maps your tests against your OpenAPI spec,
           and uses Claude to suggest the tests you&apos;re missing. No runtime instrumentation, no CI changes.
         </p>
@@ -25,10 +26,11 @@ export function LandingView({
       <div className="feature-grid">
         <div className="panel feature">
           <div className="feature-icon">✓</div>
-          <h3>20+ static rules, 3 frameworks</h3>
+          <h3>56 static rules, 7 frameworks</h3>
           <p className="muted small">
-            no-assertion, explicit-sleep, hardcoded-auth-token, unchecked-http-call, repeated-setup, duplicate-scenario,
-            data-variation-duplicate, and more. Playwright, Karate, and Cucumber (JS/TS + Java) supported out of the box.
+            no-assertion, no-hard-wait, hardcoded-secret, status-only-success, karate-unchecked-http-call,
+            karate-duplicate-scenario, karate-data-variation-duplicate, and more. Playwright, Cypress, Vitest/Jest API,
+            Karate, Cucumber (JS/TS + Java), Selenium (Java), and REST Assured (Java) supported.
           </p>
         </div>
         <div className="panel feature">
@@ -61,19 +63,21 @@ npx testpulse ./tests
 
 # push results to your dashboard (with coverage + gap-analysis)
 npx testpulse ./tests \\
-    --push http://your-testpulse-api \\
-    --project my-project
+    --push https://your-testpulse-api \\
+    --project my-project \\
+    --token "$TESTPULSE_TOKEN"
 
 # upload your OpenAPI once per project
 npx testpulse ingest-openapi openapi.yaml \\
-    --push http://your-testpulse-api \\
-    --project my-project`}</pre>
+    --push https://your-testpulse-api \\
+    --project my-project \\
+    --token "$TESTPULSE_TOKEN"`}</pre>
       </div>
 
       <div className="panel how">
         <h2>How the pipeline works</h2>
         <ol>
-          <li><strong>Static analysis</strong> — the CLI walks <code>.spec.ts</code> / <code>.feature</code> / <code>.java</code> files, applies framework-specific rules, emits an issue list.</li>
+          <li><strong>Static analysis</strong> — the CLI walks <code>.spec.ts</code> / <code>.cy.ts</code> / <code>.test.ts</code> / <code>.feature</code> / <code>.java</code> files, applies framework-specific rules, emits an issue list.</li>
           <li><strong>Endpoint extraction</strong> — for Karate, it traces transitively through <code>call helpers.X.Y</code> references and <code>call read(&apos;classpath:...&apos;)</code> up to depth 4 to find which HTTP operations each scenario ultimately hits.</li>
           <li><strong>Coverage matching</strong> — extracted endpoints are matched against your OpenAPI targets by verb + suffix (so <code>/api/bookings</code> in the spec matches <code>/booking-service/api/bookings</code> at runtime).</li>
           <li><strong>Gap suggestions</strong> — for every target with weak coverage, Claude Haiku receives the endpoint metadata and the list of existing scenarios, returns structured missing-test suggestions via tool-use.</li>

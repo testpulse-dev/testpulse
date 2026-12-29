@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Testpulse — do your green tests check anything?</title>
-<meta name="description" content="Static analysis for Playwright, Karate and Cucumber suites. Finds tests that pass but verify nothing, and the security behaviours your tests never exercise. Runs locally: npx testpulse.">
+<meta name="description" content="Static analysis for Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured and Selenium suites. Finds tests that pass but verify nothing, and the security behaviours your tests never exercise. Runs locally: npx testpulse.">
 <meta property="og:title" content="Testpulse — do your green tests check anything?">
 <meta property="og:description" content="Finds tests that pass but verify nothing, and maps your tests against your OpenAPI spec for 401/403/BOLA/input-validation gaps.">
 <meta property="og:type" content="website">
@@ -40,7 +40,7 @@
     <div class="eyebrow">Test quality &amp; security-coverage analyser (v0.6)</div>
     <h1 class="hero-title">Your tests are green.<br>Do they <span class="accent">check anything</span>?</h1>
     <p class="hero-sub">
-      Testpulse is static analysis for Playwright, Karate, Cucumber and Selenium suites. It finds tests that pass but verify nothing,
+      Testpulse is static analysis for Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured and Selenium suites. It finds tests that pass but verify nothing,
       and maps your tests against your OpenAPI spec for 401, 403, BOLA/IDOR and input-validation gaps.
       It runs locally on your machine or inside your AI coding agent via MCP.
     </p>
@@ -103,7 +103,7 @@ Security coverage: 45% (5/11 applicable checks)
         <ul>
           <li>hardcoded secrets, disabled TLS, production URLs, real-looking PII</li>
           <li>missing 401, 403, BOLA/IDOR and input-validation tests per endpoint</li>
-          <li>works for Karate and Playwright API tests</li>
+          <li>works for Karate, Playwright API, Cypress, Vitest/Jest API and REST Assured tests</li>
           <li>SARIF output for GitHub code scanning</li>
         </ul>
       </div>
@@ -218,7 +218,9 @@ npx testpulse security-coverage ./tests \
       <h2>In CI &amp; SARIF code scanning</h2>
 <pre class="command"><span class="dim"># .github/workflows/quality.yml</span>
 - uses: actions/checkout@v4
-  with: { fetch-depth: 0 }
+  with:
+    fetch-depth: 0
+    persist-credentials: false
 - uses: testpulse-dev/testpulse@v0.6.0
   with:
     path: ./e2e
