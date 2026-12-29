@@ -8,7 +8,7 @@ import { securityCoverageToSarif } from '../reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from '../security/coverage.js'
 import { scaffoldSecurityTests, type ScaffoldFramework } from '../security/scaffold.js'
 import { oneLine } from '../utils/text.js'
-import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot, writeReportFile } from './shared.js'
+import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot, validateGitRef, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse security-coverage <tests-path> --openapi <spec.yaml|json> [options]
 
@@ -137,14 +137,30 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   let targets = await parseOpenApiFile(specFile)
   const totalOperations = targets.length
   if (baseRef) {
-    const baseTargets = readOpenApiAtRef(specFile, baseRef, baseFlag)
+    validateGitRef(baseRef, baseFlag)
+    let baseTargets: Awaited<ReturnType<typeof readOpenApiAtRef>>
+    try {
+      baseTargets = await readOpenApiAtRef(specFile, baseRef)
+    } catch (err) {
+      console.error(`${baseFlag} failed: ${err instanceof Error ? err.message : String(err)}`)
+      process.exit(2)
+    }
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
   const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, endpointsOnly: true })
+  const parseErrors = outcome.results
+    .filter((r): r is typeof r & { parseError: string } => Boolean(r.parseError))
+    .map(r => ({
+      file: path.relative(rootDir, r.file).replace(/\\/g, '/') || path.basename(r.file),
+      error: r.parseError
+    }))
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
   if (scaffoldChoice) {
+    for (const pe of parseErrors) {
+      console.error(`testpulse warning: failed to parse ${pe.file}: ${oneLine(pe.error)}`)
+    }
     const detectedFramework: ScaffoldFramework = scaffoldChoice === 'auto'
       ? (outcome.results.some(r => r.file.endsWith('.feature')) && !outcome.results.some(r => /\.[jt]sx?$/.test(r.file)) ? 'karate' : 'playwright')
       : scaffoldChoice
@@ -159,9 +175,17 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   }
 
   const diffMeta = baseRef ? { baseRef, changedOperations: targets.length, totalOperations } : undefined
-  const enrichedReport = diffMeta
-    ? { ...report, diff: diffMeta }
-    : report
+  const enrichedReport = {
+    ...report,
+    ...(diffMeta ? { diff: diffMeta } : {}),
+    ...(parseErrors.length > 0 ? { parseErrors } : {})
+  }
+
+  if (parseErrors.length > 0 && format !== 'json') {
+    for (const pe of parseErrors) {
+      console.error(`testpulse warning: failed to parse ${pe.file}: ${oneLine(pe.error)}`)
+    }
+  }
 
   if (format === 'json') {
     const text = JSON.stringify(enrichedReport, null, 2)
@@ -224,6 +248,12 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
       ? report.gaps.some(g => g.severity !== 'info')
       : false
   const belowMin = minCoverage !== undefined && report.coveragePct < minCoverage
+  const allParseFailed = parseErrors.length > 0 && outcome.results.every(r => Boolean(r.parseError))
+  const gateWithParseErrors = parseErrors.length > 0 && (minCoverage !== undefined || failOn !== undefined)
   // exitCode, not exit(): exiting at once cuts off output still queued for a pipe
-  if (blocking || belowMin) process.exitCode = 1
+  if (allParseFailed || gateWithParseErrors) {
+    process.exitCode = 2
+  } else if (blocking || belowMin) {
+    process.exitCode = 1
+  }
 }

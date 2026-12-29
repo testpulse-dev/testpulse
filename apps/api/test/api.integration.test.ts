@@ -239,6 +239,150 @@ test('brute force: 5 failures lock the address, even for the right password', { 
   } finally { loginLimiter.reset() }
 })
 
+test('non-empty scenarioResults and endpoints exercise health, flaky, slowest, branches, coverage, and docs guards on Postgres', { skip }, async () => {
+  // Upload OpenAPI coverage targets for slugB
+  const targetsRes = await call('POST', `/api/projects/${slugB}/coverage-targets`, {
+    token: tokenB,
+    body: {
+      source: 'openapi',
+      targets: [
+        { verb: 'GET', path: '/orders', domain: 'orders', summary: 'List orders' },
+        { verb: 'POST', path: '/orders', domain: 'orders', summary: 'Create order' },
+        { verb: 'DELETE', path: '/orders/:id', domain: 'orders', summary: 'Delete order' }
+      ]
+    }
+  })
+  assert.equal(targetsRes.status, 201)
+  assert.equal(targetsRes.body.inserted, 3)
+
+  // Ingest 3 runs across 2 branches with realistic scenarioResults (pass -> fail -> pass) and endpoints
+  const run1 = await call('POST', '/api/runs', {
+    token: tokenB,
+    body: {
+      projectSlug: slugB,
+      branch: 'main',
+      commitSha: 'aaaa111',
+      score: 90,
+      filesScanned: 2,
+      issues: [],
+      endpoints: [
+        { verb: 'GET', path: '/api/v1/orders', scenarioName: 'lists orders' },
+        { verb: 'POST', path: '/api/v1/orders', scenarioName: 'creates order' }
+      ],
+      scenarioResults: [
+        { suite: 'orders', classname: 'OrdersSpec', name: 'lists orders', status: 'pass', durationMs: 120 },
+        { suite: 'orders', classname: 'OrdersSpec', name: 'creates order', status: 'pass', durationMs: 350 }
+      ]
+    }
+  })
+  assert.equal(run1.status, 201)
+  await new Promise(r => setTimeout(r, 5))
+
+  const run2 = await call('POST', '/api/runs', {
+    token: tokenB,
+    body: {
+      projectSlug: slugB,
+      branch: 'main',
+      commitSha: 'bbbb222',
+      score: 85,
+      filesScanned: 2,
+      issues: [{ file: 'orders.spec.ts', line: 12, rule: 'karate-explicit-sleep', severity: 'warning', message: 'sleep', scenarioName: 'creates order' }],
+      endpoints: [
+        { verb: 'GET', path: '/api/v1/orders', scenarioName: 'lists orders' }
+      ],
+      scenarioResults: [
+        { suite: 'orders', classname: 'OrdersSpec', name: 'lists orders', status: 'pass', durationMs: 180 },
+        { suite: 'orders', classname: 'OrdersSpec', name: 'creates order', status: 'fail', durationMs: 900, failureMessage: 'timeout waiting for order' }
+      ]
+    }
+  })
+  assert.equal(run2.status, 201)
+  await new Promise(r => setTimeout(r, 5))
+
+  const run3 = await call('POST', '/api/runs', {
+    token: tokenB,
+    body: {
+      projectSlug: slugB,
+      branch: 'feat/payments',
+      commitSha: 'cccc333',
+      score: 92,
+      filesScanned: 2,
+      issues: [],
+      endpoints: [
+        { verb: 'GET', path: '/api/v1/orders', scenarioName: 'lists orders' },
+        { verb: 'POST', path: '/api/v1/orders', scenarioName: 'creates order' }
+      ],
+      scenarioResults: [
+        { suite: 'orders', classname: 'OrdersSpec', name: 'lists orders', status: 'pass', durationMs: 150 },
+        { suite: 'orders', classname: 'OrdersSpec', name: 'creates order', status: 'pass', durationMs: 420 }
+      ]
+    }
+  })
+  assert.equal(run3.status, 201)
+
+  // /health exercises coverage + flaky + regression SQL CTEs on non-empty tables
+  const health = await call('GET', `/api/projects/${slugB}/health`, { token: tokenB })
+  assert.equal(health.status, 200)
+  assert.equal(typeof health.body.score, 'number')
+  assert.equal(health.body.basedOn.totalScenariosTracked, 2)
+  assert.equal(health.body.basedOn.coverageTargets, 3)
+
+  // /flaky exercises LAG() window query + history hydration + retry hint join on non-empty tables
+  const flaky = await call('GET', `/api/projects/${slugB}/flaky`, { token: tokenB })
+  assert.equal(flaky.status, 200)
+  assert.equal(flaky.body.totalScenariosTracked, 2)
+  assert.equal(flaky.body.flaky.length, 1)
+  assert.equal(flaky.body.flaky[0].name, 'creates order')
+  assert.equal(flaky.body.flaky[0].flipCount, 2)
+  assert.equal(flaky.body.flaky[0].passes, 2)
+  assert.equal(flaky.body.flaky[0].fails, 1)
+  assert.deepEqual(flaky.body.flaky[0].staticHints, ['karate-explicit-sleep'])
+
+  // /slowest exercises PERCENTILE_DISC(0.95) on non-empty scenario_runs
+  const slowest = await call('GET', `/api/projects/${slugB}/slowest`, { token: tokenB })
+  assert.equal(slowest.status, 200)
+  assert.equal(slowest.body.slowest.length, 2)
+  assert.equal(slowest.body.slowest[0].name, 'creates order')
+  assert.ok(slowest.body.slowest[0].p95Ms >= 420)
+  assert.ok(slowest.body.slowest[0].avgMs > slowest.body.slowest[1].avgMs)
+
+  // /branches exercises branch aggregation on non-empty runs
+  const branches = await call('GET', `/api/projects/${slugB}/branches`, { token: tokenB })
+  assert.equal(branches.status, 200)
+  assert.deepEqual(
+    branches.body.branches.map((b: { branch: string; runCount: number }) => ({ branch: b.branch, runCount: b.runCount })).sort((a: { branch: string }, b: { branch: string }) => a.branch.localeCompare(b.branch)),
+    [{ branch: 'feat/payments', runCount: 1 }, { branch: 'main', runCount: 2 }]
+  )
+
+  // /coverage and /coverage-history exercise path-matching and history diffing on non-empty tables
+  const coverage = await call('GET', `/api/projects/${slugB}/coverage`, { token: tokenB })
+  assert.equal(coverage.status, 200)
+  assert.equal(coverage.body.stats.totalTargets, 3)
+  assert.equal(coverage.body.stats.coveredCount, 2)
+  assert.equal(coverage.body.stats.uncoveredCount, 1)
+
+  const history = await call('GET', `/api/projects/${slugB}/coverage-history`, { token: tokenB })
+  assert.equal(history.status, 200)
+  assert.equal(history.body.history.length, 3)
+  assert.equal(history.body.targetCount, 3)
+
+  // Admin-managed docs cannot be overwritten by a project token on real Postgres
+  const adminDoc = await call('POST', `/api/projects/${slugB}/docs`, {
+    token: adminToken,
+    body: { filename: 'policy.md', contentText: 'admin policy', chunks: [{ index: 0, heading: null, text: 'admin policy' }], source: 'manual' }
+  })
+  assert.equal(adminDoc.status, 201)
+  const tokenOverwrite = await call('POST', `/api/projects/${slugB}/docs`, {
+    token: tokenB,
+    body: { filename: 'policy.md', contentText: 'hijacked', chunks: [{ index: 0, heading: null, text: 'hijacked' }], source: 'upload' }
+  })
+  assert.equal(tokenOverwrite.status, 403)
+  assert.equal((await call('POST', `/api/projects/${slugB}/docs`, {
+    token: tokenB,
+    body: { filename: '[codebase-rules]\u200b', contentText: 'x', chunks: [], source: 'upload' }
+  })).status, 403)
+})
+
 test('a large push is stored completely', { skip }, async () => {
   const issues = Array.from({ length: 9000 }, (_, i) => ({ file: 'a.spec.ts', line: i + 1, rule: 'no-assertion', severity: 'info', message: 'm' }))
   const pushed = await call('POST', '/api/runs', { token: tokenA, body: { projectSlug: slugA, score: 10, filesScanned: 1, issues } })

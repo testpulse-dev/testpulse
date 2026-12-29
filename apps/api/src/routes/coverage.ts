@@ -35,9 +35,9 @@ export async function coverageRoutes(app: FastifyInstance) {
     const limit = intParam(q.limit, 200, 1, 500)
     const offset = intParam(q.offset, 0, 0, 1_000_000)
 
-    const result = await getCoverageHistory(project.id)
+    const result = await getCoverageHistory(project.id, limit, offset)
     return {
-      history: result.history.slice(offset, offset + limit),
+      history: result.history,
       targetCount: result.targetCount
     }
   })

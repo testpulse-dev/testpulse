@@ -19,6 +19,7 @@ export interface LexOptions {
   hashComments?: boolean
   tripleQuotes?: boolean
   regexLiterals?: boolean
+  templateLiterals?: boolean
 }
 
 function canStartRegex(text: string, slashIdx: number): boolean {
@@ -36,10 +37,59 @@ function canStartRegex(text: string, slashIdx: number): boolean {
 }
 
 /**
- * If `text[idx]` begins a string literal (or triple-quoted / JS regex literal when enabled),
+ * Advance past a JS/TS template literal starting at `startIdx` (`\``), tracking nested `${ ... }`
+ * interpolations, nested template literals, and inner `{ ... }` blocks via an explicit stack.
+ */
+export function advanceTemplateLiteral(text: string, startIdx: number): number {
+  const stack: Array<'tpl' | { braces: number }> = ['tpl']
+  let i = startIdx + 1
+  while (i < text.length && stack.length > 0) {
+    const top = stack[stack.length - 1]
+    const ch = text[i]
+    if (top === 'tpl') {
+      if (ch === '\\' && i + 1 < text.length) { i += 2; continue }
+      if (ch === '`') { stack.pop(); i++; continue }
+      if (ch === '$' && text[i + 1] === '{') { stack.push({ braces: 1 }); i += 2; continue }
+      i++
+    } else {
+      if (ch === '`') { stack.push('tpl'); i++; continue }
+      if (ch === '/' && text[i + 1] === '/') {
+        i += 2
+        while (i < text.length && text[i] !== '\n') i++
+        continue
+      }
+      if (ch === '/' && text[i + 1] === '*') {
+        i += 2
+        while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++
+        if (i < text.length) i += 2
+        continue
+      }
+      if (ch === "'" || ch === '"' || ch === '/') {
+        const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: true, templateLiterals: true })
+        if (litEnd !== null) { i = litEnd; continue }
+      }
+      if (ch === '{') { top.braces++; i++; continue }
+      if (ch === '}') {
+        top.braces--
+        if (top.braces === 0) stack.pop()
+        i++
+        continue
+      }
+      i++
+    }
+  }
+  return i
+}
+
+/**
+ * If `text[idx]` begins a string literal (or triple-quoted / JS template / JS regex literal when enabled),
  * return the exclusive end index after that literal; otherwise return `null`.
  */
-export function advanceLiteral(text: string, idx: number, opts: Pick<LexOptions, 'tripleQuotes' | 'regexLiterals'> = {}): number | null {
+export function advanceLiteral(
+  text: string,
+  idx: number,
+  opts: Pick<LexOptions, 'tripleQuotes' | 'regexLiterals' | 'templateLiterals'> = {}
+): number | null {
   const ch = text[idx]
   if (opts.tripleQuotes && (ch === '"' || ch === "'") && text.startsWith(ch.repeat(3), idx)) {
     const delim = ch.repeat(3)
@@ -52,13 +102,25 @@ export function advanceLiteral(text: string, idx: number, opts: Pick<LexOptions,
     return text.length
   }
 
-  if (ch === "'" || ch === '"' || ch === '`') {
-    const quote = ch
-    const allowNewline = quote === '`'
+  if (ch === '`') {
+    if (opts.templateLiterals) return advanceTemplateLiteral(text, idx)
+    if (opts.templateLiterals === false) return null
     let i = idx + 1
     while (i < text.length) {
       const c = text[i]
-      if (!allowNewline && c === '\n') return i
+      if (c === '\\' && i + 1 < text.length) { i += 2; continue }
+      i++
+      if (c === '`') return i
+    }
+    return text.length
+  }
+
+  if (ch === "'" || ch === '"') {
+    const quote = ch
+    let i = idx + 1
+    while (i < text.length) {
+      const c = text[i]
+      if (c === '\n') return i
       if (c === '\\' && i + 1 < text.length) { i += 2; continue }
       i++
       if (c === quote) return i
@@ -120,18 +182,19 @@ export function extractKarateStatus(stepText: string): number | null {
  * Strip language-appropriate comments while preserving string, triple-quoted, and regex literals intact.
  * Defaults to JS/TS/Java (`slashComments: true`, `hashComments: false`, plus safe line-start `# ` stripping).
  */
-export function stripCommentsForClassification(text: string, opts: Pick<LexOptions, 'slashComments' | 'hashComments'> = {}): string {
+export function stripCommentsForClassification(text: string, opts: LexOptions = {}): string {
   const slashComments = opts.slashComments ?? true
   const hashComments = opts.hashComments ?? false
-  const tripleQuotes = hashComments && !slashComments
-  const regexLiterals = slashComments
+  const tripleQuotes = opts.tripleQuotes ?? (hashComments && !slashComments)
+  const regexLiterals = opts.regexLiterals ?? slashComments
+  const templateLiterals = opts.templateLiterals ?? (slashComments && regexLiterals)
   let out = ''
   let i = 0
   let atLineStart = true
   let prevWasSpace = true
 
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes, regexLiterals })
+    const litEnd = advanceLiteral(text, i, { tripleQuotes, regexLiterals, templateLiterals })
     if (litEnd !== null) {
       out += text.slice(i, litEnd)
       atLineStart = litEnd > i && text[litEnd - 1] === '\n'
@@ -223,7 +286,7 @@ const KARATE_ACTIVE_BG_RE = /^\s*(?:\*\s*)?(?:headers?|configure\s+headers|call(
 /** Shared by Karate and Playwright: turn an observed expected status + hints into test kinds. */
 export function classifyOutcome(
   o: { status: number | null; scenarioName: string; contextText: string; backgroundText?: string },
-  opts?: Pick<LexOptions, 'slashComments' | 'hashComments'>
+  opts?: LexOptions
 ): TestKind[] {
   const { status, scenarioName, contextText, backgroundText = '' } = o
   const cleanContext = stripCommentsForClassification(contextText, opts)

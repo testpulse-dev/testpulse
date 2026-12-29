@@ -25,7 +25,7 @@ const PLAYWRIGHT_WAITS = /^waitFor(?!Timeout\b)/
 const NAMED_ASSERTERS = new Set(['toPass'])
 
 /** Receivers that are Playwright/JS built-ins: a test using only these has nowhere to hide an assertion. */
-const BUILTIN_ROOTS = new Set(['page', 'request', 'context', 'browser', 'test', 'expect', 'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'])
+const BUILTIN_ROOTS = new Set(['page', 'request', 'context', 'browser', 'test', 'expect', 'fetch', 'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'])
 
 /** True when the body calls into project code (page objects, helpers) that could assert on its own. */
 function callsProjectCode(body: TSESTree.Node): boolean {

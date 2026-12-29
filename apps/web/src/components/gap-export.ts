@@ -30,6 +30,22 @@ function escapeMdInline(value: string): string {
     .replace(/`/g, '&#96;')
 }
 
+/** Wraps single-line text in a CommonMark code span using a fence strictly longer than any internal backtick run. */
+export function mdCodeSpan(value: string): string {
+  const text = singleLine(value)
+  let maxRun = 0
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  const fence = '`'.repeat(maxRun + 1)
+  const needsPad =
+    text.startsWith('`') ||
+    text.endsWith('`') ||
+    ((text.startsWith(' ') || text.endsWith(' ')) && text.trim().length > 0)
+  const padded = needsPad ? ` ${text} ` : text
+  return `${fence}${padded}${fence}`
+}
+
 function codeFenceFor(lines: string[]): string {
   let maxRun = 2
   for (const line of lines) {
@@ -53,7 +69,7 @@ export function formatSuggestionsAsMarkdown(
   }
 
   const lines: string[] = []
-  lines.push(`# Testpulse — gap analysis for \`${escapeMdInline(projectSlug)}\``)
+  lines.push(`# Testpulse — gap analysis for ${mdCodeSpan(projectSlug)}`)
   lines.push('')
   lines.push(`Generated on ${new Date().toISOString().slice(0, 10)}. ${suggestions.length} suggested missing tests across ${byEndpoint.size} endpoints.`)
   lines.push('')
@@ -71,9 +87,9 @@ export function formatSuggestionsAsMarkdown(
 
   for (const [endpoint, items] of byEndpoint) {
     const first = items[0]
-    lines.push(`## \`${escapeMdInline(endpoint)}\``)
+    lines.push(`## ${mdCodeSpan(endpoint)}`)
     if (first.targetSummary) lines.push(`_${escapeMdInline(first.targetSummary)}_`)
-    if (first.targetDomain) lines.push(`Domain: \`${escapeMdInline(first.targetDomain)}\``)
+    if (first.targetDomain) lines.push(`Domain: ${mdCodeSpan(first.targetDomain)}`)
     lines.push('')
 
     for (const s of items) {

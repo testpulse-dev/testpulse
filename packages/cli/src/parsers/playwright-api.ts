@@ -22,6 +22,63 @@ import {
 const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head'])
 const REQUEST_NAMES = /^(request|api|apiContext|apiRequest|apiClient|client)$/i
 const SET_CONTAIN_MATCHERS = new Set(['toContain', 'toContainEqual'])
+const PAYLOAD_PROP_RE = /^(?:body|data|json|payload)$/i
+const STATUS_PROP_RE = /^(?:status|statusCode)$/i
+
+/** True when `value` is a valid integer HTTP status code in 100..599. */
+export function isValidHttpStatus(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
+}
+
+function memberPropName(node: TSESTree.MemberExpression): string | null {
+  if (!node.computed && node.property.type === 'Identifier') return node.property.name
+  if (node.computed && node.property.type === 'Literal' && typeof node.property.value === 'string') {
+    return node.property.value
+  }
+  return null
+}
+
+/**
+ * True when an AST expression targets a response payload rather than the HTTP response object itself
+ * (e.g. `res.body`, `res.data?.user`, `await res.json()`, `res.payload`, or bare `body`/`data`/`payload`).
+ */
+export function isPayloadSubject(raw: TSESTree.Node | undefined): boolean {
+  if (!raw) return false
+  let obj: TSESTree.Node = unwrapTs(raw)
+  for (let i = 0; i < 15; i++) {
+    if (obj.type === 'Identifier') return PAYLOAD_PROP_RE.test(obj.name)
+    if (obj.type === 'MemberExpression') {
+      const p = memberPropName(obj)
+      if (p && PAYLOAD_PROP_RE.test(p)) return true
+      obj = unwrapTs(obj.object)
+      continue
+    }
+    if (obj.type === 'CallExpression') {
+      obj = unwrapTs(obj.callee)
+      continue
+    }
+    break
+  }
+  return false
+}
+
+/**
+ * True when an AST expression accesses a response payload field named `status` / `statusCode`
+ * (e.g. `res.body.status`, `res.data?.status`, `res.body['status']`, `(await res.json()).status`, `body.status`),
+ * walking only the receiver spine so call arguments like `request.post(url, { data: ... }).status()` are unaffected.
+ */
+export function isBodyStatusNode(raw: TSESTree.Node | undefined): boolean {
+  if (!raw) return false
+  let cur = unwrapTs(raw)
+  if (cur.type === 'CallExpression' && cur.callee.type === 'MemberExpression') {
+    cur = unwrapTs(cur.callee)
+  }
+  if (cur.type !== 'MemberExpression') return false
+  const prop = memberPropName(cur)
+  if (!prop || !STATUS_PROP_RE.test(prop)) return false
+
+  return isPayloadSubject(cur.object)
+}
 
 function getMethodOption(arg: TSESTree.Node | undefined): string {
   const u = arg ? unwrapTs(arg) : undefined
@@ -111,21 +168,22 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
 
       for (const call of calls) {
         let status: number | null = null
+        const boundVar = call.boundVar
         for (const a of asserts) {
           if (a.negated) continue // `.not.toBe(401)` / `.not.toContain(...)` says what the status is NOT
           const subjectText = sliceRange(source, a.subject)
-          const arg = a.args[0]
-          const inVarWindow = call.boundVar !== null && tracker.isAssertionInWindow(call.boundVar, a.node)
+          const arg = a.args[0] ? unwrapTs(a.args[0]) : undefined
+          const boundVarName = boundVar !== null && tracker.isAssertionInWindow(boundVar, a.node) ? boundVar.varName : null
 
           if (SET_CONTAIN_MATCHERS.has(a.matcher)) {
             const argText = sliceRange(source, arg)
             const argTied = Boolean(
               arg && (
                 containsNode(arg, call.node) ||
-                (inVarWindow && referencesIdentifier(arg, call.boundVar!.varName))
+                (boundVarName !== null && referencesIdentifier(arg, boundVarName))
               )
             )
-            if (argTied && /status/i.test(argText)) {
+            if (argTied && !isBodyStatusNode(arg) && /status/i.test(argText)) {
               const nums = numericArrayLiteral(a.subject)
               const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
               if (rep !== null) { status = rep; break }
@@ -134,18 +192,31 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
 
           const tied =
             containsNode(a.subject, call.node) ||
-            (inVarWindow && referencesIdentifier(a.subject, call.boundVar!.varName))
+            (boundVarName !== null && referencesIdentifier(a.subject, boundVarName))
           if (!tied) continue
-          if (STATUS_MATCHERS.has(a.matcher) && /status/i.test(subjectText) && arg?.type === 'Literal' && typeof arg.value === 'number') {
+          if (
+            STATUS_MATCHERS.has(a.matcher) &&
+            !isBodyStatusNode(a.subject) &&
+            /status/i.test(subjectText) &&
+            arg?.type === 'Literal' &&
+            isValidHttpStatus(arg.value)
+          ) {
             status = arg.value
             break
           }
-          if (a.matcher === 'toBeOneOf' && /status/i.test(subjectText)) {
+          if (a.matcher === 'toBeOneOf' && !isBodyStatusNode(a.subject) && /status/i.test(subjectText)) {
             const nums = numericArrayLiteral(arg)
             const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
             if (rep !== null) { status = rep; break }
           }
-          if (a.matcher === 'toBeOK' || (/\.ok\s*\(\s*\)/.test(subjectText) && a.matcher === 'toBeTruthy')) status = status ?? 200
+          if (
+            a.matcher === 'toBeOK' ||
+            (/\.ok\s*\(\s*\)/.test(subjectText) &&
+              (a.matcher === 'toBeTruthy' ||
+                (STATUS_MATCHERS.has(a.matcher) && arg?.type === 'Literal' && arg.value === true)))
+          ) {
+            status = status ?? 200
+          }
         }
 
         const kinds = classifyOutcome({ status, scenarioName: testName, contextText: `${call.optionsText}\n${testSource}` })

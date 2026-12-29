@@ -41,7 +41,7 @@ export function BranchCompare({ project }: { project: string }) {
   }, [open, project])
 
   useEffect(() => {
-    if (!open || !project || !base || !compare || base === compare) { setReport(null); return }
+    if (!open || !project || !base || !compare || base === compare) { setReport(null); setLoading(false); return }
     let cancelled = false
     setLoading(true)
     setError(null)

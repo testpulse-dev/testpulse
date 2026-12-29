@@ -33,16 +33,18 @@ function isStatusSubject(raw: TSESTree.Node | undefined): boolean {
   return false
 }
 
-function numericLiteral(node: TSESTree.Node | undefined): number | null {
-  if (!node) return null
+function numericLiteral(raw: TSESTree.Node | undefined): number | null {
+  if (!raw) return null
+  const node = unwrapTs(raw)
   if (node.type === 'Literal' && typeof node.value === 'number' && Number.isFinite(node.value)) {
     return node.value
   }
   return null
 }
 
-function extractStatusArray(node: TSESTree.Node | undefined): number[] | null {
-  if (!node) return null
+function extractStatusArray(raw: TSESTree.Node | undefined): number[] | null {
+  if (!raw) return null
+  const node = unwrapTs(raw)
   let arr: TSESTree.ArrayExpression | null = null
   if (node.type === 'ArrayExpression') {
     arr = node
@@ -50,16 +52,17 @@ function extractStatusArray(node: TSESTree.Node | undefined): number[] | null {
     node.type === 'NewExpression' &&
     node.callee.type === 'Identifier' &&
     node.callee.name === 'Set' &&
-    node.arguments[0]?.type === 'ArrayExpression'
+    node.arguments[0]
   ) {
-    arr = node.arguments[0]
+    const firstArg = unwrapTs(node.arguments[0] as TSESTree.Node)
+    if (firstArg.type === 'ArrayExpression') arr = firstArg
   }
   if (!arr) return null
 
   const nums: number[] = []
   for (const el of arr.elements) {
     if (!el) continue
-    const n = numericLiteral(el)
+    const n = numericLiteral(el as TSESTree.Node)
     if (n === null) return null
     nums.push(n)
   }
@@ -74,15 +77,22 @@ function hasMixedStatusCodes(codes: number[]): boolean {
 
 function isItsStatusChain(node: TSESTree.Node): boolean {
   let cur: TSESTree.Node = node
-  for (let i = 0; i < 12; i++) {
+  let foundStatusIts = false
+  for (let i = 0; i < 20; i++) {
     if (
       cur.type === 'CallExpression' &&
       cur.callee.type === 'MemberExpression' &&
       cur.callee.property.type === 'Identifier' &&
       cur.callee.property.name === 'its'
     ) {
-      const arg0 = cur.arguments[0]
-      return arg0?.type === 'Literal' && (arg0.value === 'status' || arg0.value === 'statusCode')
+      if (foundStatusIts) return false
+      const arg0 = cur.arguments[0] ? unwrapTs(cur.arguments[0] as TSESTree.Node) : undefined
+      if (arg0?.type === 'Literal' && (arg0.value === 'status' || arg0.value === 'statusCode')) {
+        foundStatusIts = true
+        cur = cur.callee.object as TSESTree.Node
+        continue
+      }
+      return false
     }
     if (cur.type === 'CallExpression' && cur.callee.type === 'MemberExpression') {
       cur = cur.callee.object as TSESTree.Node
@@ -94,7 +104,7 @@ function isItsStatusChain(node: TSESTree.Node): boolean {
     }
     break
   }
-  return false
+  return foundStatusIts
 }
 
 function checkBroadRangeExpr(expr: TSESTree.Node): string | null {

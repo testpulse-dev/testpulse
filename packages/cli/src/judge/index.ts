@@ -60,7 +60,7 @@ async function sourceInside(root: string, candidate: string): Promise<string | n
   }
 }
 
-async function resolveLocalImports(source: string, filePath: string, rootDir: string): Promise<Array<{ rel: string; text: string }>> {
+export async function resolveLocalImports(source: string, filePath: string, rootDir: string): Promise<Array<{ rel: string; text: string }>> {
   const dir = path.dirname(filePath)
   const root = await realpath(rootDir)
   const found: Array<{ rel: string; text: string }> = []
@@ -74,6 +74,8 @@ async function resolveLocalImports(source: string, filePath: string, rootDir: st
       const file = await sourceInside(root, candidate)
       if (!file) continue
       try {
+        const st = await stat(file)
+        if (!st.isFile() || st.size > MAX_FILE_BYTES) continue
         // redact before cutting: a truncated credential may no longer look like one
         found.push({ rel: path.relative(dir, candidate), text: redactSecrets(await readFile(file, 'utf-8')).slice(0, IMPORT_CHARS) })
         break

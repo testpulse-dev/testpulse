@@ -41,7 +41,7 @@ export interface KarateFeature {
 
 const IGNORED_TAG = '@ignore'
 
-const KARATE_DSL_SIGNAL = /(^|\n)\s*\*\s+(def|set|call|match|configure|print|table)\s+|\b(url|path|method|request|status|responseStatus)\s+['"\d]|classpath:|\bkarate\.\w+\s*\(|#\(\w+\)/
+const KARATE_DSL_SIGNAL = /(?:^|\r?\n)[ \t]*\*[ \t]+(?:def|set|call(?:once)?|match|configure|print|table)[ \t]+|\b(?:url|path|method|request|status|responseStatus)[ \t]+['"\d]|classpath:|\bkarate\.\w+\s*\(|#\(\w+\)/
 
 export function detectGherkinFlavour(source: string): 'karate' | 'cucumber' {
   return KARATE_DSL_SIGNAL.test(source) ? 'karate' : 'cucumber'
@@ -149,8 +149,6 @@ export function parseKarate(source: string, filePath: string, ctx?: KarateProjec
     scenarioIssues.push(...karateDuplicateScenario(scenario, filePath, ctx, isHelper))
     scenarioIssues.push(...karateDataVariationDuplicate(scenario, filePath, ctx, isHelper))
     scenarioIssues.push(...karateHardcodedAuthToken(scenario))
-    scenarioIssues.push(...karateHardcodedUuid(scenario))
-    scenarioIssues.push(...karateStatusOnlySuccess(scenario, filePath))
 
     if (!isHelper) {
       scenarioIssues.push(...karateGenericScenarioName(scenario))
@@ -158,6 +156,8 @@ export function parseKarate(source: string, filePath: string, ctx?: KarateProjec
     }
 
     if (flavour === 'karate') {
+      scenarioIssues.push(...karateHardcodedUuid(scenario))
+      scenarioIssues.push(...karateStatusOnlySuccess(scenario, filePath))
       scenarioIssues.push(...karateExplicitSleep(scenario))
       scenarioIssues.push(...karatePrintInTest(scenario))
       scenarioIssues.push(...karateEndpointCoverageOverlap(scenario, filePath, ctx))

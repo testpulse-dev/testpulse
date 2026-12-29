@@ -1,24 +1,24 @@
 import type { Issue } from '../types.js'
 import type { KarateScenario } from '../parsers/karate.js'
 import { ASSERTION_TOKENS, type KarateProjectContext } from '../parsers/karate-project.js'
+import { isKarateValidatingCall } from './karate-no-assertion.js'
 
 const METHOD_STEP = /^method\s+(get|post|put|delete|patch|head|options)\b/i
-const VALIDATING_CALL = /\bcall\b.*\b\w*(validate|assert|check|verify|ensure)\w*/i
 const RETRY_UNTIL = /\bretry\s+until\b/
 
 function stepAssertsFor(step: { text: string }, filePath: string, ctx?: KarateProjectContext): boolean {
   if (ASSERTION_TOKENS.test(step.text)) return true
-  if (VALIDATING_CALL.test(step.text)) return true
+  if (isKarateValidatingCall(step.text)) return true
   if (!ctx) return false
 
-  const classpathRe = /call\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
+  const classpathRe = /\bcall(?:once)?\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
   let m: RegExpExecArray | null
   while ((m = classpathRe.exec(step.text)) !== null) {
     const resolved = ctx.resolveClasspath(filePath, m[1])
     if (resolved && ctx.isFeatureAsserting(resolved)) return true
   }
 
-  const helperRe = /\bcall\s+([a-zA-Z_$][\w.$]*)/g
+  const helperRe = /\bcall(?:once)?\s+([a-zA-Z_$][\w.$]*)/g
   while ((m = helperRe.exec(step.text)) !== null) {
     if (!m[1].includes('.')) continue
     const resolved = ctx.resolveHelperCall(filePath, m[1])

@@ -39,19 +39,57 @@ try {
   console.log(`\n${packed.name}@${packed.version}: ${files.length} files, ${(packed.size / 1024).toFixed(1)} kB packed\n`)
   for (const must of ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/analyzer.js'])
     check(files.includes(must), `tarball contains ${must}`)
+  const packedSet = new Set(files)
+  const rootTypes = []
   for (const [subpath, target] of Object.entries(src.exports ?? {})) {
-    const entry = typeof target === 'string' ? target : target?.default
-    if (typeof entry === 'string') {
-      const normalized = entry.replace(/^\.\//, '')
-      check(files.includes(normalized), `exports[${subpath}] target ${normalized} is packed`)
+    if (subpath === './package.json') {
+      const entry = typeof target === 'string' ? target : target?.default
+      check(typeof entry === 'string' && packedSet.has(entry.replace(/^\.\//, '')), `exports[${subpath}] target is packed`)
+      continue
     }
-    if (target && typeof target === 'object' && typeof target.types === 'string') {
-      const typesTarget = target.types.replace(/^\.\//, '')
-      check(files.includes(typesTarget), `exports[${subpath}].types target ${typesTarget} is packed`)
+    const entry = typeof target === 'string' ? target : target?.default
+    const typesTarget = target && typeof target === 'object' ? target.types : undefined
+    check(typeof entry === 'string' && packedSet.has(entry.replace(/^\.\//, '')), `exports[${subpath}].default target ${entry} is packed`)
+    check(typeof typesTarget === 'string' && packedSet.has(typesTarget.replace(/^\.\//, '')), `exports[${subpath}].types target ${typesTarget} is packed`)
+    if (typeof typesTarget === 'string') rootTypes.push(typesTarget.replace(/^\.\//, ''))
+  }
+  const stray = files.filter(f => /\.map$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)|(^|\/)playground-engine\.js$/.test(f))
+  check(stray.length === 0, `no maps, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)
+
+  // Trace exact transitive .d.ts closure from exports.*.types and assert ZERO stray .d.ts and ZERO dangling type imports
+  const dtsImportRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"](\.[^'"]+)['"]|import\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g
+  const reachableDts = new Set()
+  const danglingDts = []
+  const queue = [...new Set(rootTypes)]
+  while (queue.length > 0) {
+    const rel = queue.shift()
+    if (reachableDts.has(rel)) continue
+    reachableDts.add(rel)
+    if (!packedSet.has(rel)) {
+      danglingDts.push(`${rel} (missing from tarball)`)
+      continue
+    }
+    const content = readFileSync(path.join(pkgDir, rel), 'utf-8')
+    for (const m of content.matchAll(dtsImportRe)) {
+      const spec = m[1] ?? m[2]
+      const targetDts = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec)).replace(/\.js$/, '.d.ts')
+      if (!packedSet.has(targetDts)) {
+        danglingDts.push(`${rel} -> ${spec} (expected ${targetDts})`)
+      } else if (!reachableDts.has(targetDts)) {
+        queue.push(targetDts)
+      }
     }
   }
-  const stray = files.filter(f => /\.map$|\.d\.ts$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)/.test(f))
-  check(stray.length === 0, `no maps, declarations, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)
+  const packedDts = files.filter(f => f.endsWith('.d.ts'))
+  const strayDts = packedDts.filter(f => !reachableDts.has(f))
+  check(
+    packedDts.length > 0 && strayDts.length === 0,
+    `only exact transitive exported .d.ts closure is packed (${packedDts.length} files)${strayDts.length ? '; stray: ' + strayDts.join(', ') : ''}`
+  )
+  check(
+    danglingDts.length === 0,
+    `no dangling relative imports inside packed .d.ts files${danglingDts.length ? ': ' + danglingDts.join(', ') : ''}`
+  )
   check(packed.size < 200 * 1024, `packed size ${(packed.size / 1024).toFixed(0)} kB is under 200 kB`)
 
   const manifest = JSON.parse(sh('tar', ['-xOzf', path.join(tmp, packed.filename), 'package/package.json']))

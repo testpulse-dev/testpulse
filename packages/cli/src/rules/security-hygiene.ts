@@ -15,11 +15,66 @@ function mask(value: string): string {
   return `${value.slice(0, 4)}… (${value.length} chars)`
 }
 
-const KARATE_STEP = /^\*\s+(print|url|def|set|call|callonce|match|path|header|headers|param|params|request|configure|text|json|xml|form|multipart|method|status|assert|eval|karate)\b/i
+const KARATE_STEP = /^\*\s+(print|url|def|set|call|callonce|match|path|header|headers|param|params|request|configure|text|json|xml|form|multipart|method|status|assert|eval|karate|cookie|cookies|string|yaml|csv|bytes|table|copy|remove|replace|retry|soap)\b/i
 /** Comment / license-header lines. A leading `*` is a comment body unless it is a Karate step. */
-function isCommentLine(trimmed: string): boolean {
+export function isCommentLine(trimmed: string): boolean {
   if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('#')) return true
   return trimmed.startsWith('*') && !KARATE_STEP.test(trimmed)
+}
+
+/**
+ * Strip `/* ... *\/` block comments from a single line while tracking multi-line comment state.
+ * Quotes (`'`, `"`, `` ` ``) are respected on-line so string literals like `'https://a/*b'` do not
+ * open a block comment, and `//` outside strings/URLs stops scanning for `/*` on the remainder of the line.
+ */
+export function stripBlockCommentsFromLine(line: string, inBlockComment: boolean): { code: string; inBlockComment: boolean } {
+  let out = ''
+  let inBlock = inBlockComment
+  let quote: "'" | '"' | '`' | null = null
+  let i = 0
+
+  while (i < line.length) {
+    if (inBlock) {
+      const end = line.indexOf('*/', i)
+      if (end === -1) return { code: out, inBlockComment: true }
+      inBlock = false
+      out += ' '
+      i = end + 2
+      continue
+    }
+    const ch = line[i]
+    if (quote !== null) {
+      out += ch
+      if (ch === '\\' && i + 1 < line.length) {
+        out += line[i + 1]
+        i += 2
+        continue
+      }
+      if (ch === quote) quote = null
+      i++
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      out += ch
+      i++
+      continue
+    }
+    if (ch === '/' && line[i + 1] === '/' && (i === 0 || (line[i - 1] !== ':' && line[i - 1] !== '\\'))) {
+      out += line.slice(i)
+      break
+    }
+    if (ch === '/' && line[i + 1] === '*') {
+      inBlock = true
+      out += ' '
+      i += 2
+      continue
+    }
+    out += ch
+    i++
+  }
+
+  return { code: out, inBlockComment: inBlock }
 }
 
 // ── hardcoded-secret ────────────────────────────────────────────────────────
@@ -32,15 +87,42 @@ const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
 // the key may be quoted (JSON) and the declaration typed (`const password: string = '…'`)
 const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b["']?\s{0,5}(?::\s{0,5}string\s{0,5})?[:=]\s*(['"])([^'"\s]{8,})\2/i
 /** `Basic <base64 of user:password>` */
-const BASIC_CREDENTIAL = /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})/
+const BASIC_CREDENTIAL = /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})(?![A-Za-z0-9+/=])/g
 /** Obvious stand-ins: a value that says it is fake, or a trivial sequence, is not a leaked credential. */
 const FAKE_WORD = /fake|dummy|mock|sample|example|placeholder|invalid|not[-_ ]?real|testing|\btest/i
 const TRIVIAL_VALUE = /^(?:0?1234567890?|0123456789|(\d)\1+|abcdefgh\w*|qwerty\w*|asdf\w*)$/i
-const PLACEHOLDER_PARTS = new Set(['password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'key', 'hash', 'hashed', 'unused', 'used', 'none', 'null', 'empty', 'old', 'new', 'fake', 'dummy', 'foo', 'bar', 'baz', 'qux', 'your', 'my', 'some', 'any', 'value', 'string', 'example'])
+const PLACEHOLDER_PARTS = new Set([
+  'password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'key', 'hash', 'hashed',
+  'unused', 'used', 'none', 'null', 'empty', 'old', 'new', 'fake', 'dummy',
+  'foo', 'bar', 'baz', 'qux', 'your', 'my', 'some', 'any', 'value', 'string',
+  'example', 'demo', 'changeme', 'placeholder', 'sample', 'mock'
+])
+const PLACEHOLDER_PAIR_IDENTITIES = new Set(['demo', 'test', 'user', 'admin', 'root', 'guest', 'example', 'sample', 'foo', 'bar'])
 function isPlaceholderValue(value: string): boolean {
   return FAKE_WORD.test(value) || TRIVIAL_VALUE.test(value) || value.split(/[-_ .]/).some(part => PLACEHOLDER_PARTS.has(part.toLowerCase()))
 }
 const PLACEHOLDER = /^(\$\{|#\(|<|\{\{|process\.env|changeme|password|secret|example|xxx|\*{3,}|test|dummy|placeholder)/i
+
+/** True when a credential literal (raw token, API key, Bearer token, or `Basic <base64>`) is an obvious test placeholder. */
+export function isPlaceholderCredential(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed) return true
+  const basicMatch = /^Basic\s+([A-Za-z0-9+/]+={0,2})$/i.exec(trimmed)
+  if (basicMatch) {
+    const decoded = decodeBase64Utf8(basicMatch[1])
+    const colon = decoded.indexOf(':')
+    if (colon >= 0) {
+      const user = decoded.slice(0, colon)
+      const pass = decoded.slice(colon + 1)
+      if (FAKE_WORD.test(decoded) || PLACEHOLDER.test(pass) || isPlaceholderValue(pass)) return true
+      if (user.toLowerCase() === pass.toLowerCase() && PLACEHOLDER_PAIR_IDENTITIES.has(user.toLowerCase())) return true
+      return false
+    }
+    return FAKE_WORD.test(decoded) || PLACEHOLDER.test(basicMatch[1]) || isPlaceholderValue(basicMatch[1])
+  }
+  const raw = trimmed.replace(/^Bearer\s+/i, '')
+  return PLACEHOLDER.test(raw) || isPlaceholderValue(raw)
+}
 
 function shannon(s: string): number {
   const freq = new Map<string, number>()
@@ -87,7 +169,15 @@ function decodeBase64Utf8(b64: string): string {
   return bytes.map(b => String.fromCharCode(b)).join('')
 }
 
+/** True when a Base64 token after `Basic` decodes to a printable, non-placeholder `user:password` pair. */
+export function isBasicAuthCredential(b64: string): boolean {
+  if (!/^[A-Za-z0-9+/]{12,}={0,2}$/.test(b64) || b64.length % 4 === 1) return false
+  const decoded = decodeBase64Utf8(b64)
+  return /^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !isPlaceholderCredential(`Basic ${b64}`)
+}
+
 export const hardcodedSecret: LineRule = (line, lineNo) => {
+  if (isCommentLine(line.trim())) return []
   for (const { name, re } of SECRET_PATTERNS) {
     const m = re.exec(line)
     if (m) {
@@ -106,11 +196,9 @@ export const hardcodedSecret: LineRule = (line, lineNo) => {
       }]
     }
   }
-  const basic = BASIC_CREDENTIAL.exec(line)
-  if (basic) {
-    const decoded = decodeBase64Utf8(basic[1])
-    // only a printable `user:password` pair counts; other base64 after the word "Basic" is not a credential
-    if (/^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !FAKE_WORD.test(decoded) && !isPlaceholderValue(decoded.slice(decoded.indexOf(':') + 1))) {
+  for (const basic of line.matchAll(BASIC_CREDENTIAL)) {
+    // only a printable non-placeholder `user:password` pair counts; prose/other base64 after "Basic" is not a credential
+    if (isBasicAuthCredential(basic[1])) {
       return [{
         rule: 'hardcoded-secret',
         severity: 'critical',
@@ -151,6 +239,7 @@ const TLS_OFF = [
 ]
 
 export const tlsVerificationDisabled: LineRule = (line, lineNo) => {
+  if (isCommentLine(line.trim())) return []
   if (!TLS_OFF.some(re => re.test(line))) return []
   return [{
     rule: 'tls-verification-disabled',
@@ -164,19 +253,41 @@ export const tlsVerificationDisabled: LineRule = (line, lineNo) => {
 
 // ── production-target ───────────────────────────────────────────────────────
 
+const URL_IN_LINE = /\b(?:https?|wss?):\/\/[^\s'"`<>()[\]{},;$]+/gi
+
+function hostMatchesProductionDomain(host: string, rawDomain: string): boolean {
+  const domain = rawDomain.trim().toLowerCase().replace(/\.+$/, '')
+  if (!domain) return false
+  if (domain.startsWith('*.')) {
+    const suffix = domain.slice(2)
+    return suffix.length > 0 && host.endsWith(`.${suffix}`)
+  }
+  return host === domain
+}
+
 export const productionTarget: LineRule = (line, lineNo, opts) => {
   const domains = opts.productionDomains ?? []
-  for (const d of domains) {
-    const escaped = d.replace(/^\*\./, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    if (new RegExp(`(^|[^A-Za-z0-9-])${escaped}([^A-Za-z0-9-]|$)`, 'i').test(line)) {
-      return [{
-        rule: 'production-target',
-        severity: 'critical',
-        message: `Test references production domain "${d}" — it may mutate real data`,
-        line: lineNo,
-        category: 'security-hygiene',
-        suggestion: 'Point tests at a dedicated test/staging environment via config'
-      }]
+  if (domains.length === 0 || isCommentLine(line.trim())) return []
+  for (const m of line.matchAll(URL_IN_LINE)) {
+    const raw = m[0].replace(/:+$/, '')
+    let host: string
+    try {
+      host = new URL(raw).hostname.toLowerCase().replace(/\.+$/, '')
+    } catch {
+      continue
+    }
+    if (!host) continue
+    for (const d of domains) {
+      if (hostMatchesProductionDomain(host, d)) {
+        return [{
+          rule: 'production-target',
+          severity: 'critical',
+          message: `Test references production domain "${d}" — it may mutate real data`,
+          line: lineNo,
+          category: 'security-hygiene',
+          suggestion: 'Point tests at a dedicated test/staging environment via config'
+        }]
+      }
     }
   }
   return []
@@ -230,6 +341,7 @@ const CARD_PREFIX = /^(4|5[1-5]|2[2-7]|3[47]|6011|65|35)/
 const KNOWN_TEST_CARDS = new Set(['4242424242424242', '4111111111111111', '5555555555554444', '378282246310005', '6011111111111117'])
 
 export const realLookingPii: LineRule = (line, lineNo) => {
+  if (isCommentLine(line.trim())) return []
   const hits: string[] = []
 
   for (const m of line.matchAll(CARD_RE)) {
@@ -262,14 +374,159 @@ export const realLookingPii: LineRule = (line, lineNo) => {
 
 // ── secret-in-test-output ───────────────────────────────────────────────────
 
-const OUTPUT_CALL = /\b(console\.(log|info|debug|warn)|print|System\.out\.println|testInfo\.attach|karate\.log)\b/
-const SENSITIVE_WORD = /\b(token|authorization|bearer|password|secret|api[_-]?key|cookie)\b/i
+const OUTPUT_CALL_OPEN = /\b(?:console\.(?:log|info|debug|warn)|print|System\.out\.println|testInfo\.attach|karate\.log)\s*\(/
+const KARATE_PRINT_PREFIX = /^\*\s+print\b/i
+const SENSITIVE_WORD = /\b(?:token|authorization|bearer|password|passwd|secret|api(?:\s*|[_-])key|cookie)\b/i
+const SENSITIVE_LABEL = /^\s*(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]?\s*$/i
+const SENSITIVE_PREFIX_LABEL = /\b(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]\s*$/i
+const DIAGNOSTIC_PREFIX = /\b(?:invalid|missing|expired|wrong|bad|no|empty|unknown|absent|unexpected|failed|rejected|revoked)\s+(?:[\w-]+\s+){0,2}(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\b/i
+const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:Count|Length|Len|Size|Exists|Present|Valid|Required|Header|Error|Status|Code)$/
+const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|header|error|status|code)$/i
+const NON_DYNAMIC_KEYWORDS = /\b(?:true|false|null|undefined|await|typeof|void|new)\b/g
+
+function extractOutputArgs(line: string, trimmed: string): string | null {
+  if (KARATE_PRINT_PREFIX.test(trimmed)) {
+    return trimmed.replace(KARATE_PRINT_PREFIX, '').trim()
+  }
+  const m = OUTPUT_CALL_OPEN.exec(line)
+  if (!m) return null
+  const start = m.index + m[0].length
+  let depth = 1
+  let quote: string | null = null
+  let i = start
+  while (i < line.length && depth > 0) {
+    const ch = line[i]
+    if (quote) {
+      if (ch === '\\') { i += 2; continue }
+      if (ch === quote) quote = null
+      i++
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      i++
+      continue
+    }
+    if (ch === '(') depth++
+    else if (ch === ')') {
+      depth--
+      if (depth === 0) return line.slice(start, i)
+    }
+    i++
+  }
+  return line.slice(start)
+}
+
+function analyzeOutputArgs(args: string): { nonLiteral: string; literals: string[]; hasInterpolation: boolean } {
+  let nonLiteral = ''
+  const literals: string[] = []
+  let hasInterpolation = false
+  let prevNonWs = ''
+  let i = 0
+
+  while (i < args.length) {
+    const ch = args[i]
+    if (ch === "'" || ch === '"') {
+      const q = ch
+      const inBracket = prevNonWs === '['
+      i++
+      let content = ''
+      while (i < args.length && args[i] !== q) {
+        if (args[i] === '\\' && i + 1 < args.length) {
+          content += args[i + 1]
+          i += 2
+          continue
+        }
+        content += args[i]
+        i++
+      }
+      if (i < args.length && args[i] === q) i++
+      if (inBracket) {
+        nonLiteral += ` ${content} `
+      } else {
+        literals.push(content)
+        for (const interp of content.matchAll(/#\(([^)]{1,120})\)/g)) {
+          hasInterpolation = true
+          nonLiteral += ` ${interp[1]} `
+        }
+      }
+      prevNonWs = q
+      continue
+    }
+    if (ch === '`') {
+      i++
+      let chunk = ''
+      while (i < args.length && args[i] !== '`') {
+        if (args[i] === '\\' && i + 1 < args.length) {
+          chunk += args[i + 1]
+          i += 2
+          continue
+        }
+        if (args[i] === '$' && args[i + 1] === '{') {
+          if (chunk) { literals.push(chunk); chunk = '' }
+          hasInterpolation = true
+          i += 2
+          let brace = 1
+          let expr = ''
+          while (i < args.length && brace > 0) {
+            if (args[i] === '{') brace++
+            else if (args[i] === '}') {
+              brace--
+              if (brace === 0) { i++; break }
+            }
+            expr += args[i]
+            i++
+          }
+          nonLiteral += ` ${expr} `
+          continue
+        }
+        chunk += args[i]
+        i++
+      }
+      if (chunk) literals.push(chunk)
+      if (i < args.length && args[i] === '`') i++
+      prevNonWs = '`'
+      continue
+    }
+    nonLiteral += ch
+    if (!/\s/.test(ch)) prevNonWs = ch
+    i++
+  }
+
+  return { nonLiteral, literals, hasInterpolation }
+}
+
+function isNonSecretIdentifier(ident: string): boolean {
+  return NON_SECRET_IDENT_CASE.test(ident) || NON_SECRET_IDENT_SNAKE.test(ident)
+}
+
+function hasSensitiveIdentifier(expr: string): boolean {
+  for (const m of expr.matchAll(/[A-Za-z_$][\w$-]*/g)) {
+    const ident = m[0]
+    if (isNonSecretIdentifier(ident)) continue
+    if (SENSITIVE_WORD.test(ident)) return true
+    const splitWords = ident.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ')
+    if (SENSITIVE_WORD.test(splitWords)) return true
+  }
+  return false
+}
+
+function isSensitiveLiteralLabel(lit: string): boolean {
+  if (DIAGNOSTIC_PREFIX.test(lit)) return false
+  return SENSITIVE_LABEL.test(lit) || SENSITIVE_PREFIX_LABEL.test(lit)
+}
 
 export const secretInTestOutput: LineRule = (line, lineNo) => {
   const trimmed = line.trim()
   if (isCommentLine(trimmed)) return []
-  if (!OUTPUT_CALL.test(line) && !/^\s*\*\s+print\b/.test(line)) return []
-  if (!SENSITIVE_WORD.test(line)) return []
+  const args = extractOutputArgs(line, trimmed)
+  if (args === null) return []
+  const { nonLiteral, literals, hasInterpolation } = analyzeOutputArgs(args)
+  const hasDynamicExpr = hasInterpolation || /[A-Za-z_$][\w$]*/.test(nonLiteral.replace(NON_DYNAMIC_KEYWORDS, ' '))
+  if (!hasDynamicExpr) return []
+  if (!hasSensitiveIdentifier(nonLiteral) && !literals.some(isSensitiveLiteralLabel)) {
+    return []
+  }
   return [{
     rule: 'secret-in-test-output',
     severity: 'warning',
@@ -319,9 +576,20 @@ const LINE_RULES: LineRule[] = [
 export function scanSecurityHygiene(source: string, opts: HygieneOptions = {}): Issue[] {
   const issues: Issue[] = []
   const lines = source.split(/\r?\n/)
+  let inBlockComment = false
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].length > 2000) continue // minified / generated blobs
-    for (const rule of LINE_RULES) issues.push(...rule(lines[i], i + 1, opts))
+    const raw = lines[i]
+    if (raw.length > 2000) continue // minified / generated blobs
+    const rawTrimmed = raw.trim()
+    if (!inBlockComment && (rawTrimmed.startsWith('//') || rawTrimmed.startsWith('#') || (rawTrimmed.startsWith('*') && !KARATE_STEP.test(rawTrimmed)))) {
+      continue
+    }
+    const stripped = stripBlockCommentsFromLine(raw, inBlockComment)
+    inBlockComment = stripped.inBlockComment
+    const code = stripped.code
+    const codeTrimmed = code.trim()
+    if (codeTrimmed.length === 0 || isCommentLine(codeTrimmed)) continue
+    for (const rule of LINE_RULES) issues.push(...rule(code, i + 1, opts))
   }
   return issues
 }

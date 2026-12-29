@@ -13,6 +13,7 @@ import { statusOnlySuccess } from '../rules/status-only-success.js'
 import { happyPathOnly } from '../rules/happy-path-only.js'
 import { broadStatusAssertion } from '../rules/broad-status-assertion.js'
 import { extractReceiverTypes, extractTestCases, getTestCallback, type PlaywrightTestCase } from './playwright-model.js'
+import { isBodyStatusNode, isPayloadSubject, isValidHttpStatus } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
 import type { TsProjectIndex } from './ts-project.js'
 import {
@@ -42,7 +43,7 @@ function getStatusFromObjectExpr(obj: TSESTree.ObjectExpression): number | null 
   const direct = getPropertyNode(obj, 'status') ?? getPropertyNode(obj, 'statusCode')
   if (direct) {
     const u = unwrapTs(direct)
-    if (u.type === 'Literal' && typeof u.value === 'number' && u.value >= 100 && u.value <= 599) {
+    if (u.type === 'Literal' && isValidHttpStatus(u.value)) {
       return u.value
     }
   }
@@ -628,7 +629,7 @@ function extractEndpointsFromTestBody(
 
         if (SET_CONTAIN_MATCHERS.has(a.matcher)) {
           const argText = sliceRange(source, arg0)
-          if (isTied(arg0, a.node) && /status/i.test(argText)) {
+          if (isTied(arg0, a.node) && !isBodyStatusNode(arg0) && /status/i.test(argText)) {
             const nums = numericArrayLiteral(a.subject)
             const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
             if (rep !== null) { status = rep; break }
@@ -637,16 +638,22 @@ function extractEndpointsFromTestBody(
 
         if (!isTied(a.subject, a.node)) continue
 
-        if (STATUS_MATCHERS.has(a.matcher) && /status/i.test(subjectText) && arg0?.type === 'Literal' && typeof arg0.value === 'number') {
+        if (
+          STATUS_MATCHERS.has(a.matcher) &&
+          !isBodyStatusNode(a.subject) &&
+          /status/i.test(subjectText) &&
+          arg0?.type === 'Literal' &&
+          isValidHttpStatus(arg0.value)
+        ) {
           status = arg0.value
           break
         }
-        if (a.matcher === 'toBeOneOf' && /status/i.test(subjectText)) {
+        if (a.matcher === 'toBeOneOf' && !isBodyStatusNode(a.subject) && /status/i.test(subjectText)) {
           const nums = numericArrayLiteral(arg0)
           const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
           if (rep !== null) { status = rep; break }
         }
-        if (OBJECT_MATCHERS.has(a.matcher) && arg0?.type === 'ObjectExpression') {
+        if (OBJECT_MATCHERS.has(a.matcher) && !isPayloadSubject(a.subject) && arg0?.type === 'ObjectExpression') {
           const nestedStatus = getStatusFromObjectExpr(arg0)
           if (nestedStatus !== null) {
             status = nestedStatus
@@ -759,12 +766,18 @@ function augmentTestCaseForVitest(
         tc.hasSuccessStatusAssertion = true
       }
 
-      if (STATUS_MATCHERS.has(matcher) && /status/i.test(subjectText) && arg0?.type === 'Literal' && typeof arg0.value === 'number') {
+      if (
+        STATUS_MATCHERS.has(matcher) &&
+        !isBodyStatusNode(chain.subject) &&
+        /status/i.test(subjectText) &&
+        arg0?.type === 'Literal' &&
+        isValidHttpStatus(arg0.value)
+      ) {
         if (arg0.value >= 200 && arg0.value < 300) tc.hasSuccessStatusAssertion = true
         if (arg0.value >= 400 && arg0.value < 600) tc.hasErrorStatusAssertion = true
       }
 
-      if (OBJECT_MATCHERS.has(matcher) && arg0?.type === 'ObjectExpression') {
+      if (OBJECT_MATCHERS.has(matcher) && !isPayloadSubject(chain.subject) && arg0?.type === 'ObjectExpression') {
         const s = getStatusFromObjectExpr(arg0)
         if (s !== null) {
           if (s >= 200 && s < 300) tc.hasSuccessStatusAssertion = true

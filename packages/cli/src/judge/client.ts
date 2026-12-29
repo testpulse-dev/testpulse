@@ -1,4 +1,5 @@
-import { assertSafeUploadUrl, readBoundedText } from '../pusher.js'
+import { assertSafeUploadUrl } from '../pusher.js'
+import { readBoundedText } from '../utils/http.js'
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { buildSystemPrompt, TOOL } from './prompt.js'

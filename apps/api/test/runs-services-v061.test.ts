@@ -26,7 +26,7 @@ import {
   buildFlakyCountQuery,
   scoreHealthComponents
 } from '../src/services/health.js'
-import { coverageTargetsSchema } from '../src/services/coverage.js'
+import { coverageTargetsSchema, buildCoverageHistoryRunIdsQuery } from '../src/services/coverage.js'
 import {
   digestDays,
   resolveDigestWebhook,
@@ -34,8 +34,9 @@ import {
   buildDigestFlakyTopQuery,
   buildDigestSlowestTopQuery
 } from '../src/services/digest.js'
-import { docsSchema, buildDocValues, docsRoutes } from '../src/routes/docs.js'
-import { ignoresRoutes } from '../src/routes/ignores.js'
+import { docsSchema, buildDocValues, buildListDocsQuery, buildUpsertDocQuery, docsRoutes } from '../src/routes/docs.js'
+import { buildListIgnoresQuery, ignoresRoutes } from '../src/routes/ignores.js'
+import { buildListGapSuggestionsQuery } from '../src/routes/gaps.js'
 import { intakeSchema } from '../src/routes/runs.js'
 import { analyticsRoutes } from '../src/routes/analytics.js'
 import { sessions } from '../src/session.js'
@@ -509,15 +510,25 @@ test('P1 AppSec #2: project token permissions, private /api/admin/mfa/status, an
     assert.equal((await routeApp.inject({ method: 'DELETE', url: '/api/projects/demo/ignores/abc123' })).statusCode, 403)
     assert.equal((await routeApp.inject({ method: 'DELETE', url: '/api/projects/demo/docs/00000000-0000-0000-0000-000000000000' })).statusCode, 403)
 
-    // Reserved codebase extraction docs rejected for tokens
+    // Reserved codebase extraction docs rejected for tokens (including invisible Unicode chars and repo-scan source)
     for (const reserved of [
       { ...docPayload, filename: '[codebase-rules]', source: 'upload' },
       { ...docPayload, filename: ' [CODEBASE-RULES] ', source: 'upload' },
+      { ...docPayload, filename: '[codebase-rules]\u200b', source: 'upload' },
+      { ...docPayload, filename: '\ufeff[code\u200cbase-rules]\u0007', source: 'upload' },
       { ...docPayload, filename: 'rules.md', source: 'codebase-scan-extract' },
-      { ...docPayload, filename: 'rules.md', source: ' CODEBASE-SCAN-EXTRACT ' }
+      { ...docPayload, filename: 'rules.md', source: ' CODEBASE-SCAN-EXTRACT ' },
+      { ...docPayload, filename: 'rules.md', source: 'codebase-scan-extract\u200b' },
+      { ...docPayload, filename: 'notes.md', source: 'repo-scan' },
+      { ...docPayload, filename: 'notes.md', source: 'repo\u200b-scan' },
+      { ...docPayload, filename: 'notes.md', source: 'admin' },
+      { ...docPayload, filename: 'notes.md', source: ' ADMIN ' },
+      { ...docPayload, filename: 'notes.md', source: 'admin\u200b' },
+      { ...docPayload, filename: 'notes.md', source: 'manual' },
+      { ...docPayload, filename: 'notes.md', source: ' MANUAL ' }
     ]) {
       const res = await routeApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload: reserved })
-      assert.equal(res.statusCode, 403)
+      assert.equal(res.statusCode, 403, `expected 403 for ${JSON.stringify(reserved.filename)} / ${JSON.stringify(reserved.source)}`)
       assert.deepEqual(res.json(), { error: 'This document is reserved for admin codebase extraction' })
     }
 
@@ -559,6 +570,152 @@ test('all split route plugins register every DEMO_ALLOWED_GET_ROUTES and write e
     for (const [method, url] of requiredRoutes) {
       assert.equal(app.hasRoute({ method, url }), true, `missing ${method} ${url}`)
     }
+  } finally {
+    await app.close()
+  }
+})
+
+test('POST /docs prevents project tokens from overwriting admin-managed documents while allowing admins and non-admin docs', async () => {
+  const payload = {
+    filename: 'spec.md',
+    contentText: 'updated text',
+    chunks: [{ index: 0, heading: null, text: 'updated text' }],
+    source: 'upload'
+  }
+
+  for (const existingSource of ['codebase-scan-extract', 'repo-scan', 'admin', 'manual']) {
+    let upsertCalls = 0
+    const tokenApp = Fastify()
+    tokenApp.addHook('onRequest', async req => { req.auth = { kind: 'token', slug: 'demo' } })
+    await tokenApp.register(docsRoutes, {
+      upsertProject: async () => ({ id: PROJECT_ID, slug: 'demo', name: 'Demo' }) as never,
+      findExistingDocSource: async () => existingSource,
+      upsertDoc: async () => { upsertCalls++; return { id: RUN_ID, inserted: false } }
+    })
+    try {
+      const res = await tokenApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload })
+      assert.equal(res.statusCode, 403, `token must not overwrite ${existingSource} doc`)
+      assert.deepEqual(res.json(), { error: 'Project tokens cannot overwrite admin-managed documents' })
+      assert.equal(upsertCalls, 0)
+    } finally {
+      await tokenApp.close()
+    }
+  }
+
+  // Project token CAN overwrite non-admin doc ('upload' / 'codebase-scan') or create new doc (null)
+  for (const existingSource of [null, 'upload', 'codebase-scan']) {
+    let upsertCalls = 0
+    const tokenApp = Fastify()
+    tokenApp.addHook('onRequest', async req => { req.auth = { kind: 'token', slug: 'demo' } })
+    await tokenApp.register(docsRoutes, {
+      upsertProject: async () => ({ id: PROJECT_ID, slug: 'demo', name: 'Demo' }) as never,
+      findExistingDocSource: async () => existingSource,
+      upsertDoc: async () => { upsertCalls++; return { id: RUN_ID, inserted: existingSource === null } }
+    })
+    try {
+      const res = await tokenApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload })
+      assert.equal(res.statusCode, existingSource === null ? 201 : 200)
+      assert.equal(upsertCalls, 1)
+    } finally {
+      await tokenApp.close()
+    }
+  }
+
+  // Admin session CAN overwrite admin-managed doc
+  let adminUpsertCalls = 0
+  const adminApp = Fastify()
+  adminApp.addHook('onRequest', async req => { req.auth = { kind: 'admin' } })
+  await adminApp.register(docsRoutes, {
+    upsertProject: async () => ({ id: PROJECT_ID, slug: 'demo', name: 'Demo' }) as never,
+    findExistingDocSource: async () => 'manual',
+    upsertDoc: async (_values, allowAdminOverwrite) => {
+      assert.equal(allowAdminOverwrite, true)
+      adminUpsertCalls++
+      return { id: RUN_ID, inserted: false }
+    }
+  })
+  try {
+    const res = await adminApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload })
+    assert.equal(res.statusCode, 200)
+    assert.equal(adminUpsertCalls, 1)
+  } finally {
+    await adminApp.close()
+  }
+
+  // Atomic TOCTOU guard: if upsertDoc returns undefined (0 rows updated due to setWhere conflict race), return 403
+  const raceApp = Fastify()
+  raceApp.addHook('onRequest', async req => { req.auth = { kind: 'token', slug: 'demo' } })
+  await raceApp.register(docsRoutes, {
+    upsertProject: async () => ({ id: PROJECT_ID, slug: 'demo', name: 'Demo' }) as never,
+    findExistingDocSource: async () => null,
+    upsertDoc: async (_values, allowAdminOverwrite) => {
+      assert.equal(allowAdminOverwrite, false)
+      return undefined
+    }
+  })
+  try {
+    const res = await raceApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload })
+    assert.equal(res.statusCode, 403)
+    assert.deepEqual(res.json(), { error: 'Project tokens cannot overwrite admin-managed documents' })
+  } finally {
+    await raceApp.close()
+  }
+
+  // Verify buildUpsertDocQuery emits atomic setWhere predicate for non-admin writes and omits it for admin
+  const sampleValues = buildDocValues(PROJECT_ID, {
+    filename: 'spec.md',
+    contentText: 'hello',
+    chunks: [],
+    source: 'upload'
+  })
+  const tokenUpsertSql = toSqlText(buildUpsertDocQuery(sampleValues, false))
+  assert.match(tokenUpsertSql.sql, /on conflict.*do update set.*where lower\(btrim\("project_docs"\."source"\)\) not in \('codebase-scan-extract', 'repo-scan', 'admin', 'manual'\)/i)
+  const adminUpsertSql = toSqlText(buildUpsertDocQuery(sampleValues, true))
+  assert.doesNotMatch(adminUpsertSql.sql, /not in \('codebase-scan-extract'/i)
+})
+
+test('bounded SQL LIMIT queries enforce caps on docs, ignores, gap-suggestions, and coverage-history', () => {
+  const docsSql = toSqlText(buildListDocsQuery(PROJECT_ID))
+  assert.match(docsSql.sql, /limit \$/i)
+  assert.ok(docsSql.params.includes(500))
+
+  const ignoresSql = toSqlText(buildListIgnoresQuery(PROJECT_ID))
+  assert.match(ignoresSql.sql, /limit \$/i)
+  assert.ok(ignoresSql.params.includes(1000))
+
+  const gapsSql = toSqlText(buildListGapSuggestionsQuery(PROJECT_ID))
+  assert.match(gapsSql.sql, /limit \$/i)
+  assert.ok(gapsSql.params.includes(500))
+
+  const historyIdsSql = toSqlText(buildCoverageHistoryRunIdsQuery(PROJECT_ID, 25, 10))
+  assert.match(historyIdsSql.sql, /limit \$/i)
+  assert.match(historyIdsSql.sql, /offset \$/i)
+  assert.ok(historyIdsSql.params.includes(25))
+  assert.ok(historyIdsSql.params.includes(10))
+})
+
+test('analyticsRoutes uses injected findProject across all 6 routes', async () => {
+  const seenSlugs: string[] = []
+  const app = Fastify()
+  app.addHook('onRequest', async req => { req.auth = { kind: 'admin' } })
+  await app.register(analyticsRoutes, {
+    findProject: async (slug) => { seenSlugs.push(slug); return undefined }
+  })
+  try {
+    const routes: Array<['GET' | 'POST', string]> = [
+      ['GET', '/api/projects/missing/slowest'],
+      ['GET', '/api/projects/missing/flaky'],
+      ['GET', '/api/projects/missing/health'],
+      ['GET', '/api/projects/missing/health-trend'],
+      ['GET', '/api/projects/missing/digest'],
+      ['POST', '/api/projects/missing/digest/send']
+    ]
+    for (const [method, url] of routes) {
+      const res = await app.inject({ method, url, payload: method === 'POST' ? {} : undefined })
+      assert.equal(res.statusCode, 404, `${method} ${url} must use injected lookupProject`)
+      assert.deepEqual(res.json(), { error: 'project not found' })
+    }
+    assert.equal(seenSlugs.length, 6)
   } finally {
     await app.close()
   }

@@ -15,7 +15,7 @@ export interface RuleMeta {
 export const RULE_REGISTRY: Record<string, RuleMeta> = {
   // ── Playwright: existing ────────────────────────────────────────────────
   'no-assertion': {
-    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cucumber', 'cypress', 'vitest', 'jest'],
+    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'critical', description: 'Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert)'
   },
   'no-hard-wait': {
@@ -96,7 +96,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'critical', description: 'Scenario with no Then/match/status/assert'
   },
   'karate-empty-scenario': {
-    id: 'karate-empty-scenario', category: 'ai-slop', frameworks: ['karate'],
+    id: 'karate-empty-scenario', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
     severity: 'critical', description: 'Scenario with zero steps'
   },
   'karate-explicit-sleep': {
@@ -112,7 +112,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Literal UUID in step — generate per-run with karate.uuid()'
   },
   'karate-hardcoded-localhost-url': {
-    id: 'karate-hardcoded-localhost-url', category: 'security-hygiene', frameworks: ['karate'],
+    id: 'karate-hardcoded-localhost-url', category: 'security-hygiene', frameworks: ['karate', 'cucumber'],
     severity: 'warning', description: 'http://localhost in step — move to karate-config.js'
   },
   'karate-generic-scenario-name': {
@@ -120,7 +120,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Generic scenario name (test, foo, under 5 chars)'
   },
   'karate-repeated-setup': {
-    id: 'karate-repeated-setup', category: 'ai-slop', frameworks: ['karate'],
+    id: 'karate-repeated-setup', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
     severity: 'warning', description: '3+ scenarios share identical first 3 steps — use Background'
   },
   'karate-unchecked-http-call': {
@@ -132,8 +132,9 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Byte-identical step sequences — copy-paste detected'
   },
   'karate-data-variation-duplicate': {
-    id: 'karate-data-variation-duplicate', category: 'ai-slop', frameworks: ['karate'],
-    severity: 'warning', description: 'Same structure, different literals — use Scenario Outline'
+    id: 'karate-data-variation-duplicate', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
+    severity: 'info', description: 'Same structure, different literals — use Scenario Outline (off by default: explicit per-case scenarios are often intentional)',
+    defaultOff: true
   },
   'karate-duplicate-assertion': {
     id: 'karate-duplicate-assertion', category: 'ai-slop', frameworks: ['karate'],
@@ -234,23 +235,23 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
   // ── Selenium (Java: JUnit, TestNG, Cucumber steps, Page Objects) ────────────
   'selenium-no-assertion': {
-    id: 'selenium-no-assertion', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-no-assertion', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'JUnit/TestNG @Test or Cucumber @Then with no assertion and no fail-on-timeout wait (page-object-only calls are noted separately)'
   },
   'selenium-thread-sleep': {
-    id: 'selenium-thread-sleep', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-thread-sleep', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'Thread.sleep() in tests, steps or page objects instead of WebDriverWait'
   },
   'selenium-empty-catch': {
-    id: 'selenium-empty-catch', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-empty-catch', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'Empty catch block swallows a failure'
   },
   'selenium-tautological-assertion': {
-    id: 'selenium-tautological-assertion', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-tautological-assertion', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'critical', description: 'assertTrue(true), assertFalse(false), assertEquals(x, x): can never fail'
   },
   'selenium-implicit-plus-explicit-wait': {
-    id: 'selenium-implicit-plus-explicit-wait', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-implicit-plus-explicit-wait', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'implicitlyWait mixed with WebDriverWait in one file: timeouts add up unpredictably'
   },
 }

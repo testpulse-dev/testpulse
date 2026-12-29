@@ -23,9 +23,9 @@ export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: 'GitLab token', re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
   { name: 'npm token', re: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
   { name: 'HuggingFace token', re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
-  { name: 'Testpulse project token', re: /(?<![A-Za-z0-9_-])tp_[a-z0-9_-]{1,64}_[0-9a-f]{16,}(?![A-Za-z0-9_-])/i },
+  { name: 'Testpulse project token', re: /(?<![A-Za-z0-9_-])tp_[a-z0-9_-]{1,100}_[0-9a-f]{16,}(?![A-Za-z0-9_-])/i },
   { name: 'Testpulse session token', re: /(?<![A-Za-z0-9_-])tps_[0-9a-f]{32,}(?![A-Za-z0-9_-])/i },
-  { name: 'Slack webhook URL', re: /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_/-]{16,}/ },
+  { name: 'Slack webhook URL', re: /https:\/\/hooks\.slack(?:-gov)?\.com\/services\/[A-Za-z0-9_/-]{16,}/ },
   { name: 'Discord webhook URL', re: /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[0-9]{10,25}\/[A-Za-z0-9_-]{20,}/ },
   { name: 'JWT', re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/ }
 ]
@@ -68,7 +68,7 @@ const QUOTED_ASSIGNMENT = new RegExp(
 const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY|AUTHORIZATION|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|ACCESS_?KEY|COOKIE)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie))[ \t]*[=:][ \t]*)(?![ \t'"`<{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
 /** Unquoted YAML/config pairs such as `password: MyRealProdPassword123` or `api_key: s3cr3tValu3`. */
 const YAML_ASSIGNMENT = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?[\\w.-]{0,40}${SECRET_KEY}[\\w.-]{0,20}[ \\t]*:[ \\t]*)(?![ \\t'"\`<{[|>*&]|\\$\\{|#\\(|#(?:\\s|$))([^\\s;,()]{6,})((?:[ \\t]+#.*)?[ \\t]*)$`,
+  `^([ \\t]*(?:-[ \\t]+)?[\\w.-]{0,40}${SECRET_KEY}[\\w.-]{0,20}[ \\t]*:[ \\t]*)(?![ \\t'"\`<{[|>*&]|\\$\\{|#\\(|#(?:\\s|$))([^\\s;,()]{6,})([ \\t]+#[^\\r\\n]*|[ \\t]*)$`,
   'gim'
 )
 /** Tight `key=value` pairs inside logs or failure messages (e.g. `password=MySecret123`). */
@@ -83,7 +83,7 @@ const YAML_NON_SECRET = /^(?:string|number|boolean|unknown|object|symbol|bigint|
 
 function isNonSecretValue(value: string): boolean {
   if (NOT_A_SECRET.test(value)) return true
-  const scheme = /^(?:Bearer|Basic|ApiKey|Token)[ \t]+(.+)$/i.exec(value)
+  const scheme = /^(?:Bearer|Basic|ApiKey|Token)[ \t]+([^\r\n]+)$/i.exec(value)
   return Boolean(scheme && NOT_A_SECRET.test(scheme[1]))
 }
 

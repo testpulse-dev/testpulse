@@ -1,7 +1,7 @@
 import { statSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
-import { createBaselineFile, isEntryInDirectoryScope, pruneBaseline, readBaselineFile, writeBaselineFile } from '../utils/baseline.js'
+import { collectFailedRelFiles, createBaselineFile, createDirectoryScopeMatcher, pruneBaseline, readBaselineFile, writeBaselineFile, type BaselineFile } from '../utils/baseline.js'
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { isInsideBoundary } from '../utils/walk.js'
@@ -39,6 +39,10 @@ export async function runBaseline(argv: string[]): Promise<void> {
   const targetIsFile = (() => {
     try { return statSync(absolutePath).isFile() } catch { return false }
   })()
+  if (values.prune === true && targetIsFile) {
+    console.error('Cannot --prune baseline on a single file; pass a directory')
+    process.exit(2)
+  }
   const targetDir = targetIsFile ? path.dirname(absolutePath) : absolutePath
   const gitTop = gitRoot(absolutePath)
   const projectBase = gitTop ?? process.cwd()
@@ -62,7 +66,7 @@ export async function runBaseline(argv: string[]): Promise<void> {
     ?? (outcome.config.configDir ? path.join(outcome.config.configDir, 'baseline.json') : path.join(projectBase, '.testpulse', 'baseline.json'))
 
   if (values.prune === true) {
-    let existing
+    let existing: BaselineFile | null
     try {
       existing = await readBaselineFile(baselineFile)
     } catch (err) {
@@ -73,10 +77,12 @@ export async function runBaseline(argv: string[]): Promise<void> {
       console.error(`No baseline file found at ${baselineFile}. Run \`testpulse baseline ${targetArg}\` first.`)
       process.exit(2)
     }
-    const inScope = targetIsFile || !isInsideBoundary(canonical(targetDir), canonical(root))
+    const inDirScope = createDirectoryScopeMatcher(targetDir, root)
+    const inScope = !isInsideBoundary(canonical(targetDir), canonical(root))
       ? () => false
-      : (entry: { file?: string }) => isEntryInDirectoryScope(entry.file, targetDir, root)
-    const { updated, prunedCount } = pruneBaseline(existing, outcome.results, undefined, { inScope })
+      : (entry: { file?: string }) => inDirScope(entry.file)
+    const failedFiles = collectFailedRelFiles(outcome.results, root)
+    const { updated, prunedCount } = pruneBaseline(existing, outcome.results, undefined, { inScope, failedFiles })
     await writeBaselineFile(baselineFile, updated)
     console.log(`\nTestpulse baseline pruned: removed ${prunedCount} fixed entry(ies), ${updated.count} remaining in ${path.relative(process.cwd(), baselineFile) || baselineFile}\n`)
     return

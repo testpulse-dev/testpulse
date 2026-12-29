@@ -14,6 +14,17 @@ const addIgnoreSchema = z.object({
   reason: z.string().max(500).optional()
 })
 
+const IGNORES_LIST_LIMIT = 1000
+
+export function buildListIgnoresQuery(projectId: string, limit = IGNORES_LIST_LIMIT) {
+  return db
+    .select()
+    .from(ignores)
+    .where(eq(ignores.projectId, projectId))
+    .orderBy(desc(ignores.createdAt))
+    .limit(limit)
+}
+
 export async function ignoresRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth)
 
@@ -22,11 +33,7 @@ export async function ignoresRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const rows = await db
-      .select()
-      .from(ignores)
-      .where(eq(ignores.projectId, project.id))
-      .orderBy(desc(ignores.createdAt))
+    const rows = await buildListIgnoresQuery(project.id)
     return { ignores: rows }
   })
 

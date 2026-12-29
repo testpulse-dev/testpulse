@@ -76,7 +76,7 @@ export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps 
 
   app.get('/api/projects/:slug/slowest', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
     const q = (req.query ?? {}) as { limit?: string; offset?: string }
@@ -100,7 +100,7 @@ export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps 
 
   app.get('/api/projects/:slug/flaky', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
     const q = (req.query ?? {}) as { minRuns?: string; limit?: string; offset?: string }
@@ -172,7 +172,7 @@ export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps 
 
   app.get('/api/projects/:slug/health-trend', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
     const rows = await db
@@ -193,7 +193,7 @@ export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps 
 
   app.get('/api/projects/:slug/digest', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
     return buildDigest(project, digestDays((req.query as { days?: string })?.days))
@@ -202,7 +202,7 @@ export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps 
   app.post('/api/projects/:slug/digest/send', async (req, reply) => {
     if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
     const webhook = resolveDigestWebhook(project.slackWebhookUrl)

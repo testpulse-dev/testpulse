@@ -1,4 +1,5 @@
 import { RULE_REGISTRY } from '../rule-registry.js'
+import type { Stats } from 'fs'
 import { lstat, readFile, realpath, stat } from 'fs/promises'
 import path from 'path'
 import type { IssueSeverity } from '../types.js'
@@ -46,7 +47,7 @@ const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const VALID_SEVERITIES = new Set<IssueSeverity>(['critical', 'warning', 'info'])
 
 async function readJson<T>(filePath: string): Promise<T> {
-  let st
+  let st: Stats
   try {
     st = await stat(filePath)
   } catch (err) {

@@ -73,6 +73,7 @@ export async function projectsRoutes(app: FastifyInstance) {
       .where(eq(runs.projectId, project.id))
       .groupBy(runs.branch)
       .orderBy(sql`max(${runs.createdAt}) desc`)
+      .limit(500)
 
     return {
       branches: rows

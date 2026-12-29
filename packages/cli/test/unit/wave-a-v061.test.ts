@@ -71,14 +71,20 @@ async function withTempProject(
   }
 }
 
-// ── 1. B1: clean string exports without dangling types & exclude playground-engine.js ──
+// ── 1. B1: exports with exact transitive .d.ts allowlist & exclude playground-engine.js ──
 
-test('B1: package.json exports use clean string targets without dangling types and exclude playground-engine.js', () => {
-  for (const key of ['.', './analyzer', './codebase', './junit', './scoring', './utils/redact', './package.json']) {
-    const entry = pkg.exports?.[key]
-    assert.equal(typeof entry, 'string', `exports[${key}] must be a clean string target`)
+test('B1: package.json exports declare paired { types, default } backed by exact .d.ts allowlist and exclude playground-engine.js', () => {
+  for (const key of ['.', './analyzer', './codebase', './junit', './scoring', './utils/redact']) {
+    const entry = pkg.exports?.[key] as { types?: string; default?: string } | undefined
+    assert.equal(typeof entry, 'object', `exports[${key}] must declare { types, default }`)
+    assert.equal(typeof entry?.default, 'string', `exports[${key}].default must be a string`)
+    assert.equal(typeof entry?.types, 'string', `exports[${key}].types must be a string`)
+    assert.ok(pkg.files?.includes(entry.types.replace(/^\.\//, '')), `files must allowlist ${entry.types}`)
   }
+  assert.equal(pkg.exports?.['./package.json'], './package.json')
   assert.ok(pkg.files?.includes('!dist/playground-engine.js'), 'files must exclude !dist/playground-engine.js')
+  assert.ok(pkg.files?.includes('!dist/**/*.d.ts'), 'files must exclude stray !dist/**/*.d.ts')
+  assert.ok(pkg.files?.includes('!dist/**/*.d.ts.map'), 'files must exclude !dist/**/*.d.ts.map')
 })
 
 // ── 2. B2: subdir scan reports in-subtree resolvedCount, prune & stale ignores while leaving out-of-subtree alone ──

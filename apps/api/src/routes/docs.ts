@@ -20,6 +20,16 @@ export const docsSchema = z.object({
   source: z.string().max(100).default('upload')
 })
 
+const DOC_LIST_LIMIT = 500
+const ADMIN_OWNED_DOC_SOURCES = new Set([
+  'codebase-scan-extract',
+  'repo-scan',
+  'admin',
+  'manual'
+])
+
+const stripInvisible = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, '').trim().toLowerCase()
+
 export function buildDocValues(projectId: string, data: z.infer<typeof docsSchema>) {
   return {
     projectId,
@@ -31,8 +41,65 @@ export function buildDocValues(projectId: string, data: z.infer<typeof docsSchem
   }
 }
 
-export async function docsRoutes(app: FastifyInstance) {
+export function buildListDocsQuery(projectId: string, limit = DOC_LIST_LIMIT) {
+  return db
+    .select({
+      id: projectDocs.id,
+      filename: projectDocs.filename,
+      charCount: projectDocs.charCount,
+      source: projectDocs.source,
+      createdAt: projectDocs.createdAt
+    })
+    .from(projectDocs)
+    .where(eq(projectDocs.projectId, projectId))
+    .orderBy(projectDocs.filename)
+    .limit(limit)
+}
+
+export function buildUpsertDocQuery(values: ReturnType<typeof buildDocValues>, allowAdminOverwrite = false) {
+  return db
+    .insert(projectDocs)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [projectDocs.projectId, projectDocs.filename],
+      set: {
+        contentText: values.contentText,
+        chunks: values.chunks,
+        charCount: values.charCount,
+        source: values.source
+      },
+      ...(allowAdminOverwrite
+        ? {}
+        : {
+            setWhere: sql`lower(btrim(${projectDocs.source})) not in ('codebase-scan-extract', 'repo-scan', 'admin', 'manual')`
+          })
+    })
+    .returning({ id: projectDocs.id, inserted: sql<boolean>`(xmax = 0)` })
+}
+
+export interface DocsDeps {
+  upsertProject?: typeof upsertProjectBySlug
+  findProject?: typeof findProjectBySlug
+  findExistingDocSource?: (projectId: string, filename: string) => Promise<string | null>
+  upsertDoc?: (values: ReturnType<typeof buildDocValues>, allowAdminOverwrite?: boolean) => Promise<{ id: string; inserted: boolean } | undefined>
+}
+
+export async function docsRoutes(app: FastifyInstance, opts: DocsDeps = {}) {
   app.addHook('preHandler', requireAuth)
+  const upsertProject = opts.upsertProject ?? upsertProjectBySlug
+  const lookupProject = opts.findProject ?? findProjectBySlug
+  const findExistingDocSource = opts.findExistingDocSource ?? (async (projectId: string, filename: string) => {
+    const [existing] = await db
+      .select({ source: projectDocs.source })
+      .from(projectDocs)
+      .where(and(eq(projectDocs.projectId, projectId), eq(projectDocs.filename, filename)))
+      .limit(1)
+    return existing?.source ?? null
+  })
+  const upsertDoc = opts.upsertDoc ?? (async (values: ReturnType<typeof buildDocValues>, allowAdminOverwrite = false) => {
+    const [row] = await buildUpsertDocQuery(values, allowAdminOverwrite)
+    return row
+  })
 
   app.post('/api/projects/:slug/docs', { bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
     const { slug } = req.params as { slug: string }
@@ -41,32 +108,32 @@ export async function docsRoutes(app: FastifyInstance) {
     const body = docsSchema.safeParse(req.body)
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
 
-    const normFilename = body.data.filename.trim().toLowerCase()
-    const normSource = body.data.source.trim().toLowerCase()
+    const isAdmin = req.auth?.kind === 'admin'
+    const normFilename = stripInvisible(body.data.filename)
+    const normSource = stripInvisible(body.data.source)
     if (
-      req.auth?.kind !== 'admin' &&
-      (normFilename === '[codebase-rules]' || normSource === 'codebase-scan-extract')
+      !isAdmin &&
+      (normFilename === '[codebase-rules]' || ADMIN_OWNED_DOC_SOURCES.has(normSource))
     ) {
       reply.code(403)
       return { error: 'This document is reserved for admin codebase extraction' }
     }
 
-    const project = await upsertProjectBySlug(slug)
-    const values = buildDocValues(project.id, body.data)
+    const project = await upsertProject(slug)
+    if (!isAdmin) {
+      const existingSource = await findExistingDocSource(project.id, body.data.filename)
+      if (existingSource !== null && ADMIN_OWNED_DOC_SOURCES.has(stripInvisible(existingSource))) {
+        reply.code(403)
+        return { error: 'Project tokens cannot overwrite admin-managed documents' }
+      }
+    }
 
-    const [row] = await db
-      .insert(projectDocs)
-      .values(values)
-      .onConflictDoUpdate({
-        target: [projectDocs.projectId, projectDocs.filename],
-        set: {
-          contentText: values.contentText,
-          chunks: values.chunks,
-          charCount: values.charCount,
-          source: values.source
-        }
-      })
-      .returning({ id: projectDocs.id, inserted: sql<boolean>`(xmax = 0)` })
+    const values = buildDocValues(project.id, body.data)
+    const row = await upsertDoc(values, isAdmin)
+    if (!row) {
+      reply.code(403)
+      return { error: 'Project tokens cannot overwrite admin-managed documents' }
+    }
 
     if (row.inserted) {
       reply.code(201)
@@ -77,20 +144,10 @@ export async function docsRoutes(app: FastifyInstance) {
 
   app.get('/api/projects/:slug/docs', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'not found' } }
 
-    const rows = await db
-      .select({
-        id: projectDocs.id,
-        filename: projectDocs.filename,
-        charCount: projectDocs.charCount,
-        source: projectDocs.source,
-        createdAt: projectDocs.createdAt
-      })
-      .from(projectDocs)
-      .where(eq(projectDocs.projectId, project.id))
-      .orderBy(projectDocs.filename)
+    const rows = await buildListDocsQuery(project.id)
 
     return { docs: rows }
   })
@@ -98,7 +155,7 @@ export async function docsRoutes(app: FastifyInstance) {
   app.delete('/api/projects/:slug/docs/:docId', async (req, reply) => {
     if (!requireAdmin(req, reply)) return
     const { slug, docId } = req.params as { slug: string; docId: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project || !isUuid(docId)) { reply.code(404); return { error: 'not found' } }
 
     // Scoped to the project in the URL: that is the project the caller was authorized for.

@@ -65,26 +65,22 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
     const matchedFrameworks: string[] = []
     if (/\.cy\.[cm]?[jt]sx?$/i.test(norm)) {
       matchedFrameworks.push('cypress')
-    } else if (norm.endsWith('.spec.ts') || norm.endsWith('.spec.tsx')) {
-      try {
-        const text = await readFile(absolutePath, 'utf-8')
-        if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
-        else matchedFrameworks.push('playwright')
-      } catch {
-        matchedFrameworks.push('playwright')
-      }
     } else if (norm.endsWith('.feature')) {
       matchedFrameworks.push('karate/cucumber')
-    } else if (/\.(?:e2e|pw|test|api|int)\.[cm]?[jt]sx?$/.test(norm)) {
+    } else if (/\.(?:spec|e2e|pw|test|api|int)\.[cm]?[jt]sx?$/i.test(norm)) {
+      const isSpecTs = /\.spec\.[cm]?tsx?$/i.test(norm)
       try {
         const text = await readFile(absolutePath, 'utf-8')
-        if (/@playwright\/test/.test(text)) matchedFrameworks.push('playwright')
+        if (/(?:from\s+|require\s*\(\s*)['"]@playwright\/test['"]/.test(text)) matchedFrameworks.push('playwright')
         else if (/@cucumber\/cucumber/.test(text)) matchedFrameworks.push('cucumber')
-        else if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
+        else if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|(?:from\s+|require\s*\(\s*)['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
         else if (/(?:from\s+|require\s*\(\s*)['"]vitest['"]/.test(text)) matchedFrameworks.push('vitest')
         else if (/(?:from\s+|require\s*\(\s*)['"]@jest\/globals['"]/.test(text)) matchedFrameworks.push('jest')
         else if (/(?:from\s+|require\s*\(\s*)['"]supertest['"]/.test(text)) matchedFrameworks.push('vitest/jest-api')
-      } catch { /* ignore unreadable */ }
+        else if (isSpecTs) matchedFrameworks.push('playwright')
+      } catch {
+        if (isSpecTs) matchedFrameworks.push('playwright')
+      }
     } else if (norm.endsWith('.java')) {
       try {
         const text = await readFile(absolutePath, 'utf-8')

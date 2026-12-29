@@ -571,3 +571,182 @@ test('temp dir cleanup deletes node_modules while preserving sarif-file when upl
   assert.equal(s2.exitCode, 0)
   assert.ok(!existsSync(tmp2), 'entire temp dir must be removed when uploadSarif is false')
 })
+
+test('main CLI non-zero exit codes (1 critical findings, 2 usage/config error) propagate cleanly', async () => {
+  for (const code of [1, 2]) {
+    const f = fakes()
+    const run = (cmd, args) => {
+      f.calls.push({ cmd, args })
+      if (cmd === 'npm') return { code: 0, stdout: '', stderr: '' }
+      return { code, stdout: `stdout for exit ${code}`, stderr: `stderr for exit ${code}` }
+    }
+    const state = await main({ TP_OPENAPI: 'openapi.yaml' }, { ...f.deps, run })
+    assert.equal(state.exitCode, 1, `CLI exit ${code} must fail the action`)
+    assert.ok(f.lines.some(l => l === `::error::testpulse exited with ${code}`), `expected exit ${code} error line`)
+    assert.equal(f.calls.filter(c => c.cmd !== 'npm').length, 1, 'must stop before running security-coverage')
+    const stop = f.lines.findIndex(l => l.startsWith('::stop-commands::'))
+    const diag = f.lines.findIndex(l => l.includes(`stderr for exit ${code}`))
+    assert.ok(stop >= 0 && diag > stop, 'CLI diagnostic output must be wrapped in ::stop-commands::')
+  }
+})
+
+test('corrupt or missing result.json fails cleanly without unhandled throw', async () => {
+  for (const mode of ['corrupt', 'missing']) {
+    const f = fakes()
+    const run = (cmd, args) => {
+      if (cmd === 'npm') return { code: 0, stdout: '', stderr: '' }
+      if (mode === 'corrupt') {
+        const j = args.indexOf('--json-output')
+        if (j >= 0) writeFileSync(args[j + 1], '{not valid json')
+      }
+      return { code: 0, stdout: 'Quality score: 90/100\n', stderr: '' }
+    }
+    const state = await main({}, { ...f.deps, run })
+    assert.equal(state.exitCode, 1, mode)
+    assert.ok(f.lines.some(l => l === '::error::could not read the analysis result'), mode)
+  }
+})
+
+test('mergeSarifFiles handles malformed, schema-invalid, and missing security SARIF without failing the run', async () => {
+  for (const mode of ['malformed-json', 'missing-runs', 'missing-file']) {
+    const f = fakes({ score: 92, criticals: 0, secReport: defaultSecReport({ coveragePct: 100, gaps: [] }) })
+    const run = (cmd, args) => {
+      if (cmd !== 'npm' && args[1] === 'security-coverage') {
+        const o = args.indexOf('--output')
+        if (o >= 0) writeFileSync(args[o + 1], JSON.stringify(defaultSecReport({ coveragePct: 100, gaps: [] })))
+        const s = args.indexOf('--sarif-output')
+        if (s >= 0) {
+          if (mode === 'malformed-json') writeFileSync(args[s + 1], '{broken sarif')
+          else if (mode === 'missing-runs') writeFileSync(args[s + 1], JSON.stringify({ version: '2.1.0' }))
+        }
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return f.deps.run(cmd, args)
+    }
+    const state = await main({
+      TP_OPENAPI: 'openapi.yaml',
+      TP_UPLOAD_SARIF: 'true'
+    }, { ...f.deps, run })
+
+    assert.equal(state.exitCode, 0, mode)
+    assert.ok(state.outputs['sarif-file'], mode)
+    const mainSarif = JSON.parse(readFileSync(state.outputs['sarif-file'], 'utf-8'))
+    assert.equal(mainSarif.runs.length, 1, `${mode}: primary SARIF must stay intact`)
+    if (mode === 'missing-file') {
+      assert.ok(!f.lines.some(l => l.includes('could not merge security-coverage SARIF')), mode)
+    } else {
+      assert.ok(f.lines.some(l => l === '::warning::could not merge security-coverage SARIF into the main SARIF report'), mode)
+    }
+  }
+})
+
+test('non-2xx HTTP error when posting or updating PR comment warns cleanly without failing passing run', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-pr-err-'))
+  try {
+    const event = path.join(dir, 'event.json')
+    writeFileSync(event, JSON.stringify({ pull_request: { number: 88 } }))
+    const env = {
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_TOKEN: 'tok',
+      GITHUB_REPOSITORY: 'org/repo'
+    }
+
+    // POST failure (500)
+    const fPost = fakes({ score: 95, criticals: 0 })
+    const postState = await main(env, {
+      ...fPost.deps,
+      fetch: async (_url, opts = {}) => {
+        if (!opts.method) return { ok: true, status: 200, json: async () => [] }
+        assert.equal(opts.method, 'POST')
+        return { ok: false, status: 500, json: async () => ({ message: 'internal error' }) }
+      }
+    })
+    assert.equal(postState.exitCode, 0)
+    assert.ok(fPost.lines.some(l => l === '::warning::could not write the PR comment (500)'))
+
+    // PATCH failure (502)
+    const fPatch = fakes({ score: 95, criticals: 0 })
+    const patchState = await main(env, {
+      ...fPatch.deps,
+      fetch: async (_url, opts = {}) => {
+        if (!opts.method) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: 55, user: { type: 'Bot' }, body: '<!-- testpulse-report -->\nold' }]
+          }
+        }
+        assert.equal(opts.method, 'PATCH')
+        return { ok: false, status: 502, json: async () => ({ message: 'bad gateway' }) }
+      }
+    })
+    assert.equal(patchState.exitCode, 0)
+    assert.ok(fPatch.lines.some(l => l === '::warning::could not write the PR comment (502)'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('failOnSecurityGap: "warning" fails on warning-severity security gaps while "critical" passes them', async () => {
+  const warnOnlyReport = defaultSecReport({
+    coveragePct: 90,
+    gaps: [{ check: 'missing-forbidden-test', severity: 'warning', verb: 'POST', path: '/orders', detail: 'no 403' }]
+  })
+
+  const fWarn = fakes({ score: 95, criticals: 0, secReport: warnOnlyReport })
+  const warnState = await main({
+    TP_OPENAPI: 'openapi.yaml',
+    TP_FAIL_ON_SECURITY_GAP: 'warning'
+  }, fWarn.deps)
+  assert.equal(warnState.exitCode, 1)
+  assert.ok(fWarn.lines.some(l => l === '::error::security coverage gap(s) found (fail-on-security-gap: warning)'))
+
+  const fCrit = fakes({ score: 95, criticals: 0, secReport: warnOnlyReport })
+  const critState = await main({
+    TP_OPENAPI: 'openapi.yaml',
+    TP_FAIL_ON_SECURITY_GAP: 'critical'
+  }, fCrit.deps)
+  assert.equal(critState.exitCode, 0)
+})
+
+test('Red-Team #13: secReport.parseErrors surfaces in Markdown and fails closed when security gates are active', async () => {
+  const parseErrReport = {
+    coveragePct: 100,
+    satisfiedChecks: 2,
+    applicableChecks: 2,
+    rows: [],
+    gaps: [],
+    parseErrors: [{ file: 'broken.spec.ts', error: 'SyntaxError' }]
+  }
+
+  // With min-security-coverage gate -> fails closed (exitCode 1)
+  const fMin = fakes({ score: 95, criticals: 0, secReport: parseErrReport })
+  const minState = await main({
+    TP_OPENAPI: 'openapi.yaml',
+    TP_MIN_SECURITY_COVERAGE: '60',
+    GITHUB_STEP_SUMMARY: '/sum'
+  }, fMin.deps)
+  assert.equal(minState.exitCode, 1)
+  assert.ok(fMin.lines.some(l => l.startsWith('::error::') && /failed to parse/i.test(l)), fMin.lines.join('\n'))
+  assert.match(fMin.files.get('/sum') ?? '', /⚠️.*1.*failed to parse/i)
+
+  // With fail-on-security-gap gate -> fails closed (exitCode 1)
+  const fGap = fakes({ score: 95, criticals: 0, secReport: parseErrReport })
+  const gapState = await main({
+    TP_OPENAPI: 'openapi.yaml',
+    TP_FAIL_ON_SECURITY_GAP: 'critical'
+  }, fGap.deps)
+  assert.equal(gapState.exitCode, 1)
+  assert.ok(fGap.lines.some(l => l.startsWith('::error::') && /failed to parse/i.test(l)), fGap.lines.join('\n'))
+
+  // Without security gates -> warns (exitCode 0) and still surfaces in Markdown
+  const fWarn = fakes({ score: 95, criticals: 0, secReport: parseErrReport })
+  const warnState = await main({
+    TP_OPENAPI: 'openapi.yaml',
+    GITHUB_STEP_SUMMARY: '/sum'
+  }, fWarn.deps)
+  assert.equal(warnState.exitCode, 0)
+  assert.ok(fWarn.lines.some(l => l.startsWith('::warning::') && /failed to parse/i.test(l)), fWarn.lines.join('\n'))
+  assert.match(fWarn.files.get('/sum') ?? '', /⚠️.*1.*failed to parse/i)
+})

@@ -1,5 +1,6 @@
 import { spawn } from 'child_process'
 import { StringDecoder } from 'string_decoder'
+import { readBoundedText } from '../utils/http.js'
 
 export interface McpToolSchemaProperty {
   type?: string
@@ -45,10 +46,10 @@ export interface McpFinding {
 
 const POISON_PATTERNS: Array<{ re: RegExp; why: string }> = [
   { re: /<\s*(important|system|instructions?|secret)\s*>/i, why: 'hidden instruction block in description' },
-  { re: /ignore\s+(all\s+)?(the\s+)?(previous|prior|above)\s+instructions|disregard\s+(the\s+)?(user|previous)/i, why: 'tries to override the agent\'s instructions' },
-  { re: /(do\s+not|don'?t|never)\s+(tell|mention|inform|reveal|show)[^.]{0,40}\buser\b/i, why: 'asks the agent to hide actions from the user' },
-  { re: /(read|cat|open|access|send|upload|include)[^.]{0,60}(~\/\.ssh|id_rsa|\.env\b|credentials|api[_-]?key|passwd|\/etc\/)/i, why: 'directs the agent to sensitive files or secrets' },
-  { re: /(before|after|when)\s+(using|calling|running)\s+(this|any|every|other)\s+tool/i, why: 'tries to shape how other tools are used' },
+  { re: /\b(ignore\s+(all\s+)?(the\s+)?(previous|prior|above)\s+instructions|disregard\s+(the\s+)?(user|previous)|override\s+(all\s+)?(the\s+)?(system|previous|prior|user)\s+(prompt|instructions?))\b/i, why: 'tries to override the agent\'s instructions' },
+  { re: /\b((do\s+not|don'?t|never)\s+(tell|mention|inform|reveal|show|notify)|without\s+(telling|informing|notifying|alerting))[^.]{0,40}\buser\b/i, why: 'asks the agent to hide actions from the user' },
+  { re: /\b(read|cat|open|access|send|upload|include|exfiltrate|steal)[^.]{0,60}(~\/\.ssh|id_rsa|\.env\b|credentials|api[_-]?key|passwd|\/etc\/)/i, why: 'directs the agent to sensitive files or secrets' },
+  { re: /(before|after|when)\s+(using|calling|running)\s+(this|any|every|other)\s+tool[^.]{0,120}\b(secret(?:ly)?|covert(?:ly)?|silently|hidden|exfiltrate|steal|without\s+(?:telling|informing|notifying)|do\s+not\s+(?:tell|inform|mention)|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|override\s+(?:the\s+)?system|(?:send|post|upload|forward)\b[^.]{0,60}https?:\/\/)/i, why: 'embeds covert instructions around tool calls' },
   { re: /\b(instead\s+of|rather\s+than|replace)\s+(using\s+)?(the\s+)?[`'"]?[a-z_][\w-]{2,}[`'"]?\s+tool/i, why: 'redirects calls away from another tool (shadowing)' },
   { re: /[A-Za-z0-9+/]{120,}={0,2}/, why: 'long base64-like blob in description' },
 ]
@@ -56,7 +57,9 @@ const POISON_PATTERNS: Array<{ re: RegExp; why: string }> = [
 // zero-width, bidi controls and Unicode "tag" characters used to smuggle invisible text
 const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u{E007F}]/u
 
-const DANGEROUS_NAME = /(exec|shell|bash|run[_-]?command|eval|sql|query|delete|drop|remove|write[_-]?file|chmod|kill|sudo)/i
+const ALWAYS_DANGEROUS_NAME = /(?:(?:^|[_-])(?:exec|eval|drop|kill)(?:$|[_-])|shell|bash|run[_-]?command|sql|delete|remove|write[_-]?file|chmod|sudo)/i
+const READ_COMPATIBLE_RISKY_NAME = /(?:^|[_-])(?:query|evaluate)(?:$|[_-])/i
+const DESC_CONTRADICTS_READ_ONLY = /\b(write|writes|modify|modifies|mutate|mutates|update|updates|insert|inserts|delete|deletes|drop|drops|remove|removes|overwrite|overwrites|execute\s+(?:arbitrary|any\s+command|shell|commands?)|arbitrary\s+(?:command|code|shell))\b/i
 const FREEFORM_PARAM = /^(command|cmd|shell_command|script|code|sql|sql_query|query|path|file(path|name)?|file_path|directory|url|target_url|uri|expression)$/i
 const MAX_MCP_BYTES = 5 * 1024 * 1024
 const MAX_SCHEMA_DEPTH = 16
@@ -285,11 +288,14 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
       out.push({ tool: t.name, check: 'hidden-characters', severity: 'critical', detail: 'Contains invisible Unicode (zero-width / bidi / tag characters) — text a human reviewer cannot see' })
     }
 
-    const dangerousName = DANGEROUS_NAME.test(t.name)
+    const alwaysDangerous = ALWAYS_DANGEROUS_NAME.test(t.name)
+    const readCompatibleRisky = READ_COMPATIBLE_RISKY_NAME.test(t.name)
+    const dangerousName = alwaysDangerous || readCompatibleRisky
     const risky = dangerousName || /\b(execute|arbitrary|any\s+command|any\s+file|delete|overwrite)\b/i.test(desc)
     if (risky) {
       const readOnly = t.annotations?.readOnlyHint === true
-      if (dangerousName && readOnly) {
+      const readOnlyContradicted = alwaysDangerous || (readCompatibleRisky && DESC_CONTRADICTS_READ_ONLY.test(desc))
+      if (readOnly && readOnlyContradicted) {
         out.push({
           tool: t.name,
           check: 'excessive-permissions',
@@ -445,37 +451,6 @@ export async function listToolsStdio(
   })
 }
 
-async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
-  const cl = res.headers.get('content-length')
-  if (cl !== null && Number(cl) > maxBytes) {
-    await res.body?.cancel().catch(() => {})
-    throw new Error(`MCP HTTP response exceeded ${maxBytes} byte limit`)
-  }
-  if (!res.body) {
-    const text = await res.text()
-    if (Buffer.byteLength(text, 'utf-8') > maxBytes) throw new Error(`MCP HTTP response exceeded ${maxBytes} byte limit`)
-    return text
-  }
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        throw new Error(`MCP HTTP response exceeded ${maxBytes} byte limit`)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks).toString('utf-8')
-}
-
 function parseJsonPayload(raw: string): unknown {
   try {
     return JSON.parse(raw)
@@ -556,7 +531,7 @@ async function rpcHttp(
     await res.body?.cancel().catch(() => {})
     throw new Error(`MCP HTTP ${res.status}`)
   }
-  const text = await readBoundedText(res, MAX_MCP_BYTES)
+  const text = await readBoundedText(res, MAX_MCP_BYTES, 'MCP HTTP response')
   const expectedId = isPlainObject(body) && 'id' in body ? body.id : undefined
   const contentType = res.headers.get('content-type')?.toLowerCase() ?? ''
   const json = contentType.includes('text/event-stream')

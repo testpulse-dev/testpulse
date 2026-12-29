@@ -33,12 +33,30 @@
   },
   "type": "module",
   "exports": {
-    ".": "./dist/analyzer.js",
-    "./analyzer": "./dist/analyzer.js",
-    "./codebase": "./dist/codebase.js",
-    "./junit": "./dist/junit.js",
-    "./scoring": "./dist/scoring.js",
-    "./utils/redact": "./dist/utils/redact.js",
+    ".": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./analyzer": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./codebase": {
+      "types": "./dist/codebase.d.ts",
+      "default": "./dist/codebase.js"
+    },
+    "./junit": {
+      "types": "./dist/junit.d.ts",
+      "default": "./dist/junit.js"
+    },
+    "./scoring": {
+      "types": "./dist/scoring.d.ts",
+      "default": "./dist/scoring.js"
+    },
+    "./utils/redact": {
+      "types": "./dist/utils/redact.d.ts",
+      "default": "./dist/utils/redact.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -53,6 +71,14 @@
     "!dist/**/*.d.ts",
     "!dist/**/*.d.ts.map",
     "!dist/playground-engine.js",
+    "dist/analyzer.d.ts",
+    "dist/codebase.d.ts",
+    "dist/junit.d.ts",
+    "dist/scoring.d.ts",
+    "dist/types.d.ts",
+    "dist/utils/config.d.ts",
+    "dist/utils/glob.d.ts",
+    "dist/utils/redact.d.ts",
     "README.md",
     "LICENSE"
   ],

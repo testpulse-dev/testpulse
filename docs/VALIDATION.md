@@ -66,6 +66,12 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
    and "accepts boundary value" tests where the status is the behaviour.
 4. I fixed those and added `vacuous-loop-assertion` for the missed case. Set 2 is therefore **no longer out-of-sample**:
    recall 100% on a single slop test, precision 13% (50% without the `*-duplicate` hints).
+5. **In `v0.6.1`, `karate-data-variation-duplicate` was changed to `info` and `defaultOff: true`** (opt-in via
+   `.testpulse/config.json`) and `eval.mjs` was fixed to key findings by `file#name#line` (matching `regression.test.ts`,
+   preventing inflation when multiple tests in one file share a title). With default rules enabled, set 1 measures
+   **precision 100%, recall 100% (TP 6, FP 0, FN 0, TN 47)** and set 2 measures **precision 50%, recall 100% (TP 1, FP 1,
+   FN 0, TN 65)** — the single remaining false positive is `holdout/inventory/tests/items.spec.ts:41`
+   (`"lowStock=false returns 200"`, flagged by `status-only-success`). Both sets remain **in-sample** and small (7 slop tests total).
 
 ### What this does and does not show
 
@@ -74,8 +80,8 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
 - 7 slop labels in total is far too few for percentages to mean much. Treat the numbers as a regression check, not a benchmark.
 - Labels come from an AI reviewer, not a human. Review `labels*.json` before quoting anything.
 - A genuinely out-of-sample number needs a third, untouched set generated and labelled after the rules are frozen.
-- The remaining false positives are mostly `karate-data-variation-duplicate`, a "consider Scenario Outline" suggestion that the
-  labeller (reasonably) did not consider slop.
+- The single remaining default-on false positive across all 120 tests is `status-only-success` on `items.spec.ts:41`
+  (`"lowStock=false returns 200"`, where the test title promises only a 200 status); `karate-data-variation-duplicate` is now opt-in (`defaultOff: true`).
 
 ## Security coverage on the AI-generated projects
 
@@ -164,4 +170,9 @@ The `v0.6.0` additions expand framework coverage and precision on TypeScript/Jav
 - **`overmocked-e2e` (`warning`, enabled by default):** Scoped strictly to Playwright tests with a single static 2xx `page.route()` / `context.route()` `fulfill()` and zero request verification (`route.request()`, `waitForRequest()`), zero error simulation (`>= 400`, `route.abort()`), zero interactive UI actions beyond `goto()`, and zero Page Object / real API calls.
 
 These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `regression.test.ts` (120 labelled AI-generated tests), `precision-2026-11.test.ts`, and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
+
+## `v0.6.1` precision & completeness hardening (synthetic fixtures + 120-test corpus)
+
+- **Critical false-positive fixes (`packages/cli/test/unit/rules-completeness-v061.test.ts`, `mcp-audit.test.ts`):** `missing-await` now treats `.fill()` as DOM/JS-ambiguous and requires a Playwright receiver chain on `this.*`; `karate-hardcoded-auth-token` shares `isPlaceholderCredential()` (including decoded `Basic <base64>` placeholder filtering) with `security-hygiene.ts`; `security-hygiene.ts` skips pure comment lines across all 6 rules, parses URL hostnames for exact vs `*.wildcard` matching in `production-target`, and skips plain-literal logs in `secret-in-test-output`; `ai-app.ts` replaces bare `completions?` with explicit LLM API signals, exempts `toBeLessThanOrEqual(1)` when paired with a positive numeric floor, and covers Chai/Karate/Java assertions; `mcp/audit.ts` requires adversarial cues for tool-call-shaping poisoning patterns and respects `readOnlyHint: true` on non-contradictory `query_*` / `evaluate_*` tools.
+- **56/56 rule execution coverage & registry parity:** Every rule in `RULE_REGISTRY` (56/56) now has bad + good execution tests and verified parser framework wiring. Precision of these `v0.6.1` rule refinements on a fresh sample of external public repositories has not yet been re-measured.
 

@@ -9,6 +9,7 @@ import { commentedOutAssertion } from '../rules/commented-out-assertion.js'
 import { vacuousLoopAssertion } from '../rules/vacuous-loop-assertion.js'
 import { broadStatusAssertion } from '../rules/broad-status-assertion.js'
 import { extractReceiverTypes, extractTestCases, getTestCallback } from './playwright-model.js'
+import { isBodyStatusNode, isValidHttpStatus } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
 import type { TsProjectIndex } from './ts-project.js'
 import {
@@ -42,7 +43,7 @@ const CYPRESS_BUILTIN_ROOTS = new Set([
 /** Detect Cypress test files by naming convention, import, or `cy.*` usage inside Mocha/Cypress tests. */
 export function looksLikeCypress(filePath: string, source: string): boolean {
   if (/\.cy\.[cm]?[jt]sx?$/i.test(filePath)) return true
-  if (/(?:import\s+(?:[^'"]*\s+from\s+)?|from\s+|require\s*\(\s*)['"]cypress['"]/.test(source)) return true
+  if (/(?:import\s+|from\s+|require\s*\(\s*)['"]cypress['"]/.test(source)) return true
   return /\b(?:it|test|describe|context|specify)\s*\(/.test(source) && /\bcy\.[a-zA-Z_]/.test(source)
 }
 
@@ -152,7 +153,7 @@ function extractStatusFromExpectBlock(body: TSESTree.Node, source: string): {
         const propAssert = unwrapExpectPropertyAssertion(inner)
         if (propAssert) {
           const subjectText = sliceRange(source, propAssert.subject)
-          if (/\b(status|statusCode)\b/i.test(subjectText)) assertsStatus = true
+          if (!isBodyStatusNode(propAssert.subject) && /\b(status|statusCode)\b/i.test(subjectText)) assertsStatus = true
           else assertsBodyOrOther = true
         }
         return
@@ -167,14 +168,32 @@ function extractStatusFromExpectBlock(body: TSESTree.Node, source: string): {
         if (chain) {
           const { subject, negated } = chain
           const subjectText = sliceRange(source, subject)
-          if (/\b(status|statusCode)\b/i.test(subjectText)) {
+          const arg0 = inner.arguments[0] ? unwrapTs(inner.arguments[0] as TSESTree.Node) : undefined
+
+          if (['include', 'includes', 'contain', 'contains'].includes(matcher)) {
+            const argText = sliceRange(source, arg0)
+            if (arg0 && !isBodyStatusNode(arg0) && /\b(status|statusCode)\b/i.test(argText)) {
+              assertsStatus = true
+              if (!negated) {
+                const nums = numericArrayLiteral(subject)
+                const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
+                if (rep !== null) {
+                  status = status ?? rep
+                  if (rep >= 200 && rep < 300) hasSuccessStatus = true
+                  if (rep >= 400 && rep < 600) hasErrorStatus = true
+                }
+              }
+              return
+            }
+          }
+
+          if (!isBodyStatusNode(subject) && /\b(status|statusCode)\b/i.test(subjectText)) {
             assertsStatus = true
             if (!negated) {
-              const arg0 = inner.arguments[0] ? unwrapTs(inner.arguments[0] as TSESTree.Node) : undefined
               if (
                 ['eq', 'equal', 'eql', 'toBe', 'toEqual', 'toStrictEqual'].includes(matcher) &&
                 arg0?.type === 'Literal' &&
-                typeof arg0.value === 'number'
+                isValidHttpStatus(arg0.value)
               ) {
                 status = status ?? arg0.value
                 if (arg0.value >= 200 && arg0.value < 300) hasSuccessStatus = true
@@ -207,9 +226,9 @@ function extractStatusFromExpectBlock(body: TSESTree.Node, source: string): {
         const a0 = inner.arguments[0] as TSESTree.Node | undefined
         const a1 = inner.arguments[1] ? unwrapTs(inner.arguments[1] as TSESTree.Node) : undefined
         const s0 = sliceRange(source, a0)
-        if (/\b(status|statusCode)\b/i.test(s0)) {
+        if (!isBodyStatusNode(a0) && /\b(status|statusCode)\b/i.test(s0)) {
           assertsStatus = true
-          if (['equal', 'strictEqual', 'deepEqual'].includes(fnName) && a1?.type === 'Literal' && typeof a1.value === 'number') {
+          if (['equal', 'strictEqual', 'deepEqual'].includes(fnName) && a1?.type === 'Literal' && isValidHttpStatus(a1.value)) {
             status = status ?? a1.value
             if (a1.value >= 200 && a1.value < 300) hasSuccessStatus = true
             if (a1.value >= 400 && a1.value < 600) hasErrorStatus = true
@@ -237,16 +256,17 @@ function analyzeCyRequestChain(req: CyRequestCall, source: string): {
   let hasBodyAssertion = false
   let hasErrorStatus = false
   let hasSuccessStatus = false
-  let currentItsProp: string | null = null
+  const itsPath: Array<string | null> = []
 
   for (const step of req.chainCalls) {
     if (step.method === 'its') {
-      const a0 = step.call.arguments[0] as TSESTree.Node | undefined
-      currentItsProp = a0?.type === 'Literal' && typeof a0.value === 'string' ? a0.value : null
+      const a0 = step.call.arguments[0] ? unwrapTs(step.call.arguments[0] as TSESTree.Node) : undefined
+      itsPath.push(a0?.type === 'Literal' && typeof a0.value === 'string' ? a0.value : null)
     } else if (step.method === 'should' || step.method === 'and') {
       hasExplicitAssertion = true
       const a0 = step.call.arguments[0] as TSESTree.Node | undefined
       const a1 = step.call.arguments[1] ? unwrapTs(step.call.arguments[1] as TSESTree.Node) : undefined
+      const a2 = step.call.arguments[2] ? unwrapTs(step.call.arguments[2] as TSESTree.Node) : undefined
       if (a0 && (a0.type === 'ArrowFunctionExpression' || a0.type === 'FunctionExpression')) {
         const res = extractStatusFromExpectBlock(a0.body as TSESTree.Node, source)
         if (res.status !== null && status === null) status = res.status
@@ -256,8 +276,10 @@ function analyzeCyRequestChain(req: CyRequestCall, source: string): {
       } else if (a0?.type === 'Literal' && typeof a0.value === 'string') {
         const chainer = a0.value
         const isNegated = chainer.startsWith('not.')
-        if (currentItsProp && /^(status|statusCode)$/i.test(currentItsProp)) {
-          if (!isNegated && ['eq', 'equal', 'eql'].includes(chainer) && a1?.type === 'Literal' && typeof a1.value === 'number') {
+        const isTopLevelStatusIts =
+          itsPath.length === 1 && itsPath[0] !== null && /^(status|statusCode)$/i.test(itsPath[0])
+        if (isTopLevelStatusIts) {
+          if (!isNegated && ['eq', 'equal', 'eql'].includes(chainer) && a1?.type === 'Literal' && isValidHttpStatus(a1.value)) {
             if (status === null) status = a1.value
             if (a1.value >= 200 && a1.value < 300) hasSuccessStatus = true
             if (a1.value >= 400 && a1.value < 600) hasErrorStatus = true
@@ -269,6 +291,18 @@ function analyzeCyRequestChain(req: CyRequestCall, source: string): {
               if (rep >= 200 && rep < 300) hasSuccessStatus = true
               if (rep >= 400 && rep < 600) hasErrorStatus = true
             }
+          }
+        } else if (
+          itsPath.length === 0 &&
+          /^(?:not\.)?have\.(?:a\.)?property$/.test(chainer) &&
+          a1?.type === 'Literal' &&
+          typeof a1.value === 'string' &&
+          /^(status|statusCode)$/i.test(a1.value)
+        ) {
+          if (!isNegated && a2?.type === 'Literal' && isValidHttpStatus(a2.value)) {
+            if (status === null) status = a2.value
+            if (a2.value >= 200 && a2.value < 300) hasSuccessStatus = true
+            if (a2.value >= 400 && a2.value < 600) hasErrorStatus = true
           }
         } else {
           hasBodyAssertion = true

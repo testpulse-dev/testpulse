@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import type { GapSuggestion } from '../src/api.js'
-import { formatSuggestionAsFeature, formatSuggestionsAsMarkdown } from '../src/components/gap-export.js'
+import { formatSuggestionAsFeature, formatSuggestionsAsMarkdown, mdCodeSpan } from '../src/components/gap-export.js'
 
 function makeSuggestion(overrides: Partial<GapSuggestion> = {}): GapSuggestion {
   return {
@@ -116,27 +116,56 @@ test('gap exports neutralize Unicode line separators U+2028 and U+2029 including
   assert.ok(!md.includes('\u2028') && !md.includes('\u2029'), 'markdown must not contain U+2028/U+2029')
 })
 
-test('formatSuggestionsAsMarkdown escapes Markdown/HTML control chars in inline fields while keeping fenced code blocks intact', () => {
-  const suggestion = makeSuggestion({
+test('formatSuggestionsAsMarkdown renders clean CommonMark code spans and escapes prose fields', () => {
+  // (a) Code spans preserve brackets and angle brackets without backslash/entity mangling
+  const cleanMd = formatSuggestionsAsMarkdown('demo-api', [
+    makeSuggestion({
+      targetVerb: 'GET',
+      targetPath: '/items/[id]',
+      targetDomain: 'items<v2>'
+    }),
+    makeSuggestion({
+      id: 'sug-2',
+      targetId: 'tgt-2',
+      targetVerb: 'POST',
+      targetPath: '/orders/<id>'
+    })
+  ])
+  assert.ok(cleanMd.includes('# Testpulse — gap analysis for `demo-api`'))
+  assert.ok(cleanMd.includes('## `GET /items/[id]`'), 'must not backslash-escape brackets inside code span')
+  assert.ok(cleanMd.includes('## `POST /orders/<id>`'), 'must not entity-escape angle brackets inside code span')
+  assert.ok(cleanMd.includes('Domain: `items<v2>`'))
+  assert.ok(!cleanMd.includes('\\[id\\]'))
+  assert.ok(!cleanMd.includes('&lt;id&gt;'))
+
+  // (b) Backticks inside code-span fields use strictly longer backtick fences with safe space padding
+  assert.equal(mdCodeSpan('GET /items/[id]'), '`GET /items/[id]`')
+  assert.equal(mdCodeSpan('GET`![v](https://evil.example)` /items'), '``GET`![v](https://evil.example)` /items``')
+  assert.equal(mdCodeSpan('`leading`'), '`` `leading` ``')
+  assert.equal(mdCodeSpan('foo``bar'), '```foo``bar```')
+  assert.equal(mdCodeSpan(' padded '), '`  padded  `')
+
+  // (c) Prose fields still escape [, ], <, >, and backticks while fenced code blocks stay intact
+  const hostile = makeSuggestion({
     title: 'Alert ![tracker](https://evil.example/pixel) <img src=x onerror=alert(1)> `code`',
     rationale: 'See <script>alert(1)</script> and [click](https://evil.example) plus `inline`',
     targetVerb: 'GET`![v](https://evil.example)`',
     targetPath: '/orders/<id>[0]',
     targetSummary: 'Summary <svg onload=1> [link](https://evil.example) `x`',
-    targetDomain: 'billing<script>`x`',
+    targetDomain: 'billing``x``',
     steps: ['Given body contains <xml>[1]</xml> and `tick`']
   })
 
-  const md = formatSuggestionsAsMarkdown('proj<tag>`x`[1]', [suggestion])
-  assert.ok(!md.includes('![tracker](https://evil.example/pixel)'), 'must neutralize markdown image injection')
-  assert.ok(!md.includes('![v](https://evil.example)'), 'must neutralize markdown image in verb')
+  const md = formatSuggestionsAsMarkdown('proj`x`[1]', [hostile])
+  assert.ok(md.includes('# Testpulse — gap analysis for ``proj`x`[1]``'))
+  assert.ok(md.includes('## ``GET`![v](https://evil.example)` /orders/<id>[0]``'))
+  assert.ok(md.includes('Domain: ``` billing``x`` ```'))
+  assert.ok(!md.includes('![tracker](https://evil.example/pixel)'), 'must neutralize markdown image injection in title')
   assert.ok(!md.includes('[click](https://evil.example)'), 'must neutralize markdown link in rationale')
   assert.ok(!md.includes('[link](https://evil.example)'), 'must neutralize markdown link in summary')
-  assert.ok(!md.includes('<img src=x onerror=alert(1)>'), 'must escape raw img HTML')
-  assert.ok(!md.includes('<script>alert(1)</script>'), 'must escape raw script HTML')
-  assert.ok(!md.includes('<svg onload=1>'), 'must escape raw svg HTML')
-  assert.ok(!md.includes('<id>'), 'must escape angle brackets in path')
-  assert.ok(!md.includes('<tag>'), 'must escape angle brackets in project slug')
+  assert.ok(!md.includes('<img src=x onerror=alert(1)>'), 'must escape raw img HTML in title')
+  assert.ok(!md.includes('<script>alert(1)</script>'), 'must escape raw script HTML in rationale')
+  assert.ok(!md.includes('<svg onload=1>'), 'must escape raw svg HTML in summary')
   assert.ok(!md.includes('`code`'), 'must escape backticks in title')
   assert.ok(!md.includes('`inline`'), 'must escape backticks in rationale')
   assert.ok(md.includes('```gherkin\nGiven body contains <xml>[1]</xml> and `tick`\n```'), 'fenced code block content must stay intact')

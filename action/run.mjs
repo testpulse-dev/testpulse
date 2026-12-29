@@ -93,6 +93,11 @@ export function renderSecurityCoverageMarkdown(report) {
     `### Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks)`,
     ''
   ]
+  const parseErrors = Array.isArray(report.parseErrors) ? report.parseErrors : []
+  if (parseErrors.length > 0) {
+    lines.push(`⚠️ **${parseErrors.length}** test file(s) failed to parse during security-coverage analysis; coverage results may be incomplete.`)
+    lines.push('')
+  }
   if (Array.isArray(report.rows) && report.rows.length > 0) {
     lines.push('| ENDPOINT | AUTH | 401 | 403 | BOLA | INPUT |')
     lines.push('| --- | :---: | :---: | :---: | :---: | :---: |')
@@ -366,6 +371,12 @@ export async function main(env = process.env, deps = {}) {
     if (inp.minScore > 0 && score < inp.minScore) fail(`score ${score} is below min-score ${inp.minScore}`)
     if (secReport) {
       const gaps = Array.isArray(secReport.gaps) ? secReport.gaps : []
+      const secParseErrors = Array.isArray(secReport.parseErrors) ? secReport.parseErrors : []
+      if (secParseErrors.length > 0) {
+        const msg = `${secParseErrors.length} test file(s) failed to parse during security-coverage analysis`
+        if (inp.minSecurityCoverage > 0 || inp.failOnSecurityGap !== 'none') fail(msg)
+        else warn(msg)
+      }
       if (inp.failOnSecurityGap === 'critical' && gaps.some(g => g.severity === 'critical')) {
         fail('critical security coverage gap(s) found (fail-on-security-gap: critical)')
       } else if (inp.failOnSecurityGap === 'warning' && gaps.some(g => g.severity === 'critical' || g.severity === 'warning')) {

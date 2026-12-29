@@ -1,9 +1,9 @@
-import { eq, inArray, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { coverageTargets, runEndpoints, runs } from '../db/schema.js'
 import { chunked } from '../db/chunks.js'
-import { recentRunIds } from '../db/history.js'
+import { historyRunLimit, recentRunIds } from '../db/history.js'
 import { indexTargets } from '../path-match.js'
 
 export const coverageTargetsSchema = z.object({
@@ -63,7 +63,27 @@ export async function upsertCoverageTargets(
   })
 }
 
-async function loadEndpointRowsByRun(projectId: string) {
+export function buildCoverageHistoryRunIdsQuery(projectId: string, limit?: number, offset = 0) {
+  const maxRuns = historyRunLimit()
+  const safeOffset = Math.max(0, offset)
+  const boundedLimit = limit === undefined
+    ? maxRuns
+    : Math.min(Math.max(1, limit), maxRuns + 1)
+  return db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(and(
+      eq(runs.projectId, projectId),
+      sql`EXISTS (SELECT 1 FROM ${runEndpoints} WHERE ${runEndpoints.runId} = ${runs.id})`
+    ))
+    .orderBy(desc(runs.createdAt), desc(runs.id))
+    .limit(boundedLimit)
+    .offset(safeOffset)
+}
+
+async function loadEndpointRowsByRun(
+  runIdsSubquery: ReturnType<typeof recentRunIds> | ReturnType<typeof buildCoverageHistoryRunIdsQuery>
+) {
   const endpointRows = await db
     .select({
       runId: runEndpoints.runId,
@@ -73,7 +93,7 @@ async function loadEndpointRowsByRun(projectId: string) {
     })
     .from(runEndpoints)
     .innerJoin(runs, eq(runEndpoints.runId, runs.id))
-    .where(inArray(runs.id, recentRunIds(projectId)))
+    .where(inArray(runs.id, runIdsSubquery))
     .orderBy(runs.createdAt, runs.id)
 
   const byRun = new Map<string, { createdAt: string; calls: Array<{ verb: string; path: string }> }>()
@@ -86,10 +106,10 @@ async function loadEndpointRowsByRun(projectId: string) {
 
   return Array.from(byRun.entries())
     .map(([runId, v]) => ({ runId, ...v }))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0))
 }
 
-export async function getCoverageHistory(projectId: string) {
+export async function getCoverageHistory(projectId: string, limit?: number, offset = 0) {
   const targets = await db
     .select({ verb: coverageTargets.verb, path: coverageTargets.path, domain: coverageTargets.domain, summary: coverageTargets.summary })
     .from(coverageTargets)
@@ -97,7 +117,17 @@ export async function getCoverageHistory(projectId: string) {
   if (targets.length === 0) return { history: [], targetCount: 0 }
 
   const targetIndex = indexTargets(targets)
-  const sortedRuns = await loadEndpointRowsByRun(projectId)
+  const pageLimit = limit === undefined ? undefined : Math.min(Math.max(1, limit), historyRunLimit())
+  const runIdsSubquery = pageLimit === undefined
+    ? buildCoverageHistoryRunIdsQuery(projectId)
+    : buildCoverageHistoryRunIdsQuery(projectId, pageLimit + 1, offset)
+  const sortedRuns = await loadEndpointRowsByRun(runIdsSubquery)
+
+  const hasBaselineRun = pageLimit !== undefined && sortedRuns.length > pageLimit
+  let prevCovered = hasBaselineRun
+    ? targetIndex.covered(sortedRuns[0].calls)
+    : new Set<typeof targets[number]>()
+  const pageRuns = hasBaselineRun ? sortedRuns.slice(1) : sortedRuns
 
   const history: Array<{
     runId: string
@@ -108,8 +138,7 @@ export async function getCoverageHistory(projectId: string) {
     lost: Array<{ verb: string; path: string; domain: string | null; summary: string | null }>
   }> = []
 
-  let prevCovered = new Set<typeof targets[number]>()
-  for (const r of sortedRuns) {
+  for (const r of pageRuns) {
     const covered = targetIndex.covered(r.calls)
     const gained = [...covered].filter(t => !prevCovered.has(t))
     const lost = [...prevCovered].filter(t => !covered.has(t))
@@ -135,7 +164,7 @@ export async function getCoverageTrend(projectId: string) {
   if (targets.length === 0) return { trend: [] }
 
   const targetIndex = indexTargets(targets)
-  const sortedRuns = await loadEndpointRowsByRun(projectId)
+  const sortedRuns = await loadEndpointRowsByRun(recentRunIds(projectId))
 
   const trend = sortedRuns.map(({ runId, createdAt, calls }) => {
     const coveredCount = targetIndex.covered(calls).size

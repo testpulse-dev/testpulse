@@ -22,7 +22,7 @@ import { countTests } from './test-count.js'
 import { buildKarateContext, type KarateProjectContext } from './parsers/karate-project.js'
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
-import { isEntryInDirectoryScope } from './utils/baseline.js'
+import { collectFailedRelFiles, createDirectoryScopeMatcher } from './utils/baseline.js'
 import { fingerprintFor } from './utils/fingerprint.js'
 import { parseInlineDirectives, checkInlineSuppression } from './utils/inline-ignore.js'
 import { redactSecrets } from './utils/redact.js'
@@ -107,7 +107,8 @@ const TEST_FILENAME_RE = /\.(?:spec|test|e2e|pw|api|int)\.(?:[cm]?[jt]sx?)$/i
 const PLAYWRIGHT_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]@playwright\/test['"]/
 const SUPERTEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]supertest['"]/
 const VITEST_OR_JEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"](?:vitest|@jest\/globals)['"]/
-const RELATIVE_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]|import\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)|require\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g
+export const RELATIVE_IMPORT_RE =
+  /(?:^|[;\r\n]|\*\/)[ \t]*(?:import|export)[ \t]+(?:(?:(?:type[ \t]+)?\{[^'"};]{1,500}\}|[^\s'"\r\n](?:[^'"\r\n;]{0,298}[^\s'"\r\n])?)[ \t]+from[ \t]+)?['"](\.\.?\/[^'"\r\n]{1,500})['"]|import[ \t]*\([ \t]*['"](\.\.?\/[^'"\r\n]{1,500})['"][ \t]*\)|require[ \t]*\([ \t]*['"](\.\.?\/[^'"\r\n]{1,500})['"][ \t]*\)/g
 
 function looksLikeJsOrTs(file: string): boolean {
   return /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(file)
@@ -646,8 +647,14 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   const staleIgnoreFingerprints: string[] = []
   if (!isPartialScan && resolved.ignores) {
     const ignoreRoot = resolved.configDir ? path.dirname(resolved.configDir) : fingerprintBase
+    const inDirScope = createDirectoryScopeMatcher(baseDir, ignoreRoot)
+    const failedRelFiles = collectFailedRelFiles(results, ignoreRoot)
     for (const entry of resolved.ignores.ignores) {
-      if (!isEntryInDirectoryScope(entry.file, baseDir, ignoreRoot)) continue
+      if (!inDirScope(entry.file)) continue
+      if (failedRelFiles.size > 0) {
+        const normEntryFile = entry.file?.replace(/\\/g, '/').replace(/^\.\//, '')
+        if (!normEntryFile || failedRelFiles.has(normEntryFile)) continue
+      }
       if (!seenFingerprints.has(entry.fingerprint)) staleIgnoreFingerprints.push(entry.fingerprint)
     }
   }

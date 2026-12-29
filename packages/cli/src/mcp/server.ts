@@ -1,25 +1,22 @@
-import { execFile } from 'child_process'
 import { readFileSync } from 'fs'
 import { realpath, stat } from 'fs/promises'
 import path from 'path'
 import type { Readable, Writable } from 'stream'
-import { promisify } from 'util'
 import { analyzeDirectory } from '../analyzer.js'
-import { diffOpenApiTargets, parseOpenApiContent, parseOpenApiFile } from '../openapi.js'
+import { readOpenApiAtRef } from '../commands/shared.js'
+import { diffOpenApiTargets, parseOpenApiFile } from '../openapi.js'
 import { RULE_REGISTRY } from '../rule-registry.js'
 import { computeScore } from '../scoring.js'
 import { computeSecurityCoverage } from '../security/coverage.js'
-import { isEntryInDirectoryScope, partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { collectFailedRelFiles, createDirectoryScopeMatcher, partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
 import { redactSecrets } from '../utils/redact.js'
 import { isInsideBoundary } from '../utils/walk.js'
 
-const execFileAsync = promisify(execFile)
 const PROTOCOL_VERSION = '2025-03-26'
 const MAX_LINE_BYTES = 2 * 1024 * 1024
 const MAX_PENDING_REQUESTS = 32
 const MAX_OUTPUT_CHARS = 512 * 1024
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000
-const GIT_REF_RE = /^(?!-)[A-Za-z0-9_./~^@-]+$/
 
 const SERVER_VERSION: string = (() => {
   try {
@@ -235,9 +232,12 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
       const baselineRoot = path.dirname(path.dirname(outcome.config.baselinePath))
       const targetIsFile = await stat(targetDir).then(st => st.isFile()).catch(() => false)
       const partialScan = Boolean(onlyFiles && onlyFiles.length > 0) || targetIsFile || !isInsideBoundary(targetDir, baselineRoot)
+      const inDirScope = createDirectoryScopeMatcher(targetDir, baselineRoot)
+      const failedFiles = collectFailedRelFiles(outcome.results, baselineRoot)
       const part = partitionWithBaseline(outcome.results, baseline, {
         partialScan,
-        inScope: entry => isEntryInDirectoryScope(entry.file, targetDir, baselineRoot)
+        inScope: entry => inDirScope(entry.file),
+        failedFiles
       })
       activeResults = part.newResults
       baselineSummary = {
@@ -265,8 +265,8 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   const warning = allIssues.filter(i => i.severity === 'warning').length
   const info = allIssues.filter(i => i.severity === 'info').length
   const parseErrors = activeResults
-    .filter(r => Boolean(r.parseError))
-    .map(r => ({ file: path.relative(realRoot, r.file).replace(/\\/g, '/'), error: r.parseError! }))
+    .filter((r): r is typeof r & { parseError: string } => Boolean(r.parseError))
+    .map(r => ({ file: path.relative(realRoot, r.file).replace(/\\/g, '/'), error: r.parseError }))
   const clean = activeResults.filter(r => r.issues.length === 0 && !r.parseError).length
   const details = computeScore({
     tests: activeResults.reduce((n, r) => n + (r.tests ?? 0), 0),
@@ -315,73 +315,26 @@ async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRo
 
   if (typeof args.openapiBase === 'string' && args.openapiBase.trim()) {
     baseRef = args.openapiBase.trim()
-    if (!GIT_REF_RE.test(baseRef)) {
-      throw new Error('openapiBase must be a plain git ref')
-    }
-    const { stdout: topRaw } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: path.dirname(specFile),
-      encoding: 'utf-8',
-      timeout: toolTimeoutMs
+    const baseTargets = await readOpenApiAtRef(specFile, baseRef, {
+      rootBoundary: realRoot,
+      timeoutMs: toolTimeoutMs
     })
-    const top = await realpath(topRaw.trim())
-    if (!isInsideBoundary(top, realRoot)) {
-      throw new Error('git repository root escapes workspace root')
-    }
-    if (!isInsideBoundary(specFile, top)) {
-      throw new Error('OpenAPI spec escapes git repository root')
-    }
-    try {
-      await execFileAsync('git', ['rev-parse', '--verify', `${baseRef}^{commit}`], {
-        cwd: top,
-        encoding: 'utf-8',
-        timeout: toolTimeoutMs
-      })
-    } catch {
-      throw new Error(`git ref "${baseRef}" not found`)
-    }
-    let baseCommit = baseRef
-    try {
-      const { stdout: mbRaw } = await execFileAsync('git', ['merge-base', baseRef, 'HEAD'], {
-        cwd: top,
-        encoding: 'utf-8',
-        timeout: toolTimeoutMs
-      })
-      const mb = mbRaw.trim()
-      if (mb) baseCommit = mb
-    } catch {
-      // Fall back to `baseRef` when HEAD is unborn or shares no common ancestor.
-    }
-    const relSpec = path.relative(top, specFile).replace(/\\/g, '/')
-    let baseRaw = ''
-    try {
-      const { stdout } = await execFileAsync('git', ['show', `${baseCommit}:${relSpec}`], {
-        cwd: top,
-        encoding: 'utf-8',
-        maxBuffer: 16 * 1024 * 1024,
-        timeout: toolTimeoutMs
-      })
-      baseRaw = stdout
-    } catch (err) {
-      const stderr = err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : ''
-      if (/exists on disk, but not in|does not exist in|path .* does not exist/i.test(stderr)) {
-        baseRaw = ''
-      } else {
-        throw new Error(`could not read "${relSpec}" at ${baseCommit}: ${stderr.trim() || (err instanceof Error ? err.message.split('\n')[0] : String(err))}`)
-      }
-    }
-    const baseTargets = baseRaw ? parseOpenApiContent(baseRaw, specFile.endsWith('.json')) : []
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
   const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, rootBoundary: realRoot, endpointsOnly: true })
+  const parseErrors = outcome.results
+    .filter((r): r is typeof r & { parseError: string } => Boolean(r.parseError))
+    .map(r => ({ file: path.relative(realRoot, r.file).replace(/\\/g, '/'), error: r.parseError }))
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
-  const summary = `Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks, ${report.gaps.length} gap(s)${baseRef ? `, diff vs ${baseRef}: ${targets.length}/${totalOperations} operations` : ''}).`
+  const summary = `Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks, ${report.gaps.length} gap(s)${baseRef ? `, diff vs ${baseRef}: ${targets.length}/${totalOperations} operations` : ''}${parseErrors.length > 0 ? `, ${parseErrors.length} parse error(s)` : ''}).`
   return formatToolResult(summary, {
     coveragePct: report.coveragePct,
     satisfiedChecks: report.satisfiedChecks,
     applicableChecks: report.applicableChecks,
     ...(baseRef ? { baseRef, changedOperations: targets.length, totalOperations } : {}),
+    ...(parseErrors.length > 0 ? { parseErrors } : {}),
     gaps: report.gaps.map(g => ({
       check: g.check,
       severity: g.severity,

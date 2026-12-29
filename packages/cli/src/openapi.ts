@@ -2,7 +2,9 @@ import { readFile, stat } from 'fs/promises'
 import yaml from 'js-yaml'
 
 const MAX_OPENAPI_BYTES = 10 * 1024 * 1024
-const MAX_SCHEMA_VISITS = 5_000
+const MAX_SPEC_SCHEMA_VISITS = 25_000
+const MAX_CONSTRAINTS_PER_OP = 200
+const MAX_OPERATIONS = 2_000
 const VERBS = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'trace']
 
 export interface OpenApiTarget {
@@ -76,12 +78,13 @@ function schemaConstraints(
   root: Json,
   schema: Json | undefined,
   name: string,
-  out: string[],
+  out: Set<string>,
+  budget: { visits: number },
   depth = 0,
-  visited = new Map<object, Set<string>>(),
-  budget = { visits: 0 }
+  visited = new Map<object, Set<string>>()
 ): void {
-  if (budget.visits >= MAX_SCHEMA_VISITS) return
+  if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) return
+  budget.visits++
   const sc = deref(root, schema)
   if (!sc || typeof sc !== 'object' || depth > 6) return
   let seenNames = visited.get(sc)
@@ -91,51 +94,66 @@ function schemaConstraints(
     visited.set(sc, seenNames)
   }
   seenNames.add(name)
-  budget.visits++
 
-  if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
+  if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined) && out.size < MAX_CONSTRAINTS_PER_OP) {
+    out.add(name)
+  }
   for (const comb of ['allOf', 'oneOf', 'anyOf'] as const) {
     if (Array.isArray(sc[comb])) {
       for (const sub of sc[comb]) {
-        if (budget.visits >= MAX_SCHEMA_VISITS) return
-        schemaConstraints(root, sub, name, out, depth + 1, visited, budget)
+        if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) return
+        schemaConstraints(root, sub, name, out, budget, depth + 1, visited)
       }
     }
   }
   if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
     const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
     for (const [prop, child] of Object.entries<Json>(sc.properties)) {
-      if (budget.visits >= MAX_SCHEMA_VISITS) return
-      const before = out.length
-      schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1, visited, budget)
-      if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
+      if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) return
+      const before = out.size
+      schemaConstraints(root, child, `${name}.${prop}`, out, budget, depth + 1, visited)
+      if (out.size === before && required.has(prop) && out.size < MAX_CONSTRAINTS_PER_OP) {
+        out.add(`${name}.${prop}`)
+      }
     }
   }
-  if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1, visited, budget)
+  if (sc.items && typeof sc.items === 'object') {
+    if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) return
+    schemaConstraints(root, sc.items, `${name}[]`, out, budget, depth + 1, visited)
+  }
 }
 
-function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
-  const out: string[] = []
-  const params = [
-    ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
-    ...(Array.isArray(op.parameters) ? op.parameters : [])
-  ]
-  for (const raw of params) {
-    const param = deref(root, raw)
-    if (!param) continue
-    // path params are always required by definition, so `required` only signals a constraint for other locations
-    const before = out.length
-    schemaConstraints(root, param.schema ?? param, `${param.in}:${param.name}`, out)
-    if (out.length === before && param.required && param.in !== 'path') out.push(`${param.in}:${param.name}`)
+function constrainedInputsOf(root: Json, pathItem: Json, op: Json, budget: { visits: number }): string[] {
+  if (budget.visits >= MAX_SPEC_SCHEMA_VISITS) return []
+  const out = new Set<string>()
+  for (const list of [pathItem.parameters, op.parameters]) {
+    if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) break
+    if (!Array.isArray(list)) continue
+    for (const raw of list) {
+      if (budget.visits >= MAX_SPEC_SCHEMA_VISITS || out.size >= MAX_CONSTRAINTS_PER_OP) break
+      budget.visits++
+      const param = deref(root, raw)
+      if (!param || typeof param !== 'object') continue
+      // path params are always required by definition, so `required` only signals a constraint for other locations
+      const before = out.size
+      schemaConstraints(root, param.schema ?? param, `${param.in}:${param.name}`, out, budget)
+      if (out.size === before && param.required && param.in !== 'path' && out.size < MAX_CONSTRAINTS_PER_OP) {
+        out.add(`${param.in}:${param.name}`)
+      }
+    }
   }
-  const body = deref(root, op.requestBody)
-  const content = body?.content && typeof body.content === 'object' ? body.content as Json : undefined
-  if (content) {
-    const media = content['application/json'] ?? Object.values(content)[0]
-    schemaConstraints(root, media?.schema, 'body', out)
-    if (body?.required && out.every(o => !o.startsWith('body'))) out.push('body')
+  if (budget.visits < MAX_SPEC_SCHEMA_VISITS && out.size < MAX_CONSTRAINTS_PER_OP) {
+    const body = deref(root, op.requestBody)
+    const content = body?.content && typeof body.content === 'object' ? body.content as Json : undefined
+    if (content) {
+      const media = content['application/json'] ?? Object.values(content)[0]
+      schemaConstraints(root, media?.schema, 'body', out, budget)
+      if (body?.required && ![...out].some(o => o.startsWith('body')) && out.size < MAX_CONSTRAINTS_PER_OP) {
+        out.add('body')
+      }
+    }
   }
-  return [...new Set(out)]
+  return [...out]
 }
 
 function expandBasePath(parsed: Json): string {
@@ -274,21 +292,27 @@ function locateOperations(raw: string, isJson: boolean): Map<string, number> {
 }
 
 export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget[] {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_OPENAPI_BYTES) {
+    throw new Error(`OpenAPI spec exceeds ${MAX_OPENAPI_BYTES} byte limit`)
+  }
   const loaded = (isJson ? JSON.parse(raw) : yaml.load(raw)) as unknown
   if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) return []
   const parsed = loaded as Json
   const locations = locateOperations(raw, isJson)
 
   const targets: OpenApiTarget[] = []
+  const schemaBudget = { visits: 0 }
   const basePath = expandBasePath(parsed)
   const paths = parsed.paths && typeof parsed.paths === 'object' && !Array.isArray(parsed.paths) ? parsed.paths : {}
   const globalSecurity = isSecurityRequired(parsed.security)
 
   for (const [rawPath, methodsRaw] of Object.entries(paths)) {
+    if (targets.length >= MAX_OPERATIONS) break
     const pathItem = deref(parsed, methodsRaw as Json)
     if (!pathItem || typeof pathItem !== 'object' || Array.isArray(pathItem)) continue
     const normalisedPath = normalisePath(rawPath)
     for (const [verb, opRaw] of Object.entries<unknown>(pathItem)) {
+      if (targets.length >= MAX_OPERATIONS) break
       if (!VERBS.includes(verb.toLowerCase())) continue
       const op = deref(parsed, opRaw && typeof opRaw === 'object' && !Array.isArray(opRaw) ? opRaw as Json : undefined) ?? {}
       const secured = Array.isArray(op.security) ? isSecurityRequired(op.security) : globalSecurity
@@ -308,7 +332,7 @@ export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget
         basePath,
         responseCodes: Object.keys(responses),
         hasObjectId: hasObjectIdParam(rawPath),
-        constrainedInputs: constrainedInputsOf(parsed, pathItem, op)
+        constrainedInputs: constrainedInputsOf(parsed, pathItem, op, schemaBudget)
       })
     }
   }

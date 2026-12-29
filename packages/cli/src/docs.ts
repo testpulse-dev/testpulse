@@ -34,8 +34,8 @@ function chunkBySize(text: string, filename: string): DocChunk[] {
   return chunks
 }
 
-function chunkByHeadings(text: string): DocChunk[] {
-  const headingRe = /^(#{1,3}\s.+|[A-Z][A-Z\s]{3,}[A-Z])$/gm
+export function chunkByHeadings(text: string): DocChunk[] {
+  const headingRe = /^(#{1,3}[ \t]+.+|[A-Z][A-Z \t]{3,}[A-Z])$/gm
   const chunks: DocChunk[] = []
   let lastIdx = 0
   let lastHeading: string | null = null

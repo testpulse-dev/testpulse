@@ -1,45 +1,14 @@
 import path from 'path'
 import type { AnalysisResult, EndpointCoverage, ScenarioRunResult } from './types.js'
 import type { Summary } from './reporter/index.js'
+import { readBoundedText } from './utils/http.js'
 import { redactSecrets } from './utils/redact.js'
 import { oneLine } from './utils/text.js'
 
+export { readBoundedText }
+
 export const HTTP_TIMEOUT_MS = 30_000
 export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-
-export async function readBoundedText(res: Response, maxBytes: number, label = 'HTTP response'): Promise<string> {
-  const cl = res.headers.get('content-length')
-  if (cl !== null) {
-    const clNum = Number(cl)
-    if (Number.isFinite(clNum) && clNum > maxBytes) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`${label} exceeded ${maxBytes} byte limit`)
-    }
-  }
-  if (!res.body) {
-    const text = await res.text()
-    if (Buffer.byteLength(text, 'utf-8') > maxBytes) throw new Error(`${label} exceeded ${maxBytes} byte limit`)
-    return text
-  }
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        throw new Error(`${label} exceeded ${maxBytes} byte limit`)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks).toString('utf-8')
-}
 
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase()

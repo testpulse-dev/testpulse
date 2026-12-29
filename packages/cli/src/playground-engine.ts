@@ -21,8 +21,8 @@ export interface PlaygroundResult {
   parseError?: string
 }
 
-const KARATE_FILE_RE = /^\s*(?:@[\w.-]+\s+)*(?:Feature|Scenario(?: Outline)?|Background)\s*:/m
-const KARATE_STEP_RE = /^\s*\*\s+(?:url|def|path|method|request|match|status|configure|print)\b/m
+const KARATE_FILE_RE = /^[ \t]*(?:@[\w.-]+[ \t]+){0,20}(?:Feature|Scenario(?: Outline)?|Background)[ \t]*:/m
+const KARATE_STEP_RE = /^[ \t]*\*[ \t]+(?:url|def|path|method|request|match|status|configure|print)\b/m
 
 function detectFramework(source: string, requested?: PlaygroundFramework, fileName?: string): 'playwright' | 'karate' {
   if (requested === 'playwright' || requested === 'karate') return requested

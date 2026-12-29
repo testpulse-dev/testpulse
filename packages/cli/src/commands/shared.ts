@@ -1,8 +1,13 @@
-import { execFileSync } from 'child_process'
+import { execFile, execFileSync } from 'child_process'
 import { mkdirSync, realpathSync, statSync, writeFileSync } from 'fs'
+import { realpath } from 'fs/promises'
 import path from 'path'
-import { parseArgs, type ParseArgsConfig } from 'util'
+import { parseArgs, promisify, type ParseArgsConfig } from 'util'
 import { parseOpenApiContent, type OpenApiTarget } from '../openapi.js'
+import { isInsideBoundary } from '../utils/walk.js'
+
+const execFileAsync = promisify(execFile)
+const MISSING_IN_REF_RE = /exists on disk, but not in|does not exist in|path .* does not exist/i
 
 export const GIT_REF_RE = /^(?!-)[A-Za-z0-9_./~^@-]+$/
 
@@ -68,68 +73,79 @@ export function changedSinceFilter(ref: string, target: string): (file: string) 
  * Load an OpenAPI spec at the merge-base with `ref` (falling back to `ref` itself when merge-base is unavailable).
  * Verifies the ref exists first so typos fail clearly; returns `[]` only if the file did not exist at the base commit.
  */
-export function readOpenApiAtRef(specFile: string, ref: string, flagName = '--openapi-base'): OpenApiTarget[] {
-  validateGitRef(ref, flagName)
-  const resolvedSpec = canonical(specFile)
-  let top: string
+export async function readOpenApiAtRef(
+  specFile: string,
+  ref: string,
+  opts: { rootBoundary?: string; timeoutMs?: number } = {}
+): Promise<OpenApiTarget[]> {
+  if (!GIT_REF_RE.test(ref)) {
+    throw new Error('invalid git ref')
+  }
+  const resolvedSpec = await realpath(specFile).catch(() => path.resolve(specFile))
+  const execOpts = {
+    encoding: 'utf-8' as const,
+    ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {})
+  }
+
+  let topRaw: string
   try {
-    top = canonical(
-      execFileSync('git', ['rev-parse', '--show-toplevel'], {
-        cwd: path.dirname(resolvedSpec),
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe']
-      }).trim()
-    )
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: path.dirname(resolvedSpec),
+      ...execOpts
+    })
+    topRaw = stdout.trim()
   } catch (err) {
-    console.error(`${flagName} failed: not inside a git repository (${err instanceof Error ? err.message.split('\n')[0] : err})`)
-    process.exit(2)
+    throw new Error(`not inside a git repository (${err instanceof Error ? err.message.split('\n')[0] : String(err)})`)
+  }
+  const top = await realpath(topRaw).catch(() => path.resolve(topRaw))
+  if (opts.rootBoundary !== undefined) {
+    const boundary = opts.rootBoundary
+    const realBoundary = await realpath(boundary).catch(() => path.resolve(boundary))
+    if (!isInsideBoundary(top, realBoundary)) {
+      throw new Error('git repository root escapes workspace root')
+    }
+  }
+  if (!isInsideBoundary(resolvedSpec, top)) {
+    throw new Error(`OpenAPI spec "${specFile}" is outside the git repository`)
   }
 
   try {
-    execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
+    await execFileAsync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
       cwd: top,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe']
+      ...execOpts
     })
   } catch {
-    console.error(`${flagName} failed: git ref "${ref}" not found (CI needs fetch-depth: 0)`)
-    process.exit(2)
+    throw new Error(`git ref "${ref}" not found (CI needs fetch-depth: 0)`)
   }
 
   let baseCommit = ref
   try {
-    const mb = execFileSync('git', ['merge-base', ref, 'HEAD'], {
+    const { stdout: mbRaw } = await execFileAsync('git', ['merge-base', ref, 'HEAD'], {
       cwd: top,
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    }).trim()
+      ...execOpts
+    })
+    const mb = mbRaw.trim()
     if (mb) baseCommit = mb
   } catch {
     // Fall back to `ref` when HEAD is unborn or shares no common ancestor.
   }
 
   const relSpec = path.relative(top, resolvedSpec).replace(/\\/g, '/')
-  if (relSpec.startsWith('..') || path.isAbsolute(relSpec)) {
-    console.error(`${flagName} failed: OpenAPI spec "${specFile}" is outside the git repository`)
-    process.exit(2)
-  }
-
   let baseRaw = ''
   try {
-    baseRaw = execFileSync('git', ['show', `${baseCommit}:${relSpec}`], {
+    const { stdout } = await execFileAsync('git', ['show', `${baseCommit}:${relSpec}`], {
       cwd: top,
-      encoding: 'utf-8',
       maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe']
+      ...execOpts
     })
+    baseRaw = stdout
   } catch (err) {
-    const stderr = (err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : '')
-    if (/exists on disk, but not in|does not exist in|path .* does not exist/i.test(stderr)) {
+    const stderr = err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : ''
+    if (MISSING_IN_REF_RE.test(stderr)) {
       // Spec file did not exist at the base ref: treat all current endpoints as newly added.
       return []
     }
-    console.error(`${flagName} failed: could not read "${relSpec}" at ${baseCommit}: ${stderr.trim() || (err instanceof Error ? err.message.split('\n')[0] : String(err))}`)
-    process.exit(2)
+    throw new Error(`could not read "${relSpec}" at ${baseCommit}: ${stderr.trim() || (err instanceof Error ? err.message.split('\n')[0] : String(err))}`)
   }
   return baseRaw ? parseOpenApiContent(baseRaw, resolvedSpec.endsWith('.json')) : []
 }

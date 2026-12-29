@@ -44,3 +44,29 @@ test('behind a proxy, client-written X-Forwarded-For entries do not evade the ra
 test('without a proxy the header is ignored, and localhost has no exemption', async () => {
   assert.equal(await limitedRequests('/api/admin/session', i => `10.0.${i}.1`, 'false', '127.0.0.1'), 10)
 })
+
+test('API-only mode (staticDir: false) rate-limits unmatched 404 routes', async () => {
+  delete process.env.TRUST_PROXY
+  const { buildApp } = await import('../src/app.js')
+  const app = await buildApp({ logger: false, staticDir: false })
+  try {
+    let notFound = 0
+    let limited = 0
+    for (let i = 0; i < 210; i++) {
+      const res = await app.inject({ method: 'GET', url: '/api/does-not-exist', remoteAddress: '198.51.100.77' })
+      if (res.statusCode === 404) {
+        notFound++
+        assert.deepEqual(res.json(), { error: 'Not found' })
+        assert.equal(res.headers['cache-control'], 'no-store')
+      } else if (res.statusCode === 429) {
+        limited++
+      } else {
+        assert.fail(`unexpected status ${res.statusCode} on unmatched API-only route`)
+      }
+    }
+    assert.equal(notFound, 200)
+    assert.equal(limited, 10)
+  } finally {
+    await app.close()
+  }
+})

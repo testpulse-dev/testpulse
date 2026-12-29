@@ -89,13 +89,19 @@ export async function buildApp(opts: { logger?: boolean; staticDir?: string | fa
   const staticDir = resolveStaticDir(opts.staticDir)
   if (staticDir) {
     registerStaticFrontend(app, staticDir)
-  } else if (
-    opts.staticDir === undefined &&
-    process.env.STATIC_DIR &&
-    process.env.STATIC_DIR.trim() !== '' &&
-    !isStaticDisabledValue(process.env.STATIC_DIR)
-  ) {
-    app.log.warn({ staticDir: process.env.STATIC_DIR }, 'STATIC_DIR is set but index.html was not found; static frontend disabled')
+  } else {
+    if (
+      opts.staticDir === undefined &&
+      process.env.STATIC_DIR &&
+      process.env.STATIC_DIR.trim() !== '' &&
+      !isStaticDisabledValue(process.env.STATIC_DIR)
+    ) {
+      app.log.warn({ staticDir: process.env.STATIC_DIR }, 'STATIC_DIR is set but index.html was not found; static frontend disabled')
+    }
+    app.setNotFoundHandler(
+      { preHandler: app.rateLimit() },
+      async (_req, reply) => reply.code(404).send({ error: 'Not found' })
+    )
   }
 
   return app

@@ -317,8 +317,10 @@ function parseStatusCodesFromExpr(expr: string): number[] {
   return codes
 }
 
+const NON_EXACT_MATCHER_RE = /\b(?:not|lessThan|lessThanOrEqualTo|greaterThan|greaterThanOrEqualTo|notNullValue|anything|nullValue)\s*\(/i
+
 function extractStatusFromMatcherExpr(expr: string): number | null {
-  if (/\bnot\s*\(/i.test(expr)) return null
+  if (NON_EXACT_MATCHER_RE.test(expr)) return null
   const codes = parseStatusCodesFromExpr(expr)
   if (codes.length === 1) return codes[0]
   return normalizeHomogeneousStatusSet(codes)
@@ -337,8 +339,14 @@ function extractStatusFromStatement(stmt: string): number | null {
   return null
 }
 
-function extractVarStatusFromMethod(stmts: JavaStatement[], startIdx: number, varName: string): number | null {
+function extractVarStatusFromMethod(
+  stmts: JavaStatement[],
+  startIdx: number,
+  varName: string,
+  maskedBody?: string
+): number | null {
   const escVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const reassignRe = new RegExp(`(?:^|[;\\s])${escVar}\\s*=\\s*(?!=)`)
   const thenRe = new RegExp(`\\b${escVar}\\s*\\.\\s*(?:then\\s*\\(\\s*\\)\\s*[\\s\\S]{0,200})?statusCode\\s*\\(`)
   const assertEqualsRe = new RegExp(`\\bassertEquals\\s*\\(\\s*([^,]+)\\s*,\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)`)
   const assertThatHamcrestRe = new RegExp(`\\bassertThat\\s*\\(\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)\\s*,\\s*([^;]+)\\)`)
@@ -346,21 +354,23 @@ function extractVarStatusFromMethod(stmts: JavaStatement[], startIdx: number, va
 
   for (let i = startIdx + 1; i < stmts.length; i++) {
     const s = stmts[i].text
-    if (thenRe.test(s)) {
-      const status = extractStatusFromStatement(s)
+    const masked = maskedBody ? maskedBody.slice(stmts[i].offset, stmts[i].end) : s
+    if (reassignRe.test(masked)) break
+    if (thenRe.test(masked)) {
+      const status = extractStatusFromStatement(masked)
       if (status !== null) return status
     }
-    const eqM = assertEqualsRe.exec(s)
+    const eqM = assertEqualsRe.exec(masked)
     if (eqM) {
       const code = extractStatusFromMatcherExpr(eqM[1])
       if (code !== null) return code
     }
-    const hamM = assertThatHamcrestRe.exec(s)
+    const hamM = assertThatHamcrestRe.exec(masked)
     if (hamM) {
       const code = extractStatusFromMatcherExpr(hamM[1])
       if (code !== null) return code
     }
-    const ajM = assertJRe.exec(s)
+    const ajM = assertJRe.exec(masked)
     if (ajM) {
       const code = extractStatusFromMatcherExpr(ajM[1])
       if (code !== null) return code
@@ -592,16 +602,16 @@ export function extractRestAssuredEndpoints(source: string, filePath: string, pa
       const call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs)
       if (!call) continue
 
-      let status = extractStatusFromStatement(stmt.text)
+      let status = extractStatusFromStatement(maskedStmt)
       if (status === null) {
-        const assignM = /(?:Response|ValidatableResponse|var)\s+(\w+)\s*=|^\s*(\w+)\s*=/.exec(stmt.text)
+        const assignM = /(?:Response|ValidatableResponse|var)\s+(\w+)\s*=|^\s*(\w+)\s*=/.exec(maskedStmt)
         const varName = assignM?.[1] ?? assignM?.[2]
         if (varName) {
-          status = extractVarStatusFromMethod(stmts, i, varName)
+          status = extractVarStatusFromMethod(stmts, i, varName, maskedBody)
         }
       }
 
-      const authMarker = /\.auth\s*\(\s*\)\s*\.\s*(?:oauth2|basic|digest|preemptive)\s*\(/.test(stmt.text)
+      const authMarker = /\.auth\s*\(\s*\)\s*\.\s*(?:oauth2|basic|digest|preemptive)\s*\(/.test(maskedStmt)
         ? '\nAuthorization'
         : ''
       const contextText = `${stmt.text}${authMarker}\n${rawBody}`

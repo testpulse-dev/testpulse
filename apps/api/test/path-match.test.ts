@@ -34,3 +34,25 @@ test('the most specific path wins and the verb must match', () => {
   assert.deepEqual(hit('POST', '/users'), [])
   assert.equal(indexTargets(targets, []).covered([{ verb: 'GET', path: '/users' }, { verb: 'GET', path: '/users' }]).size, 1)
 })
+
+test('root path "/" matches /api/v1, /api/v1/, and COVERAGE_BASE_PATHS without matching non-prefix paths', () => {
+  const withRoot = [...targets, { verb: 'GET', path: '/' }]
+  const hitRoot = (verb: string, path: string, base: string[] = []) =>
+    indexTargets(withRoot, base).match({ verb, path }).map(t => t.path)
+
+  for (const p of ['/', '/api', '/api/', '/api/v1', '/api/v1/', '/v2', '/rest', '/rest/v1/']) {
+    assert.deepEqual(hitRoot('GET', p), ['/'], p)
+  }
+  for (const p of ['/shop', '/shop/', '/shop/api/v1', '/shop/api/v1/']) {
+    assert.deepEqual(hitRoot('GET', p, ['/shop']), ['/'], p)
+  }
+  // Non-prefix segments and numeric/UUID IDs must never falsely match root "/"
+  for (const p of ['/billing', '/api/billing', '/42', '/api/42', '/shop/billing']) {
+    assert.deepEqual(hitRoot('GET', p, ['/shop']), [], p)
+  }
+  assert.deepEqual(hitRoot('POST', '/api/v1/'), [])
+
+  // Most specific target still wins over "/"
+  const rootAndPrefixed = [{ verb: 'GET', path: '/' }, { verb: 'GET', path: '/api/v1' }]
+  assert.deepEqual(indexTargets(rootAndPrefixed, []).match({ verb: 'GET', path: '/api/v1/' }).map(t => t.path), ['/api/v1'])
+})

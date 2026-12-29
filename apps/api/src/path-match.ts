@@ -6,6 +6,7 @@
  */
 const PARAMETER = /^(?:\{.*\}|:.*|#\(.*\)|\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
 const BASE_SEGMENT = /^(?::id|api|rest|v\d+)$/i
+const ROOT_PREFIX_SEGMENT = /^(?:api|rest|v\d+)$/i
 
 export function normalisePath(raw: string): string {
   const segments = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/\?.*$/, '').split('/').filter(Boolean)
@@ -32,13 +33,21 @@ export function indexTargets<T extends Endpoint>(targets: T[], basePaths: string
   function match(call: Endpoint): T[] {
     const verb = call.verb.toUpperCase()
     const path = normalisePath(call.path)
-    const base = basePaths.find(b => path.startsWith(`${b}/`))
-    for (const candidate of base ? [path, path.slice(base.length)] : [path]) {
-      const segments = candidate.slice(1).split('/')
-      for (let skip = 0; skip < Math.min(segments.length, MAX_BASE_SEGMENTS + 1); skip++) {
+    const candidates: string[] = [path]
+    for (const b of basePaths) {
+      if (path === b) candidates.push('/')
+      else if (path.startsWith(`${b}/`)) candidates.push(path.slice(b.length))
+    }
+    for (const candidate of candidates) {
+      const segments = candidate === '/' ? [] : candidate.slice(1).split('/')
+      let allRootPrefixes = true
+      const maxSkip = Math.min(segments.length, MAX_BASE_SEGMENTS)
+      for (let skip = 0; skip <= maxSkip; skip++) {
+        if (skip === segments.length && segments.length > 0 && !allRootPrefixes) break
         const found = byKey.get(`${verb} /${segments.slice(skip).join('/')}`)
         if (found) return found
-        if (!BASE_SEGMENT.test(segments[skip])) break
+        if (skip === segments.length || !BASE_SEGMENT.test(segments[skip])) break
+        if (!ROOT_PREFIX_SEGMENT.test(segments[skip])) allRootPrefixes = false
       }
     }
     return []

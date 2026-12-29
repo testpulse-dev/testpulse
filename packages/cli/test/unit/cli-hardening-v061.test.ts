@@ -451,18 +451,35 @@ test('init detects Cypress, Vitest, REST Assured, emits persist-credentials: fal
 
 // ── 8. Packaging manifest contract ─────────────────────────────────────────
 
-test('packages/cli/package.json ships typescript in dependencies, mammoth in optionalDependencies, and clean string exports map', () => {
+test('packages/cli/package.json ships typescript in dependencies, mammoth in optionalDependencies, and exact transitive .d.ts exports', () => {
   assert.ok(pkg.dependencies?.typescript, 'typescript must be in dependencies')
   assert.equal(pkg.devDependencies?.typescript, undefined, 'typescript should not stay duplicated in devDependencies')
   assert.ok(pkg.optionalDependencies?.mammoth, 'mammoth must be in optionalDependencies')
   assert.equal(pkg.dependencies?.mammoth, undefined, 'mammoth should move out of dependencies')
 
+  const expectedTypes = [
+    'dist/analyzer.d.ts',
+    'dist/codebase.d.ts',
+    'dist/junit.d.ts',
+    'dist/scoring.d.ts',
+    'dist/types.d.ts',
+    'dist/utils/config.d.ts',
+    'dist/utils/glob.d.ts',
+    'dist/utils/redact.d.ts'
+  ]
   for (const key of ['.', './analyzer', './codebase', './junit', './scoring', './utils/redact']) {
-    const entry = pkg.exports?.[key]
-    assert.equal(typeof entry, 'string', `exports[${key}] must be a clean string target without dangling types`)
+    const entry = pkg.exports?.[key] as { types?: string; default?: string } | undefined
+    assert.equal(typeof entry, 'object', `exports[${key}] must declare { types, default }`)
+    assert.equal(typeof entry?.default, 'string', `exports[${key}].default must be a string`)
+    assert.equal(typeof entry?.types, 'string', `exports[${key}].types must be a string`)
+    assert.ok(pkg.files?.includes(entry.types.replace(/^\.\//, '')), `files must allowlist ${entry.types}`)
   }
-  assert.ok(pkg.files?.includes('!dist/**/*.d.ts'), 'files must keep excluding !dist/**/*.d.ts')
+  assert.ok(pkg.files?.includes('!dist/**/*.d.ts'), 'files must keep excluding !dist/**/*.d.ts before the allowlist')
+  assert.ok(pkg.files?.includes('!dist/**/*.d.ts.map'), 'files must keep excluding !dist/**/*.d.ts.map')
   assert.ok(pkg.files?.includes('!dist/**/*.map'), 'files must keep excluding !dist/**/*.map')
+  for (const dts of expectedTypes) {
+    assert.ok(pkg.files?.includes(dts), `files must allowlist transitive declaration ${dts}`)
+  }
 })
 
 // ── 9. Review Round 1 regressions ──────────────────────────────────────────

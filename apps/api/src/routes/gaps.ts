@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, desc, eq, inArray } from 'drizzle-orm'
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { db } from '../db/index.js'
@@ -12,6 +12,32 @@ import { indexTargets } from '../path-match.js'
 import { maxEndpointsPerRequest, planGapAnalysis, type PreviousAnalysis } from '../gap-plan.js'
 import { compileGlobs, MAX_GLOBS, MAX_GLOB_LENGTH, MAX_TOTAL_GLOB_LENGTH } from '../glob.js'
 import { findProjectBySlug, isValidSlug, upsertProjectBySlug } from '../services/projects.js'
+import { upsertCoverageTargets } from '../services/coverage.js'
+
+const GAP_SUGGESTIONS_LIMIT = 500
+
+export function buildListGapSuggestionsQuery(projectId: string, limit = GAP_SUGGESTIONS_LIMIT) {
+  return db
+    .select({
+      id: gapSuggestions.id,
+      targetId: gapSuggestions.targetId,
+      title: gapSuggestions.title,
+      rationale: gapSuggestions.rationale,
+      severity: gapSuggestions.severity,
+      steps: gapSuggestions.steps,
+      model: gapSuggestions.model,
+      createdAt: gapSuggestions.createdAt,
+      targetVerb: coverageTargets.verb,
+      targetPath: coverageTargets.path,
+      targetDomain: coverageTargets.domain,
+      targetSummary: coverageTargets.summary
+    })
+    .from(gapSuggestions)
+    .innerJoin(coverageTargets, eq(gapSuggestions.targetId, coverageTargets.id))
+    .where(eq(gapSuggestions.projectId, projectId))
+    .orderBy(desc(gapSuggestions.createdAt), gapSuggestions.id)
+    .limit(limit)
+}
 
 const MODEL = 'claude-haiku-4-5-20251001'
 /** Routes that spend LLM credit get a tighter rate limit than the rest of the API. */
@@ -316,33 +342,18 @@ export async function gapsRoutes(app: FastifyInstance) {
 
       let endpointsInserted = 0
       if (endpoints.length > 0) {
-        const deduped = new Map<string, { verb: string; path: string; operationId: string | null; summary: string | null; domain: string | null }>()
-        for (const e of endpoints) {
-          const verb = e.verb.toUpperCase()
-          const normPath = e.path.replace(/\{[^}]+\}/g, ':id')
-          const key = `${verb} ${normPath}`
-          if (!deduped.has(key)) {
-            deduped.set(key, {
-              verb,
-              path: normPath,
-              operationId: e.operationId ?? null,
-              summary: e.summary ?? null,
-              domain: e.domain ?? null
-            })
-          }
-        }
-        const inserted = await db.insert(coverageTargets).values([...deduped.values()].map(e => ({
-          projectId: project.id,
-          verb: e.verb,
-          path: e.path,
-          operationId: e.operationId,
-          summary: e.summary,
-          domain: e.domain,
-          source: 'codebase-scan'
-        }))).onConflictDoNothing({
-          target: [coverageTargets.projectId, coverageTargets.verb, coverageTargets.path]
-        }).returning({ id: coverageTargets.id })
-        endpointsInserted = inserted.length
+        const resTargets = await upsertCoverageTargets(
+          project.id,
+          'codebase-scan',
+          endpoints.map(e => ({
+            verb: e.verb,
+            path: e.path.replace(/\{[^}]+\}/g, ':id'),
+            operationId: e.operationId,
+            summary: e.summary,
+            domain: e.domain
+          }))
+        )
+        endpointsInserted = resTargets.inserted
       }
 
       let docsStored = 0
@@ -381,24 +392,7 @@ export async function gapsRoutes(app: FastifyInstance) {
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const rows = await db
-      .select({
-        id: gapSuggestions.id,
-        targetId: gapSuggestions.targetId,
-        title: gapSuggestions.title,
-        rationale: gapSuggestions.rationale,
-        severity: gapSuggestions.severity,
-        steps: gapSuggestions.steps,
-        model: gapSuggestions.model,
-        createdAt: gapSuggestions.createdAt,
-        targetVerb: coverageTargets.verb,
-        targetPath: coverageTargets.path,
-        targetDomain: coverageTargets.domain,
-        targetSummary: coverageTargets.summary
-      })
-      .from(gapSuggestions)
-      .innerJoin(coverageTargets, eq(gapSuggestions.targetId, coverageTargets.id))
-      .where(eq(gapSuggestions.projectId, project.id))
+    const rows = await buildListGapSuggestionsQuery(project.id)
 
     return { suggestions: rows }
   })

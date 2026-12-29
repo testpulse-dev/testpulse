@@ -1,4 +1,4 @@
-import { realpathSync } from 'fs'
+import { realpathSync, type Stats } from 'fs'
 import { lstat, mkdir, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import type { AnalysisResult, Issue } from '../types.js'
@@ -14,17 +14,46 @@ function canonicalPath(target: string): string {
   }
 }
 
+function normalizeRelFile(file: string): string {
+  return file.replace(/\\/g, '/').replace(/^\.\//, '')
+}
+
+/**
+ * Build a directory-scope predicate that canonicalizes `scanDir` and `rootDir` once,
+ * avoiding repeated synchronous `realpathSync` calls per baseline/ignore entry.
+ * Legacy entries without a `file` field are only in scope on full root scans.
+ */
+export function createDirectoryScopeMatcher(scanDir: string, rootDir: string): (entryFile?: string) => boolean {
+  const canonScan = canonicalPath(scanDir)
+  const canonRoot = canonicalPath(rootDir)
+  if (canonScan === canonRoot) return () => true
+  return (entryFile?: string) => {
+    if (!entryFile) return false
+    const resolvedEntry = path.resolve(canonRoot, entryFile.replace(/\\/g, '/'))
+    return isInsideBoundary(resolvedEntry, canonScan)
+  }
+}
+
 /**
  * Returns true when a baseline or ignore entry belongs to `scanDir` relative to `rootDir`.
  * Legacy entries without a `file` field are only in scope on full root scans.
  */
 export function isEntryInDirectoryScope(entryFile: string | undefined, scanDir: string, rootDir: string): boolean {
-  const canonScan = canonicalPath(scanDir)
+  return createDirectoryScopeMatcher(scanDir, rootDir)(entryFile)
+}
+
+/** Collect normalized POSIX paths (relative to `rootDir`) for results that had a `parseError`. */
+export function collectFailedRelFiles(results: AnalysisResult[], rootDir: string): Set<string> {
   const canonRoot = canonicalPath(rootDir)
-  if (canonScan === canonRoot) return true
-  if (!entryFile) return false
-  const resolvedEntry = canonicalPath(path.resolve(canonRoot, entryFile.replace(/\\/g, '/')))
-  return isInsideBoundary(resolvedEntry, canonScan)
+  const failed = new Set<string>()
+  for (const r of results) {
+    if (!r.parseError) continue
+    const rel = path.relative(canonRoot, canonicalPath(r.file)).replace(/\\/g, '/')
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      failed.add(normalizeRelFile(rel))
+    }
+  }
+  return failed
 }
 
 export interface BaselineEntry {
@@ -80,7 +109,7 @@ export function createBaselineFile(results: AnalysisResult[], rootDir: string, n
 }
 
 export async function readBaselineFile(filePath: string): Promise<BaselineFile | null> {
-  let st
+  let st: Stats
   try {
     st = await lstat(filePath)
   } catch (err) {
@@ -171,7 +200,7 @@ function countFingerprints(fingerprints: Iterable<string>): Map<string, number> 
 export function partitionWithBaseline(
   results: AnalysisResult[],
   baseline: BaselineFile,
-  opts: { partialScan?: boolean; inScope?: (entry: BaselineEntry) => boolean } = {}
+  opts: { partialScan?: boolean; inScope?: (entry: BaselineEntry) => boolean; failedFiles?: Set<string> } = {}
 ): BaselinePartition {
   const remainingBase = countFingerprints(baseline.entries.map(e => e.fingerprint))
   const currentCounts = new Map<string, number>()
@@ -198,8 +227,12 @@ export function partitionWithBaseline(
   const resolvedFingerprints: string[] = []
   if (!opts.partialScan) {
     const inScope = opts.inScope ?? (() => true)
+    const failedSet = opts.failedFiles && opts.failedFiles.size > 0
+      ? new Set([...opts.failedFiles].map(normalizeRelFile))
+      : null
     for (const entry of baseline.entries) {
       if (!inScope(entry)) continue
+      if (failedSet && (!entry.file || failedSet.has(normalizeRelFile(entry.file)))) continue
       const avail = currentCounts.get(entry.fingerprint) ?? 0
       if (avail > 0) {
         currentCounts.set(entry.fingerprint, avail - 1)
@@ -221,7 +254,7 @@ export function pruneBaseline(
   baseline: BaselineFile,
   currentResults: AnalysisResult[],
   now = new Date().toISOString(),
-  opts: { inScope?: (entry: BaselineEntry) => boolean } = {}
+  opts: { inScope?: (entry: BaselineEntry) => boolean; failedFiles?: Set<string> } = {}
 ): { updated: BaselineFile; prunedCount: number } {
   const currentCounts = new Map<string, number>()
   for (const r of currentResults) {
@@ -232,9 +265,12 @@ export function pruneBaseline(
     }
   }
   const inScope = opts.inScope ?? (() => true)
+  const failedSet = opts.failedFiles && opts.failedFiles.size > 0
+    ? new Set([...opts.failedFiles].map(normalizeRelFile))
+    : null
   const kept: BaselineEntry[] = []
   for (const entry of baseline.entries) {
-    if (!inScope(entry)) {
+    if (!inScope(entry) || (failedSet && (!entry.file || failedSet.has(normalizeRelFile(entry.file))))) {
       kept.push(entry)
       continue
     }

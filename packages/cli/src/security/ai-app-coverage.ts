@@ -1,7 +1,7 @@
 import { readFile } from 'fs/promises'
 import { LLM_SIGNAL, TOOL_SIGNAL } from '../rules/ai-app.js'
 import { walkFiles } from '../utils/walk.js'
-import { advanceLiteral, stripCommentsForClassification } from './classify.js'
+import { advanceLiteral, advanceTemplateLiteral, stripCommentsForClassification } from './classify.js'
 
 export interface AiAppGap {
   check: string
@@ -53,26 +53,31 @@ const PROBES: Probe[] = [
   },
 ]
 
-function findNextToken(text: string, from: number, target: string, regexLiterals: boolean): number {
-  let i = from
-  while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals })
-    if (litEnd !== null) { i = litEnd; continue }
-    if (text[i] === target) return i
-    i++
-  }
-  return -1
+interface CodeLiteralOpts {
+  tripleQuotes: boolean
+  regexLiterals: boolean
+  templateLiterals: boolean
 }
 
-function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeCh: string, regexLiterals: boolean): number {
+const JS_LITERAL_OPTS: CodeLiteralOpts = { tripleQuotes: false, regexLiterals: true, templateLiterals: true }
+const JAVA_LITERAL_OPTS: CodeLiteralOpts = { tripleQuotes: true, regexLiterals: false, templateLiterals: false }
+const JS_SKIP_MARKER_RE =
+  /(?<![.\w$])(?:(?:(?:test|it)\.)?(?:describe|context)\.(?:skip|fixme)|(?:test|it|specify)\.(?:skip|fixme|todo)|xdescribe|xcontext|xit|xtest)(?:\.each\s*(?=[(<`])|\s*(?=\())/y
+const JAVA_ANNOTATION_NAME_RE = /@([A-Za-z_$][\w$.]*)/y
+
+function advanceCodeLiteral(text: string, idx: number, opts: CodeLiteralOpts): number | null {
+  return advanceLiteral(text, idx, opts)
+}
+
+function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeCh: string, opts: CodeLiteralOpts): number {
   let depth = 0
   let i = openIdx
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals })
+    const litEnd = advanceCodeLiteral(text, i, opts)
     if (litEnd !== null) { i = litEnd; continue }
     const ch = text[i]
     if (ch === openCh) depth++
-    else if (ch === closeCh) {
+    else if (ch === closeCh && !(openCh === '<' && closeCh === '>' && i > openIdx && text[i - 1] === '=')) {
       depth--
       if (depth === 0) return i + 1
     }
@@ -81,23 +86,35 @@ function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeC
   return text.length
 }
 
-function stripMarkedBlocks(text: string, markerRe: RegExp, openCh: string, closeCh: string, regexLiterals: boolean): string {
+function stripJsSkippedBlocks(text: string): string {
   let out = ''
   let i = 0
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals })
+    const litEnd = advanceCodeLiteral(text, i, JS_LITERAL_OPTS)
     if (litEnd !== null) {
       out += text.slice(i, litEnd)
       i = litEnd
       continue
     }
-    markerRe.lastIndex = i
-    const m = markerRe.exec(text)
+    JS_SKIP_MARKER_RE.lastIndex = i
+    const m = JS_SKIP_MARKER_RE.exec(text)
     if (m) {
-      const openIdx = findNextToken(text, m.index + m[0].length - (m[0].endsWith(openCh) ? 1 : 0), openCh, regexLiterals)
-      if (openIdx === -1) break
+      const isEach = /\.each\s*$/.test(m[0])
+      let pos = m.index + m[0].length
+      if (isEach) {
+        if (text[pos] === '<') {
+          pos = skipBalancedBlock(text, pos, '<', '>', JS_LITERAL_OPTS)
+          while (pos < text.length && /\s/.test(text[pos])) pos++
+        }
+        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
+        else if (text[pos] === '`') pos = advanceTemplateLiteral(text, pos)
+        while (pos < text.length && /\s/.test(text[pos])) pos++
+        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
+      } else if (text[pos] === '(') {
+        pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
+      }
       out += '\n'
-      i = skipBalancedBlock(text, openIdx, openCh, closeCh, regexLiterals)
+      i = pos
       continue
     }
     out += text[i]
@@ -106,13 +123,64 @@ function stripMarkedBlocks(text: string, markerRe: RegExp, openCh: string, close
   return out
 }
 
+function hasUnquotedEnabledFalse(argsText: string): boolean {
+  let stripped = ''
+  let i = 0
+  while (i < argsText.length) {
+    const litEnd = advanceCodeLiteral(argsText, i, JAVA_LITERAL_OPTS)
+    if (litEnd !== null) { stripped += ' '; i = litEnd; continue }
+    stripped += argsText[i]
+    i++
+  }
+  return /\benabled\s*=\s*false\b/.test(stripped)
+}
+
+function scanJavaAnnotationCluster(text: string, startIdx: number): { endIdx: number; isSkipped: boolean } | null {
+  let pos = startIdx
+  let endIdx = startIdx
+  let isSkipped = false
+  let count = 0
+
+  while (pos < text.length) {
+    JAVA_ANNOTATION_NAME_RE.lastIndex = pos
+    const m = JAVA_ANNOTATION_NAME_RE.exec(text)
+    if (!m) break
+    count++
+    const fullName = m[1]
+    const simpleName = fullName.slice(fullName.lastIndexOf('.') + 1)
+    let after = m.index + m[0].length
+    let argsSlice: string | null = null
+
+    let ws = after
+    while (ws < text.length && /\s/.test(text[ws])) ws++
+    if (text[ws] === '(') {
+      const closeAfter = skipBalancedBlock(text, ws, '(', ')', JAVA_LITERAL_OPTS)
+      argsSlice = text.slice(ws + 1, Math.max(ws + 1, closeAfter - 1))
+      after = closeAfter
+    }
+
+    if (simpleName === 'Disabled' || simpleName === 'Ignore') {
+      isSkipped = true
+    } else if (simpleName === 'Test' && argsSlice !== null && hasUnquotedEnabledFalse(argsSlice)) {
+      isSkipped = true
+    }
+
+    endIdx = after
+    pos = after
+    while (pos < text.length && /\s/.test(text[pos])) pos++
+    if (text[pos] !== '@') break
+  }
+
+  return count > 0 ? { endIdx, isSkipped } : null
+}
+
 function findJavaBodyOpenBrace(text: string, from: number): { openIdx: number; nextIdx: number } {
   let i = from
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: false })
+    const litEnd = advanceCodeLiteral(text, i, JAVA_LITERAL_OPTS)
     if (litEnd !== null) { i = litEnd; continue }
     const ch = text[i]
-    if (ch === '(') { i = skipBalancedBlock(text, i, '(', ')', false); continue }
+    if (ch === '(') { i = skipBalancedBlock(text, i, '(', ')', JAVA_LITERAL_OPTS); continue }
     if (ch === '{') return { openIdx: i, nextIdx: i }
     if (ch === ';') return { openIdx: -1, nextIdx: i + 1 }
     i++
@@ -121,28 +189,140 @@ function findJavaBodyOpenBrace(text: string, from: number): { openIdx: number; n
 }
 
 function stripJavaSkippedBlocks(text: string): string {
-  const markerRe = /@(?:Disabled|Ignore)\b/y
   let out = ''
   let i = 0
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: false })
+    const litEnd = advanceCodeLiteral(text, i, JAVA_LITERAL_OPTS)
     if (litEnd !== null) {
       out += text.slice(i, litEnd)
       i = litEnd
       continue
     }
-    markerRe.lastIndex = i
-    const m = markerRe.exec(text)
-    if (m) {
-      const { openIdx, nextIdx } = findJavaBodyOpenBrace(text, m.index + m[0].length)
-      out += '\n'
-      i = openIdx === -1 ? nextIdx : skipBalancedBlock(text, openIdx, '{', '}', false)
-      continue
+    if (text[i] === '@' && (i === 0 || !/[\w$]/.test(text[i - 1]))) {
+      const cluster = scanJavaAnnotationCluster(text, i)
+      if (cluster) {
+        if (cluster.isSkipped) {
+          const { openIdx, nextIdx } = findJavaBodyOpenBrace(text, cluster.endIdx)
+          out += '\n'
+          i = openIdx === -1 ? nextIdx : skipBalancedBlock(text, openIdx, '{', '}', JAVA_LITERAL_OPTS)
+        } else {
+          out += text.slice(i, cluster.endIdx)
+          i = cluster.endIdx
+        }
+        continue
+      }
     }
     out += text[i]
     i++
   }
   return out
+}
+
+interface PythonLexState {
+  tripleQuote: '"""' | "'''" | null
+  parenDepth: number
+}
+
+function updatePythonLineState(line: string, state: PythonLexState): void {
+  let i = 0
+  while (i < line.length) {
+    if (state.tripleQuote !== null) {
+      if (line[i] === '\\' && i + 1 < line.length) { i += 2; continue }
+      if (line.startsWith(state.tripleQuote, i)) {
+        state.tripleQuote = null
+        i += 3
+        continue
+      }
+      i++
+      continue
+    }
+    const ch = line[i]
+    if ((ch === '"' || ch === "'") && line.startsWith(ch.repeat(3), i)) {
+      state.tripleQuote = ch.repeat(3) as '"""' | "'''"
+      i += 3
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch
+      i++
+      while (i < line.length && line[i] !== q) {
+        if (line[i] === '\\' && i + 1 < line.length) { i += 2; continue }
+        i++
+      }
+      if (i < line.length) i++
+      continue
+    }
+    if (ch === '(' || ch === '[' || ch === '{') state.parenDepth++
+    else if ((ch === ')' || ch === ']' || ch === '}') && state.parenDepth > 0) state.parenDepth--
+    i++
+  }
+}
+
+function stripPythonSkippedBlocks(text: string): string {
+  const lines = text.split(/\r?\n/)
+  const out: string[] = []
+  let skipIndent: number | null = null
+  let pendingDecorators: string[] = []
+  let pendingHasSkip = false
+  const state: PythonLexState = { tripleQuote: null, parenDepth: 0 }
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const indent = line.search(/\S/)
+
+    if (skipIndent !== null) {
+      if (state.tripleQuote !== null || state.parenDepth > 0 || !trimmed || indent > skipIndent) {
+        updatePythonLineState(line, state)
+        continue
+      }
+      skipIndent = null
+      state.parenDepth = 0
+    }
+
+    if (pendingDecorators.length > 0 && (state.parenDepth > 0 || state.tripleQuote !== null)) {
+      pendingDecorators.push(line)
+      updatePythonLineState(line, state)
+      continue
+    }
+
+    if (state.tripleQuote === null && trimmed.startsWith('@')) {
+      if (/^@(?:pytest\.mark\.skip|unittest\.skip)\b/.test(trimmed)) pendingHasSkip = true
+      pendingDecorators.push(line)
+      updatePythonLineState(line, state)
+      continue
+    }
+
+    if (pendingDecorators.length > 0) {
+      if (!trimmed) {
+        pendingDecorators.push(line)
+        continue
+      }
+      if (/^(?:async\s+)?(?:def|class)\s+/.test(trimmed)) {
+        if (pendingHasSkip) {
+          skipIndent = indent
+          pendingDecorators = []
+          pendingHasSkip = false
+          updatePythonLineState(line, state)
+          continue
+        }
+        out.push(...pendingDecorators, line)
+        pendingDecorators = []
+        updatePythonLineState(line, state)
+        continue
+      }
+      if (!pendingHasSkip) out.push(...pendingDecorators)
+      pendingDecorators = []
+      pendingHasSkip = false
+    }
+
+    out.push(line)
+    updatePythonLineState(line, state)
+  }
+
+  if (pendingDecorators.length > 0 && !pendingHasSkip) {
+    out.push(...pendingDecorators)
+  }
+  return out.join('\n')
 }
 
 function stripSkippedTests(text: string, filePath: string): string {
@@ -196,10 +376,7 @@ function stripSkippedTests(text: string, filePath: string): string {
         out.push(line)
         continue
       }
-      if (skippingExamples) {
-        if (trimmed === '' || trimmed.startsWith('|')) continue
-        skippingExamples = false
-      }
+      if (skippingExamples) continue
       if (!skippingScenario) out.push(line)
     }
     return out.join('\n')
@@ -210,44 +387,20 @@ function stripSkippedTests(text: string, filePath: string): string {
   }
 
   if (/\.py$/i.test(filePath)) {
-    const lines = text.split(/\r?\n/)
-    const out: string[] = []
-    let skipIndent: number | null = null
-    let sawSkipDecorator = false
-    for (const line of lines) {
-      const trimmed = line.trim()
-      const indent = line.search(/\S/)
-      if (skipIndent !== null) {
-        if (!trimmed || indent > skipIndent) continue
-        skipIndent = null
-      }
-      if (/^@(?:pytest\.mark\.skip|unittest\.skip)\b/.test(trimmed)) { sawSkipDecorator = true; continue }
-      if (sawSkipDecorator && /^(?:async\s+)?(?:def|class)\s+/.test(trimmed)) {
-        skipIndent = indent
-        sawSkipDecorator = false
-        continue
-      }
-      out.push(line)
-    }
-    return out.join('\n')
+    return stripPythonSkippedBlocks(text)
   }
 
-  return stripMarkedBlocks(
-    text,
-    /(?<![.\w$])(?:(?:(?:test|it)\.)?describe\.(?:skip|fixme)|(?:test|it)\.(?:skip|fixme|todo)|xit|xtest|xdescribe)\s*\(/y,
-    '(',
-    ')',
-    true
-  )
+  return stripJsSkippedBlocks(text)
 }
 
 export function analyseAiAppCoverage(files: Array<{ file: string; text: string }>): AiAppReport {
   const cleaned = files.map(f => {
-    const isHashLang = /\.(feature|py)$/i.test(f.file)
-    const stripped = stripCommentsForClassification(
-      f.text,
-      isHashLang ? { slashComments: false, hashComments: true } : { slashComments: true, hashComments: false }
-    )
+    const lexOpts = /\.(feature|py)$/i.test(f.file)
+      ? { slashComments: false, hashComments: true, tripleQuotes: true, templateLiterals: false }
+      : /\.java$/i.test(f.file)
+        ? { slashComments: true, hashComments: false, tripleQuotes: true, regexLiterals: false, templateLiterals: false }
+        : { slashComments: true, hashComments: false, templateLiterals: true, regexLiterals: true }
+    const stripped = stripCommentsForClassification(f.text, lexOpts)
     const clean = stripSkippedTests(stripped, f.file)
     return {
       clean,

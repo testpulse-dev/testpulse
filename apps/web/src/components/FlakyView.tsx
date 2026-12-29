@@ -6,12 +6,7 @@ import {
   type FlakyScenario,
   type SlowScenario
 } from '../api.js'
-
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
-}
+import { formatMs } from '../format.js'
 
 function statusGlyph(status: string): string {
   if (status === 'pass') return '✓'
@@ -139,9 +134,9 @@ export function FlakyView({ project }: { project: string }) {
                   </td>
                   <td className="muted"><code>{s.classname ?? s.suite}</code></td>
                   <td className="num">{s.appearances}</td>
-                  <td className="num"><strong>{formatDuration(s.avgMs)}</strong></td>
-                  <td className="num muted">{formatDuration(s.p95Ms)}</td>
-                  <td className="num muted">{formatDuration(s.maxMs)}</td>
+                  <td className="num"><strong>{formatMs(s.avgMs)}</strong></td>
+                  <td className="num muted">{formatMs(s.p95Ms)}</td>
+                  <td className="num muted">{formatMs(s.maxMs)}</td>
                 </tr>
               ))}
             </tbody>

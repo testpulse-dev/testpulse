@@ -7,7 +7,7 @@ import { reporter, type BaselineSummary } from '../reporter/index.js'
 import { toHtml } from '../reporter/html.js'
 import { toMarkdown } from '../reporter/markdown.js'
 import { toJson, toSarif } from '../reporter/sarif.js'
-import { isEntryInDirectoryScope, partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { collectFailedRelFiles, createDirectoryScopeMatcher, partitionWithBaseline, readBaselineFile, type BaselineFile } from '../utils/baseline.js'
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { isInsideBoundary } from '../utils/walk.js'
@@ -160,7 +160,7 @@ export async function runAnalyse(argv: string[]): Promise<void> {
           ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
 
       if (baselinePath) {
-        let baseline
+        let baseline: BaselineFile | null
         try {
           baseline = await readBaselineFile(baselinePath)
         } catch (err) {
@@ -179,9 +179,12 @@ export async function runAnalyse(argv: string[]): Promise<void> {
               : (outcome.config.configDir ? path.dirname(outcome.config.configDir) : (gitRoot(absolutePath) ?? reportRoot(absolutePath)))
           )
           const partialScan = Boolean(changedSince) || targetIsFile || !isInsideBoundary(absolutePath, baselineRoot)
+          const inDirScope = createDirectoryScopeMatcher(absolutePath, baselineRoot)
+          const failedFiles = collectFailedRelFiles(outcome.results, baselineRoot)
           const part = partitionWithBaseline(outcome.results, baseline, {
             partialScan,
-            inScope: entry => isEntryInDirectoryScope(entry.file, absolutePath, baselineRoot)
+            inScope: entry => inDirScope(entry.file),
+            failedFiles
           })
           activeResults = part.newResults
           baselineSummary = {
