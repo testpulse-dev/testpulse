@@ -1,24 +1,39 @@
 import { execFileSync } from 'child_process'
-import { realpathSync } from 'fs'
+import { mkdirSync, realpathSync, statSync, writeFileSync } from 'fs'
 import path from 'path'
 import { parseArgs, type ParseArgsConfig } from 'util'
 import { parseOpenApiContent, type OpenApiTarget } from '../openapi.js'
 
 export const GIT_REF_RE = /^(?!-)[A-Za-z0-9_./~^@-]+$/
 
-/** Git repository root containing `dir`, or null if `dir` is not inside a git worktree. */
-export function gitRoot(dir: string): string | null {
+function resolveDir(target: string): string {
   try {
+    return statSync(target).isFile() ? path.dirname(target) : target
+  } catch {
+    return target
+  }
+}
+
+/** Write a report file after ensuring its parent directory exists. */
+export function writeReportFile(filePath: string, content: string): void {
+  mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true })
+  writeFileSync(filePath, content, 'utf-8')
+}
+
+/** Git repository root containing `target` (file or directory), or null if not inside a git worktree. */
+export function gitRoot(target: string): string | null {
+  try {
+    const dir = resolveDir(target)
     const out = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
-    return out || null
+    return out ? canonical(out) : null
   } catch {
     return null
   }
 }
 
 /** Directory that report locations are relative to: the git repo root (what GitHub code scanning expects), else the analysed dir. */
-export function reportRoot(dir: string): string {
-  return gitRoot(dir) ?? dir
+export function reportRoot(target: string): string {
+  return gitRoot(target) ?? resolveDir(target)
 }
 
 /** The path with symlinks resolved, so the same file compares equal however it was reached. */
@@ -34,9 +49,10 @@ export function validateGitRef(ref: string, flagName: string): void {
 }
 
 /** A test for "is this analysed file among those changed since `ref`". */
-export function changedSinceFilter(ref: string, dir: string): (file: string) => boolean {
+export function changedSinceFilter(ref: string, target: string): (file: string) => boolean {
   validateGitRef(ref, '--changed-since')
   try {
+    const dir = resolveDir(target)
     const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf-8' }).trim()
     // -z: otherwise git quotes and escapes non-ASCII file names, which then match nothing
     const diff = execFileSync('git', ['diff', '--name-only', '-z', '--diff-filter=ACMR', `${ref}...HEAD`], { cwd: top, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 })
@@ -49,8 +65,8 @@ export function changedSinceFilter(ref: string, dir: string): (file: string) => 
 }
 
 /**
- * Load an OpenAPI spec at a given git ref (`git show <ref>:<repo-relative-path>`).
- * Verifies the ref exists first so typos fail clearly; returns `[]` if the file did not exist at `ref`.
+ * Load an OpenAPI spec at the merge-base with `ref` (falling back to `ref` itself when merge-base is unavailable).
+ * Verifies the ref exists first so typos fail clearly; returns `[]` only if the file did not exist at the base commit.
  */
 export function readOpenApiAtRef(specFile: string, ref: string, flagName = '--openapi-base'): OpenApiTarget[] {
   validateGitRef(ref, flagName)
@@ -80,6 +96,18 @@ export function readOpenApiAtRef(specFile: string, ref: string, flagName = '--op
     process.exit(2)
   }
 
+  let baseCommit = ref
+  try {
+    const mb = execFileSync('git', ['merge-base', ref, 'HEAD'], {
+      cwd: top,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    }).trim()
+    if (mb) baseCommit = mb
+  } catch {
+    // Fall back to `ref` when HEAD is unborn or shares no common ancestor.
+  }
+
   const relSpec = path.relative(top, resolvedSpec).replace(/\\/g, '/')
   if (relSpec.startsWith('..') || path.isAbsolute(relSpec)) {
     console.error(`${flagName} failed: OpenAPI spec "${specFile}" is outside the git repository`)
@@ -88,15 +116,20 @@ export function readOpenApiAtRef(specFile: string, ref: string, flagName = '--op
 
   let baseRaw = ''
   try {
-    baseRaw = execFileSync('git', ['show', `${ref}:${relSpec}`], {
+    baseRaw = execFileSync('git', ['show', `${baseCommit}:${relSpec}`], {
       cwd: top,
       encoding: 'utf-8',
       maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe']
     })
-  } catch {
-    // Spec file did not exist at the base ref: treat all current endpoints as newly added.
-    return []
+  } catch (err) {
+    const stderr = (err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : '')
+    if (/exists on disk, but not in|does not exist in|path .* does not exist/i.test(stderr)) {
+      // Spec file did not exist at the base ref: treat all current endpoints as newly added.
+      return []
+    }
+    console.error(`${flagName} failed: could not read "${relSpec}" at ${baseCommit}: ${stderr.trim() || (err instanceof Error ? err.message.split('\n')[0] : String(err))}`)
+    process.exit(2)
   }
   return baseRaw ? parseOpenApiContent(baseRaw, resolvedSpec.endsWith('.json')) : []
 }

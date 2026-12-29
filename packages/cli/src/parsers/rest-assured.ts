@@ -1,6 +1,6 @@
 import type { EndpointCoverage } from '../types.js'
 import { classifyOutcome } from '../security/classify.js'
-import { lineOf, parseJava, stripComments, type JavaFile } from './java-model.js'
+import { lineIndex, parseJava, stripComments, type JavaFile } from './java-model.js'
 
 const TEST_OR_STEP_ANNOTATIONS = new Set([
   'Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory',
@@ -42,48 +42,123 @@ export function looksLikeRestAssured(source: string): boolean {
 interface JavaStatement {
   text: string
   offset: number
+  end: number
 }
 
-/** Split a comment-blanked Java method body into semicolon-terminated statements, respecting strings and parens. */
-function splitStatements(rawBody: string): JavaStatement[] {
-  const out: JavaStatement[] = []
-  let start = 0
-  let parenDepth = 0
-  let braceDepth = 0
-  let i = 0
-  const n = rawBody.length
+const HTTP_VERBS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'request'] as const
+const STATIC_IMPORT_RE = /\bimport\s+static\s+io\.restassured\.RestAssured\.(\*|get|post|put|patch|delete|head|request)\s*;/g
+const STATIC_VERB_CALL_SOURCE = '(?<![.\\w$])(get|post|put|patch|delete|head|request)\\s*\\('
+const MAX_BLOCK_HEADER_CHARS = 4000
 
-  while (i < n) {
-    const c = rawBody[i]
-    if (c === '"' && rawBody.startsWith('"""', i)) {
-      i += 3
-      while (i < n && !rawBody.startsWith('"""', i)) i++
-      if (i < n) i += 3
-      continue
-    }
-    if (c === '"' || c === "'") {
-      const q = c
+function matchStaticVerbCalls(
+  maskedStmt: string,
+  staticVerbs: Set<string>
+): Array<{ verb: string; index: number; openIdx: number }> {
+  if (staticVerbs.size === 0) return []
+  const re = new RegExp(STATIC_VERB_CALL_SOURCE, 'g')
+  const matches: Array<{ verb: string; index: number; openIdx: number }> = []
+  let m: RegExpExecArray | null
+  while ((m = re.exec(maskedStmt)) !== null) {
+    if (!staticVerbs.has(m[1])) continue
+    matches.push({ verb: m[1], index: m.index, openIdx: m.index + m[0].length - 1 })
+  }
+  return matches
+}
+
+function skipJavaString(text: string, i: number): number {
+  const n = text.length
+  const c = text[i]
+  if (c === '"' && text.startsWith('"""', i)) {
+    i += 3
+    while (i < n && !text.startsWith('"""', i)) i++
+    return i < n ? i + 3 : n
+  }
+  if (c === '"' || c === "'") {
+    i++
+    while (i < n && text[i] !== c && text[i] !== '\n') {
+      if (text[i] === '\\' && i + 1 < n) { i += 2; continue }
       i++
-      while (i < n && rawBody[i] !== q && rawBody[i] !== '\n') {
-        if (rawBody[i] === '\\' && i + 1 < n) { i += 2; continue }
-        i++
-      }
-      if (i < n && rawBody[i] === q) i++
+    }
+    return i < n && text[i] === c ? i + 1 : i
+  }
+  return i
+}
+
+/** Single-pass map of matching `{}` offsets, skipping Java string and text-block contents. */
+function buildBraceMap(text: string): Map<number, number> {
+  const open: number[] = []
+  const map = new Map<number, number>()
+  for (let i = 0; i < text.length; ) {
+    const c = text[i]
+    if (c === '"' || c === "'") { i = skipJavaString(text, i); continue }
+    if (c === '{') open.push(i)
+    else if (c === '}') {
+      const o = open.pop()
+      if (o !== undefined) map.set(o, i)
+    }
+    i++
+  }
+  return map
+}
+
+function isControlBlockHeader(text: string, start: number, end: number): boolean {
+  if (end - start > MAX_BLOCK_HEADER_CHARS) return false
+  const t = text.slice(start, end).trim()
+  if (t === '') return true
+  if (/^(?:try|finally|else|do)$/.test(t)) return true
+  const kw = /^(?:else\s+if|if|try|catch|for|while|switch|synchronized)\s*\(/.exec(t)
+  if (!kw || !t.endsWith(')')) return false
+  const openParen = kw[0].length - 1
+  const extracted = extractCallArgs(t, openParen)
+  return extracted !== null && extracted.endIdx === t.length - 1
+}
+
+/**
+ * Split a comment-blanked Java method body into leaf statements, recursing into control-flow blocks
+ * (`try`, `catch`, `finally`, `if`, `else`, `for`, `while`, `do`, `switch`, `synchronized`) via index ranges
+ * and a precomputed brace map so unclosed `{` never triggers rescanning.
+ */
+function splitStatements(
+  rawBody: string,
+  rangeStart = 0,
+  rangeEnd = rawBody.length,
+  braces: Map<number, number> = buildBraceMap(rawBody)
+): JavaStatement[] {
+  const out: JavaStatement[] = []
+  let start = rangeStart
+  let parenDepth = 0
+  let i = rangeStart
+
+  while (i < rangeEnd) {
+    const c = rawBody[i]
+    if (c === '"' || c === "'") {
+      i = skipJavaString(rawBody, i)
       continue
     }
-    if (c === '(') parenDepth++
-    else if (c === ')' && parenDepth > 0) parenDepth--
-    else if (c === '{') braceDepth++
-    else if (c === '}' && braceDepth > 0) braceDepth--
-    else if (c === ';' && parenDepth === 0 && braceDepth === 0) {
-      out.push({ text: rawBody.slice(start, i + 1), offset: start })
+    if (c === '(' || c === '[') parenDepth++
+    else if ((c === ')' || c === ']') && parenDepth > 0) parenDepth--
+    else if (c === '{' && parenDepth === 0) {
+      const closeIdx = braces.get(i)
+      if (closeIdx !== undefined && closeIdx < rangeEnd) {
+        if (isControlBlockHeader(rawBody, start, i)) {
+          out.push(...splitStatements(rawBody, i + 1, closeIdx, braces))
+          i = closeIdx + 1
+          start = i
+          continue
+        }
+        i = closeIdx + 1
+        continue
+      }
+      // Unclosed `{`: skip in O(1) without rescanning the remainder of the method body.
+    } else if (c === ';' && parenDepth === 0) {
+      out.push({ text: rawBody.slice(start, i + 1), offset: start, end: i + 1 })
       start = i + 1
     }
     i++
   }
-  if (start < n) {
-    const tail = rawBody.slice(start)
-    if (tail.trim()) out.push({ text: tail, offset: start })
+  if (start < rangeEnd) {
+    const tail = rawBody.slice(start, rangeEnd)
+    if (tail.trim()) out.push({ text: tail, offset: start, end: rangeEnd })
   }
   return out
 }
@@ -205,14 +280,14 @@ function normaliseJavaPathExpr(expr: string): string | null {
 
 function extractBasePrefix(text: string): string {
   let uriPrefix = ''
-  const uriMatch = /\.baseUri\s*\(\s*"([^"]*)"\s*\)/.exec(text)
+  const uriMatch = /\.(?:baseUri|setBaseUri)\s*\(\s*"([^"]*)"\s*\)/.exec(text)
   if (uriMatch) {
     const withoutHost = uriMatch[1].replace(/^https?:\/\/[^/]+/i, '')
     if (withoutHost && withoutHost !== '/') uriPrefix = withoutHost.replace(/\/+$/, '')
   }
 
   let basePath = ''
-  const pathMatch = /\.basePath\s*\(\s*"([^"]*)"\s*\)/.exec(text)
+  const pathMatch = /\.(?:basePath|setBasePath)\s*\(\s*"([^"]*)"\s*\)/.exec(text)
   if (pathMatch) {
     basePath = pathMatch[1].replace(/\/+$/, '')
     if (basePath && !basePath.startsWith('/')) basePath = '/' + basePath
@@ -296,6 +371,7 @@ function extractVarStatusFromMethod(stmts: JavaStatement[], startIdx: number, va
   return null
 }
 
+/** Track `()`/`[]` depth separately from `{}` so calls inside control blocks keep depth 0. */
 function parenDepthAtOffsets(text: string): Int32Array {
   const depths = new Int32Array(text.length)
   let depth = 0
@@ -303,33 +379,15 @@ function parenDepthAtOffsets(text: string): Int32Array {
   const n = text.length
   while (i < n) {
     const c = text[i]
-    if (c === '"' && text.startsWith('"""', i)) {
-      for (let k = 0; k < 3 && i < n; k++, i++) depths[i] = depth
-      while (i < n && !text.startsWith('"""', i)) { depths[i] = depth; i++ }
-      for (let k = 0; k < 3 && i < n; k++, i++) depths[i] = depth
-      continue
-    }
     if (c === '"' || c === "'") {
-      const q = c
-      depths[i] = depth
-      i++
-      while (i < n && text[i] !== q && text[i] !== '\n') {
-        if (text[i] === '\\' && i + 1 < n) {
-          depths[i] = depth
-          depths[i + 1] = depth
-          i += 2
-          continue
-        }
-        depths[i] = depth
-        i++
-      }
-      if (i < n && text[i] === q) { depths[i] = depth; i++ }
+      const end = skipJavaString(text, i)
+      while (i < end) { depths[i] = depth; i++ }
       continue
     }
-    if (c === '(' || c === '[' || c === '{') {
+    if (c === '(' || c === '[') {
       depths[i] = depth
       depth++
-    } else if (c === ')' || c === ']' || c === '}') {
+    } else if (c === ')' || c === ']') {
       if (depth > 0) depth--
       depths[i] = depth
     } else {
@@ -347,22 +405,46 @@ function isRestAssuredReceiverBeforeDot(stmt: string, dotIndex: number): boolean
   return false
 }
 
+function extractStaticImportedVerbs(file: JavaFile): Set<string> {
+  const verbs = new Set<string>()
+  for (const m of file.noComments.matchAll(STATIC_IMPORT_RE)) {
+    if (m[1] === '*') {
+      for (const v of HTTP_VERBS) verbs.add(v)
+    } else {
+      verbs.add(m[1])
+    }
+  }
+  return verbs
+}
+
+function resolveSpecPrefix(stmt: string, specPrefixes: Map<string, string>): string {
+  if (specPrefixes.size === 0) return ''
+  for (const m of stmt.matchAll(/(?:\.spec|\bgiven)\s*\(\s*(\w+)\s*\)/g)) {
+    const p = specPrefixes.get(m[1])
+    if (p) return p
+  }
+  return ''
+}
+
 function extractRestCallFromStatement(
   stmt: string,
-  methodBasePrefix: string
+  maskedStmt: string,
+  basePrefix: string,
+  staticVerbs: Set<string>
 ): { verb: string; path: string; matchOffset: number } | null {
-  // Check whether statement looks like a REST Assured call
+  const staticMatches = matchStaticVerbCalls(maskedStmt, staticVerbs)
   const hasRestSignal =
-    /\b(?:given|when|RestAssured|with)\b/.test(stmt) ||
-    /\.(?:get|post|put|patch|delete|head|request)\s*\(/.test(stmt)
+    /\b(?:given|when|RestAssured|with)\b/.test(maskedStmt) ||
+    /\.(?:get|post|put|patch|delete|head|request)\s*\(/.test(maskedStmt) ||
+    staticMatches.length > 0
   if (!hasRestSignal) return null
 
-  const prefix = extractBasePrefix(stmt) || methodBasePrefix
-  const depths = parenDepthAtOffsets(stmt)
+  const prefix = extractBasePrefix(stmt) || basePrefix
+  const depths = parenDepthAtOffsets(maskedStmt)
 
   // Locate top-level `.when()` offset if present so post-`.when()` calls take precedence
   let whenOffset = -1
-  for (const wm of stmt.matchAll(/\.\s*when\s*\(\s*\)/g)) {
+  for (const wm of maskedStmt.matchAll(/\.\s*when\s*\(\s*\)/g)) {
     if (depths[wm.index ?? 0] === 0) {
       whenOffset = wm.index ?? -1
       break
@@ -378,14 +460,10 @@ function extractRestCallFromStatement(
   }
 
   const candidates: CandidateCall[] = []
-  const verbRe = /\.\s*(get|post|put|patch|delete|head|request)\s*\(/g
-  let m: RegExpExecArray | null
-  while ((m = verbRe.exec(stmt)) !== null) {
-    const methodName = m[1]
-    const depth = depths[m.index] ?? 0
-    const openIdx = m.index + m[0].length - 1
+  const pushCandidate = (methodName: string, matchOffset: number, openIdx: number, explicitRestReceiver: boolean) => {
+    const depth = depths[matchOffset] ?? 0
     const extracted = extractCallArgs(stmt, openIdx)
-    if (!extracted) continue
+    if (!extracted) return
 
     let verb = methodName.toUpperCase()
     let pathExpr: string | undefined
@@ -396,11 +474,11 @@ function extractRestCallFromStatement(
         const enumM = /(?:Method\s*\.\s*)?(GET|POST|PUT|PATCH|DELETE|HEAD)\b/i.exec(arg0)
         const strVerb = unquoteJavaString(arg0)
         const resolvedVerb = strVerb?.toUpperCase() ?? enumM?.[1].toUpperCase()
-        if (!resolvedVerb) continue
+        if (!resolvedVerb) return
         verb = resolvedVerb
         pathExpr = extracted.args[1]
       } else {
-        continue
+        return
       }
     } else {
       pathExpr = extracted.args[0]
@@ -417,11 +495,21 @@ function extractRestCallFromStatement(
       candidates.push({
         verb,
         path: combineBaseAndPath(prefix, path),
-        matchOffset: m.index,
+        matchOffset,
         depth,
-        explicitRestReceiver: isRestAssuredReceiverBeforeDot(stmt, m.index)
+        explicitRestReceiver
       })
     }
+  }
+
+  const verbRe = /\.\s*(get|post|put|patch|delete|head|request)\s*\(/g
+  let m: RegExpExecArray | null
+  while ((m = verbRe.exec(maskedStmt)) !== null) {
+    pushCandidate(m[1], m.index, m.index + m[0].length - 1, isRestAssuredReceiverBeforeDot(maskedStmt, m.index))
+  }
+
+  for (const sm of staticMatches) {
+    pushCandidate(sm.verb, sm.index, sm.openIdx, true)
   }
 
   if (candidates.length === 0) return null
@@ -475,24 +563,35 @@ export function extractRestAssuredEndpoints(source: string, filePath: string, pa
   const file = parsed ?? parseJava(source)
   const out: EndpointCoverage[] = []
   const fileBasePrefix = extractFileLevelBasePrefix(file)
+  const staticVerbs = extractStaticImportedVerbs(file)
 
   for (const m of file.methods) {
     const isTestOrStep = m.annotations.some(a => TEST_OR_STEP_ANNOTATIONS.has(a))
     if (!isTestOrStep || SKIPPED.test(m.annotationText)) continue
 
     const rawBody = m.rawBody ?? m.body
+    const maskedBody = m.body.length === rawBody.length ? m.body : rawBody
     const stmts = splitStatements(rawBody)
-    const methodPrefix = extractBasePrefix(rawBody) || fileBasePrefix
+    const lineAtBody = lineIndex(rawBody)
+    const specPrefixes = new Map<string, string>()
 
     for (let i = 0; i < stmts.length; i++) {
       const stmt = stmts[i]
-      // Require an explicit REST Assured chain cue in the statement or file
+      const maskedStmt = maskedBody.slice(stmt.offset, stmt.end)
+      const stmtBasePrefix = extractBasePrefix(stmt.text)
+      const specAssign = /(?:RequestSpecification|var)\s+(\w+)\s*=/.exec(maskedStmt)
+      if (specAssign && stmtBasePrefix) {
+        specPrefixes.set(specAssign[1], stmtBasePrefix)
+      }
+
       const hasChainCue =
-        /\b(?:given|when|RestAssured)\s*(?:\(|\.)/.test(stmt.text) ||
-        (/\.then\s*\(\s*\)/.test(stmt.text) && /\.statusCode\s*\(/.test(stmt.text))
+        /\b(?:given|when|RestAssured)\s*(?:\(|\.)/.test(maskedStmt) ||
+        (/\.then\s*\(\s*\)/.test(maskedStmt) && /\.statusCode\s*\(/.test(maskedStmt)) ||
+        matchStaticVerbCalls(maskedStmt, staticVerbs).length > 0
       if (!hasChainCue) continue
 
-      const call = extractRestCallFromStatement(stmt.text, methodPrefix)
+      const scopedPrefix = stmtBasePrefix || resolveSpecPrefix(maskedStmt, specPrefixes) || fileBasePrefix
+      const call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs)
       if (!call) continue
 
       let status = extractStatusFromStatement(stmt.text)
@@ -515,7 +614,7 @@ export function extractRestAssuredEndpoints(source: string, filePath: string, pa
       })
 
       const absOffset = stmt.offset + call.matchOffset
-      const line = m.bodyLine + lineOf(rawBody, absOffset) - 1
+      const line = m.bodyLine + lineAtBody(absOffset) - 1
 
       out.push({
         verb: call.verb,

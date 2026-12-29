@@ -39,6 +39,12 @@ export interface SecurityCoverageReport {
 const WRITE_VERBS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const SEVERITY_RANK: Record<GapSeverity, number> = { critical: 0, warning: 1, info: 2 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/i
+const PREFIXED_DIGIT_ID_RE = /^[a-z]{2,8}_\d{3,}$/
+const PREFIXED_MIXED_ID_RE = /^[a-z]{2,6}_(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{10,}$/
+
 /** Normalise a path from a test so it can be compared against a spec path. */
 export function normaliseTestPath(p: string): string {
   let out = p.replace(/^https?:\/\/[^/]+/i, '').replace(/\?.*$/, '')
@@ -47,7 +53,7 @@ export function normaliseTestPath(p: string): string {
     .map(seg => {
       if (!seg) return seg
       if (/^\{.*\}$/.test(seg) || seg.startsWith(':') || /^#\(.*\)$/.test(seg)) return ':id'
-      if (/^\d+$/.test(seg) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return ':id'
+      if (/^\d+$/.test(seg) || UUID_RE.test(seg) || OBJECT_ID_RE.test(seg) || ULID_RE.test(seg) || PREFIXED_DIGIT_ID_RE.test(seg) || PREFIXED_MIXED_ID_RE.test(seg)) return ':id'
       return seg
     })
     .join('/')
@@ -57,12 +63,16 @@ export function normaliseTestPath(p: string): string {
 
 const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-/** A test path matches a spec path exactly, or after a known base prefix (server base path, /api, /v1, /api/v1). */
-function matches(testPath: string, specPath: string, basePath = ''): boolean {
-  const cleanSpec = specPath.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
-  if (testPath === cleanSpec) return true
-  const prefixes = [basePath ? esc(basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
-  return prefixes.some(pre => new RegExp(`^${pre}${esc(cleanSpec)}$`).test(testPath))
+interface CompiledTarget {
+  target: OpenApiTarget
+  cleanSpec: string
+  prefixRe: RegExp
+}
+
+function compileTarget(target: OpenApiTarget): CompiledTarget {
+  const cleanSpec = target.path.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
+  const prefixes = [target.basePath ? esc(target.basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
+  return { target, cleanSpec, prefixRe: new RegExp(`^(?:${prefixes.join('|')})${esc(cleanSpec)}$`) }
 }
 
 export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: EndpointCoverage[]): SecurityCoverageReport {
@@ -73,16 +83,28 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
   let applicableChecks = 0
   let satisfiedChecks = 0
 
+  const targetsByVerb = new Map<string, CompiledTarget[]>()
+  for (const t of targets) {
+    const compiled = compileTarget(t)
+    const bucket = targetsByVerb.get(t.verb)
+    if (bucket) bucket.push(compiled)
+    else targetsByVerb.set(t.verb, [compiled])
+  }
+
   // Each call is credited to exactly one operation: the most specific (longest) spec path it matches.
   const assigned = new Map<OpenApiTarget, typeof normalisedCalls>()
   for (const c of normalisedCalls) {
+    const candidates = targetsByVerb.get(c.verb.toUpperCase())
+    if (!candidates) continue
     let best: OpenApiTarget | null = null
-    for (const t of targets) {
-      if (t.verb !== c.verb.toUpperCase() || !matches(c.norm, t.path, t.basePath)) continue
-      if (!best || t.path.length > best.path.length) best = t
+    for (const cand of candidates) {
+      if (c.norm !== cand.cleanSpec && !cand.prefixRe.test(c.norm)) continue
+      if (!best || cand.target.path.length > best.path.length) best = cand.target
     }
     if (best) {
-      assigned.set(best, [...(assigned.get(best) ?? []), c])
+      const list = assigned.get(best)
+      if (list) list.push(c)
+      else assigned.set(best, [c])
       matchedCalls.add(c)
     }
   }

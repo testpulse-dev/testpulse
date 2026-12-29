@@ -1,7 +1,10 @@
+import { execFileSync } from 'child_process'
+import { realpathSync } from 'fs'
 import { lstat, readdir, readFile, realpath, stat } from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { parsePlaywrightDetailed } from './parsers/playwright.js'
+import { extractPlaywrightEndpoints } from './parsers/playwright-api.js'
 import { parseKarate } from './parsers/karate.js'
 import { parseCucumberSteps, looksLikeCucumberStepFile } from './parsers/cucumber-steps.js'
 import { parseCucumberJava, looksLikeCucumberJavaStepFile } from './parsers/cucumber-java.js'
@@ -9,9 +12,10 @@ import { parseSeleniumJava, looksLikeSeleniumJava } from './parsers/selenium-jav
 import { parseJava } from './parsers/java-model.js'
 import { buildJavaIndex, type JavaProjectIndex } from './parsers/java-project.js'
 import { buildTsProjectIndex, type TsProjectIndex } from './parsers/ts-project.js'
-import { parseVitestApi, hasHttpApiCall } from './parsers/vitest-api.js'
-import { parseCypressDetailed, looksLikeCypress } from './parsers/cypress.js'
+import { extractVitestEndpoints, parseVitestApi, hasHttpApiCall } from './parsers/vitest-api.js'
+import { extractCypressEndpoints, parseCypressDetailed, looksLikeCypress } from './parsers/cypress.js'
 import { extractRestAssuredEndpoints, looksLikeRestAssured } from './parsers/rest-assured.js'
+import { RULE_REGISTRY } from './rule-registry.js'
 import { countTests } from './test-count.js'
 import { buildKarateContext, type KarateProjectContext } from './parsers/karate-project.js'
 import { scanAiApp } from './rules/ai-app.js'
@@ -53,10 +57,37 @@ type Framework =
 export interface AnalyzeOptions {
   skipIgnores?: boolean
   skipInlineIgnores?: boolean
-  /** Optional explicit list of file paths (absolute) to restrict analysis to. */
+  /** Optional explicit list of file paths (absolute) to restrict analysis to. Empty array analyses 0 files. */
   onlyFiles?: string[]
+  /** Optional filter applied after project indexing so cross-file helpers still resolve (e.g. --changed-since). */
+  fileFilter?: (absolutePath: string) => boolean
+  /** When true, only extract HTTP/API endpoints and skip quality, security-hygiene, and ai-app rules. */
+  endpointsOnly?: boolean
+  /** Fallback root for fingerprints when neither `.testpulse/` nor a git repository root exists. */
+  fingerprintRoot?: string
   /** Optional workspace boundary; symlinks, imports, and config traversal will not escape it. */
   rootBoundary?: string
+}
+
+function realOrResolved(target: string): string {
+  try {
+    return realpathSync.native(target)
+  } catch {
+    return path.resolve(target)
+  }
+}
+
+function findGitRoot(dir: string): string | null {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    return out ? realOrResolved(out) : null
+  } catch {
+    return null
+  }
 }
 
 export interface AnalyzeOutcome {
@@ -253,13 +284,13 @@ function runParser(
     return parsePlaywrightDetailed(source, filePath, tsIndex)
   }
   if (framework === 'cypress') {
-    return parseCypressDetailed(source, filePath)
+    return parseCypressDetailed(source, filePath, tsIndex)
   }
   if (framework === 'vitest-api') {
-    return parseVitestApi(source, filePath, 'api')
+    return parseVitestApi(source, filePath, 'api', tsIndex)
   }
   if (framework === 'vitest-unit') {
-    return parseVitestApi(source, filePath, 'unit')
+    return parseVitestApi(source, filePath, 'unit', tsIndex)
   }
   if (framework === 'karate') {
     const feature = karateCtx?.getFeature?.(filePath)
@@ -311,6 +342,21 @@ function runParser(
   return { issues: [], endpoints: [], testCount: 0 }
 }
 
+function runEndpointsOnly(
+  framework: Framework,
+  source: string,
+  filePath: string
+): EndpointCoverage[] {
+  if (framework === 'playwright') return extractPlaywrightEndpoints(source, filePath)
+  if (framework === 'cypress') return extractCypressEndpoints(source, filePath)
+  if (framework === 'vitest-api') return extractVitestEndpoints(source, filePath)
+  if (framework === 'rest-assured') return extractRestAssuredEndpoints(source, filePath, parseJava(source))
+  if (framework === 'cucumber-java' || framework === 'selenium-java') {
+    return looksLikeRestAssured(source) ? extractRestAssuredEndpoints(source, filePath, parseJava(source)) : []
+  }
+  return []
+}
+
 function enrichAndFilter(
   rawIssues: Issue[],
   absolutePath: string,
@@ -321,7 +367,7 @@ function enrichAndFilter(
   skipInlineIgnores: boolean,
   seenFingerprints: Set<string>
 ): { kept: Issue[]; suppressedCount: number; inlineSuppressedCount: number; inlineMissingReasonCount: number } {
-  const relPath = path.relative(rootDir, absolutePath).replace(/\\/g, '/')
+  const relPath = path.relative(realOrResolved(rootDir), realOrResolved(absolutePath)).replace(/\\/g, '/')
   const kept: Issue[] = []
   let suppressedCount = 0
   let inlineSuppressedCount = 0
@@ -329,15 +375,27 @@ function enrichAndFilter(
   const directives = skipInlineIgnores ? null : parseInlineDirectives(sourceLines, absolutePath)
   const requireReason = Boolean(resolved.config?.requireIgnoreReason)
 
-  for (const issue of rawIssues) {
+  // Assign duplicate-line occurrence ordinals deterministically by line order while preserving legacy hash for #1.
+  const orderedIssues = rawIssues
+    .map((issue, idx) => ({ issue, idx }))
+    .sort((a, b) => a.issue.line - b.issue.line || a.idx - b.idx)
+    .map(item => item.issue)
+  const occurrences = new Map<string, number>()
+
+  for (const issue of orderedIssues) {
     if (shouldSkipRule(issue.rule, resolved.config)) continue
 
     const lineContent = sourceLines[issue.line - 1] ?? ''
-    const fp = fingerprintFor(issue.rule, relPath, lineContent)
+    const baseFp = fingerprintFor(issue.rule, relPath, lineContent, 1)
+    const occ = (occurrences.get(baseFp) ?? 0) + 1
+    occurrences.set(baseFp, occ)
+    const fp = occ === 1 ? baseFp : fingerprintFor(issue.rule, relPath, lineContent, occ)
     seenFingerprints.add(fp)
 
+    const category = issue.category ?? RULE_REGISTRY[issue.rule]?.category
     const enriched: Issue = {
       ...issue,
+      ...(category ? { category } : {}),
       // several rules quote the offending line, so every message is redacted here, whichever rule wrote it
       message: oneLine(redactSecrets(issue.message)),
       ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
@@ -384,7 +442,8 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         ignores: null,
         ignoreSet: new Set<string>(),
         fileGlobs: [],
-        baselinePath: null
+        baselinePath: null,
+        configWarnings: []
       }
     }
   }
@@ -393,6 +452,11 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   const baseDir = isSingleFile ? path.dirname(dir) : dir
   const resolved = await loadConfig(baseDir, { stopAt: opts.rootBoundary })
   const boundaryDir = opts.rootBoundary ?? path.resolve(baseDir)
+  const fingerprintBase = resolved.configDir
+    ? path.dirname(resolved.configDir)
+    : (opts.rootBoundary !== undefined
+        ? realOrResolved(opts.rootBoundary)
+        : (findGitRoot(baseDir) ?? opts.fingerprintRoot ?? baseDir))
 
   const candidates: { framework: Framework; absolutePath: string; relPath: string; size: number }[] = []
   const oversizedResults: AnalysisResult[] = []
@@ -411,7 +475,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       if (framework === 'selenium-java' || framework === 'cucumber-java' || framework === 'rest-assured') allJavaFiles = [dir]
       if (looksLikeJsOrTs(fileName) && !/\.d\.[cm]?ts$/i.test(fileName)) allTsJsFiles.push(dir)
     }
-  } else if (opts.onlyFiles && opts.onlyFiles.length > 0) {
+  } else if (opts.onlyFiles !== undefined) {
     for (const absFile of opts.onlyFiles) {
       const rel = path.relative(baseDir, absFile)
       if (inSkippedDir(rel)) continue
@@ -458,16 +522,19 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   const karateFiles = candidates.filter(c => c.framework === 'karate').map(c => c.absolutePath)
   const karateCtx = karateFiles.length > 0 ? await buildKarateContext(karateFiles) : undefined
 
-  const javaCandidates = candidates.some(c => c.framework === 'selenium-java' || c.framework === 'cucumber-java' || c.framework === 'rest-assured')
+  const endpointsOnly = opts.endpointsOnly === true
+  const javaCandidates = !endpointsOnly && candidates.some(c => c.framework === 'selenium-java' || c.framework === 'cucumber-java' || c.framework === 'rest-assured')
   const javaIndex = javaCandidates
     ? await buildJavaIndex(allJavaFiles)
     : undefined
 
-  const playwrightFiles = candidates.filter(c => c.framework === 'playwright').map(c => c.absolutePath)
+  const tsCandidateFiles = candidates
+    .filter(c => c.framework === 'playwright' || c.framework === 'cypress' || c.framework === 'vitest-api' || c.framework === 'vitest-unit')
+    .map(c => c.absolutePath)
   let tsIndex: TsProjectIndex | undefined
-  if (playwrightFiles.length > 0) {
+  if (!endpointsOnly && tsCandidateFiles.length > 0) {
     let tsIndexFiles = allTsJsFiles
-    if (isSingleFile || (opts.onlyFiles && opts.onlyFiles.length > 0)) {
+    if (isSingleFile || opts.onlyFiles !== undefined) {
       const seedExtra: string[] = [...allTsJsFiles]
       const resolvedBase = path.resolve(baseDir)
       const resolvedTmp = path.resolve(os.tmpdir())
@@ -483,26 +550,43 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
           }
         } catch { /* ignore */ }
       }
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, seedExtra, boundaryDir, fileCache)
+      tsIndexFiles = await resolveRelativeTsImports(tsCandidateFiles, seedExtra, boundaryDir, fileCache)
     } else {
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, allTsJsFiles, boundaryDir, fileCache)
+      tsIndexFiles = await resolveRelativeTsImports(tsCandidateFiles, allTsJsFiles, boundaryDir, fileCache)
     }
-    tsIndex = await buildTsProjectIndex(tsIndexFiles, { maxFiles: MAX_TS_INDEX_FILES })
+    tsIndex = await buildTsProjectIndex(tsIndexFiles, {
+      maxFiles: MAX_TS_INDEX_FILES,
+      retainAstFor: new Set(tsCandidateFiles.map(f => path.resolve(f)))
+    })
   }
 
   const seenFingerprints = new Set<string>()
   let totalSuppressed = 0
   let totalInlineSuppressed = 0
   let totalInlineMissingReason = 0
-  const results: AnalysisResult[] = [...oversizedResults]
+  const results: AnalysisResult[] = opts.fileFilter
+    ? oversizedResults.filter(r => opts.fileFilter!(r.file))
+    : [...oversizedResults]
   const parserEndpoints: EndpointCoverage[] = []
 
   for (const { framework, absolutePath, size } of candidates) {
+    if (opts.fileFilter && !opts.fileFilter(absolutePath)) continue
     try {
       // Hostile or generated files (this also runs on cloned third-party repos): skip anything implausibly large.
       if (size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
       const source = fileCache.get(absolutePath) ?? await readFile(absolutePath, 'utf-8')
       fileCache.set(absolutePath, source)
+      if (endpointsOnly) {
+        let parseError: string | undefined
+        try {
+          const eps = runEndpointsOnly(framework, source, absolutePath)
+          if (eps.length > 0) parserEndpoints.push(...eps)
+        } catch (err) {
+          parseError = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
+        }
+        results.push({ file: absolutePath, issues: [], tests: 0, ...(parseError ? { parseError } : {}) })
+        continue
+      }
       let parsed: Issue[] = []
       let testCount = 0
       let parseError: string | undefined
@@ -530,7 +614,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         raw,
         absolutePath,
         source.split(/\r?\n/),
-        baseDir,
+        fingerprintBase,
         resolved,
         opts.skipIgnores ?? false,
         opts.skipInlineIgnores ?? false,
@@ -545,8 +629,14 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
     }
   }
 
+  const isPartialScan =
+    isSingleFile ||
+    opts.onlyFiles !== undefined ||
+    opts.fileFilter !== undefined ||
+    opts.endpointsOnly === true ||
+    (resolved.configDir !== null && realOrResolved(baseDir) !== realOrResolved(path.dirname(resolved.configDir)))
   const staleIgnoreFingerprints: string[] = []
-  if (resolved.ignores) {
+  if (!isPartialScan && resolved.ignores) {
     for (const entry of resolved.ignores.ignores) {
       if (!seenFingerprints.has(entry.fingerprint)) staleIgnoreFingerprints.push(entry.fingerprint)
     }

@@ -32,6 +32,33 @@
     "directory": "packages/cli"
   },
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./analyzer": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./codebase": {
+      "types": "./dist/codebase.d.ts",
+      "default": "./dist/codebase.js"
+    },
+    "./junit": {
+      "types": "./dist/junit.d.ts",
+      "default": "./dist/junit.js"
+    },
+    "./scoring": {
+      "types": "./dist/scoring.d.ts",
+      "default": "./dist/scoring.js"
+    },
+    "./utils/redact": {
+      "types": "./dist/utils/redact.d.ts",
+      "default": "./dist/utils/redact.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "testpulse": "dist/index.js"
   },
@@ -60,12 +87,14 @@
     "@typescript-eslint/typescript-estree": "^8.74.0",
     "fast-xml-parser": "^5.12.1",
     "js-yaml": "^4.3.2",
+    "typescript": "^5.9.3"
+  },
+  "optionalDependencies": {
     "mammoth": "^1.13.0"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^25.9.12",
-    "tsx": "^4.23.15",
-    "typescript": "^5.9.3"
+    "tsx": "^4.23.15"
   }
 }

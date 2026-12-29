@@ -86,7 +86,7 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
 | bookings | Playwright | 45% (5/11) |
 | bookstore | Karate | 59% (10/17) |
 | users ("quick" prompt) | Playwright | 25% (3/12) |
-| holdout/inventory | Playwright | 62% (8/13) |
+| holdout/inventory | Playwright | 77% (10/13) |
 | holdout/tickets | Karate | 67% (10/15) |
 
 The generators wrote correct happy-path tests and a fair number of 401/403 tests, but most BOLA/IDOR ("another user's resource") and
@@ -95,8 +95,10 @@ input-validation tests are missing. Specs were written by hand for this exercise
 
 The first run of this table was wrong. Spot-checking three matrix claims against the test sources showed that Karate paths with
 variables (`path 'tickets', ticketId, 'comments'`) were not extracted, producing false gaps (tickets showed 19%, bookstore 26%).
-Fixed; also path-parameter-only constraints no longer count as "input validation" for GET/DELETE. Only three claims were spot-checked,
-so the matrix is not verified beyond that.
+Fixed; also path-parameter-only constraints no longer count as "input validation" for GET/DELETE. Later, supporting template-literal
+test titles in Playwright (`test(\`returns 400 for ${label}\`, ...)`) recovered two previously dropped invalid-input suites in
+`holdout/inventory` (`POST /items` and `POST /movements`), moving it from 62% (8/13) to 77% (10/13). Only three original claims were
+spot-checked, so the matrix is not verified beyond that.
 
 ## Selenium (Java): early, thin evidence
 

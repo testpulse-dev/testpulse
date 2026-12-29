@@ -79,8 +79,16 @@ async function parseTxt(filePath: string): Promise<string> {
 }
 
 async function parseDocx(filePath: string): Promise<string> {
-  const mod = await import('mammoth')
-  const extractRawText = mod.extractRawText ?? mod.default?.extractRawText
+  let mod: typeof import('mammoth')
+  try {
+    mod = await import('mammoth')
+  } catch {
+    throw new Error('Parsing .docx files requires the optional "mammoth" dependency. Install it with: npm install mammoth')
+  }
+  const extractRawText = mod.extractRawText ?? (mod as unknown as { default?: { extractRawText?: typeof mod.extractRawText } }).default?.extractRawText
+  if (typeof extractRawText !== 'function') {
+    throw new Error('Optional "mammoth" dependency is installed but does not expose extractRawText')
+  }
   const result = await extractRawText({ path: filePath })
   return result.value
 }

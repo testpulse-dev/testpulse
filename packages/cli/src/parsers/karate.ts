@@ -35,6 +35,7 @@ export interface KarateScenario {
 export interface KarateFeature {
   name: string | null
   tags: string[]
+  backgroundSteps: KarateStep[]
   scenarios: KarateScenario[]
 }
 
@@ -48,11 +49,12 @@ export function detectGherkinFlavour(source: string): 'karate' | 'cucumber' {
 
 export function parseFeature(source: string): KarateFeature {
   const lines = source.split(/\r?\n/)
-  const feature: KarateFeature = { name: null, tags: [], scenarios: [] }
+  const feature: KarateFeature = { name: null, tags: [], backgroundSteps: [], scenarios: [] }
   let current: KarateScenario | null = null
   let pendingTags: string[] = []
   let inDocstring = false
   let inExamples = false
+  let inBackground = false
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]
@@ -82,6 +84,7 @@ export function parseFeature(source: string): KarateFeature {
       feature.name = featureMatch[1]
       feature.tags = pendingTags
       pendingTags = []
+      inBackground = false
       continue
     }
 
@@ -91,25 +94,32 @@ export function parseFeature(source: string): KarateFeature {
       feature.scenarios.push(current)
       pendingTags = []
       inExamples = false
+      inBackground = false
       continue
     }
 
     if (/^Examples:/.test(trimmed)) {
       inExamples = true
+      inBackground = false
       continue
     }
 
     if (/^Background:/.test(trimmed)) {
       current = null
+      pendingTags = []
+      inExamples = false
+      inBackground = true
       continue
     }
 
     if (inExamples && trimmed.startsWith('|')) continue
 
-    if (current) {
+    if (current || inBackground) {
       const stepMatch = /^(Given|When|Then|And|But|\*)\s+(.*)$/.exec(trimmed)
       if (stepMatch) {
-        current.steps.push({ keyword: stepMatch[1], text: stepMatch[2], line: i + 1 })
+        const step = { keyword: stepMatch[1], text: stepMatch[2], line: i + 1 }
+        if (current) current.steps.push(step)
+        else feature.backgroundSteps.push(step)
       }
     }
 

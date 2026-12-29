@@ -27,46 +27,74 @@ export interface OpenApiTarget {
 
 type Json = Record<string, any>
 
-/** Whole-word identifier params only: {id}, {userId}, {order_id}, {uuid}; not {provider} or {width}. */
+/** Whole-word identifier params only: {id}, {userId}, {order_id}, {uuid}, {slug}; not {provider} or {width}. */
 function hasObjectIdParam(rawPath: string): boolean {
   return [...rawPath.matchAll(/\{([^}]+)\}/g)].some(m =>
-    /^(id|uuid|guid)$/i.test(m[1]) || /([a-z0-9](Id|ID|Uuid|UUID|Guid|Key|Ref)$)|[_-](id|uuid|key|ref)$/.test(m[1])
+    /(?:^|[_-])(id|uuid|guid|key|ref|slug)$/i.test(m[1]) || /[a-z0-9](Id|ID|Uuid|UUID|Guid|Key|Ref|Slug)$/.test(m[1])
   )
 }
 
 const FORBIDDEN_REF_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-function deref(root: Json, node: Json | undefined, depth = 0): Json | undefined {
+function decodePointerSegment(part: string): string {
+  try {
+    return decodeURIComponent(part).replace(/~1/g, '/').replace(/~0/g, '~')
+  } catch {
+    return part.replace(/~1/g, '/').replace(/~0/g, '~')
+  }
+}
+
+function deref(root: Json, node: Json | undefined, depth = 0, seen = new Set<string>()): Json | undefined {
   if (!node || typeof node !== 'object' || depth > 6) return node
   if (typeof node.$ref === 'string' && node.$ref.startsWith('#/')) {
+    if (seen.has(node.$ref)) return undefined
+    const nextSeen = new Set(seen)
+    nextSeen.add(node.$ref)
     let cur: unknown = root
     for (const part of node.$ref.slice(2).split('/')) {
-      const key = part.replace(/~1/g, '/').replace(/~0/g, '~')
+      const key = decodePointerSegment(part)
       if (FORBIDDEN_REF_KEYS.has(key) || cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, key)) {
         return undefined
       }
       cur = (cur as Record<string, unknown>)[key]
     }
-    return cur != null && typeof cur === 'object' ? deref(root, cur as Json, depth + 1) : undefined
+    if (cur == null || typeof cur !== 'object') return undefined
+    const resolved = deref(root, cur as Json, depth + 1, nextSeen)
+    if (!resolved) return undefined
+    // OpenAPI 3.1 allows sibling keywords alongside `$ref`.
+    const { $ref: _ignored, ...siblings } = node
+    return Object.keys(siblings).length > 0 ? { ...resolved, ...siblings } : resolved
   }
   return node
 }
 
 const CONSTRAINT_KEYS = ['format', 'maxLength', 'minLength', 'enum', 'minimum', 'maximum', 'pattern', 'maxItems', 'minItems']
 
-function schemaConstraints(root: Json, schema: Json | undefined, name: string, out: string[], depth = 0): void {
+function schemaConstraints(root: Json, schema: Json | undefined, name: string, out: string[], depth = 0, seen = new Set<object>()): void {
   const sc = deref(root, schema)
-  if (!sc || typeof sc !== 'object' || depth > 4) return
-  if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
-  if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
-    const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
-    for (const [prop, child] of Object.entries<Json>(sc.properties)) {
-      const before = out.length
-      schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1)
-      if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
+  if (!sc || typeof sc !== 'object' || depth > 6 || seen.has(sc)) return
+  seen.add(sc)
+  try {
+    if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
+    for (const comb of ['allOf', 'oneOf', 'anyOf'] as const) {
+      if (Array.isArray(sc[comb])) {
+        for (const sub of sc[comb]) {
+          schemaConstraints(root, sub, name, out, depth + 1, seen)
+        }
+      }
     }
+    if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
+      const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
+      for (const [prop, child] of Object.entries<Json>(sc.properties)) {
+        const before = out.length
+        schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1, seen)
+        if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
+      }
+    }
+    if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1, seen)
+  } finally {
+    seen.delete(sc)
   }
-  if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1)
 }
 
 function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
@@ -80,7 +108,7 @@ function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
     if (!param) continue
     // path params are always required by definition, so `required` only signals a constraint for other locations
     const before = out.length
-    schemaConstraints(root, param.schema, `${param.in}:${param.name}`, out)
+    schemaConstraints(root, param.schema ?? param, `${param.in}:${param.name}`, out)
     if (out.length === before && param.required && param.in !== 'path') out.push(`${param.in}:${param.name}`)
   }
   const body = deref(root, op.requestBody)
@@ -91,6 +119,27 @@ function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
     if (body?.required && out.every(o => !o.startsWith('body'))) out.push('body')
   }
   return [...new Set(out)]
+}
+
+function expandBasePath(parsed: Json): string {
+  try {
+    const serverObj = Array.isArray(parsed.servers) ? parsed.servers[0] as Json | undefined : undefined
+    if (serverObj && typeof serverObj.url === 'string') {
+      const vars = serverObj.variables && typeof serverObj.variables === 'object' && !Array.isArray(serverObj.variables)
+        ? serverObj.variables as Json
+        : {}
+      const expanded = serverObj.url.replace(/\{([^}]+)\}/g, (_m: string, name: string) => {
+        const def = Object.hasOwn(vars, name) ? vars[name]?.default : undefined
+        return typeof def === 'string' && def.length > 0 ? def : 'x'
+      })
+      return new URL(expanded, 'http://placeholder').pathname.replace(/\/+$/, '')
+    }
+    if (typeof parsed.basePath === 'string' && parsed.basePath.length > 0) {
+      const normalized = parsed.basePath.replace(/\/+$/, '')
+      return normalized && !normalized.startsWith('/') ? `/${normalized}` : normalized
+    }
+  } catch { /* relative or malformed server URL: no base path */ }
+  return ''
 }
 
 function domainFromPath(p: string): string | undefined {
@@ -126,6 +175,7 @@ function locateOperations(raw: string, isJson: boolean): Map<string, number> {
   let pathsIndent = -1
   let currentPath: string | null = null
   let currentPathIndent = -1
+  let verbIndent = -1
   let currentPathLine = 1
 
   for (let i = 0; i < lines.length; i++) {
@@ -166,7 +216,7 @@ function locateOperations(raw: string, isJson: boolean): Map<string, number> {
       }
     } else {
       if (!inPaths) {
-        if (/^paths\s*:/.test(trimmed)) {
+        if (indent === 0 && /^paths\s*:/.test(trimmed)) {
           inPaths = true
           pathsIndent = indent
         }
@@ -175,6 +225,7 @@ function locateOperations(raw: string, isJson: boolean): Map<string, number> {
       if (indent <= pathsIndent && !trimmed.startsWith('-')) {
         inPaths = false
         currentPath = null
+        verbIndent = -1
         continue
       }
       const pathMatch = /^(?:['"]([^'"]+)['"]|(\/\S*))\s*:/.exec(trimmed)
@@ -183,16 +234,20 @@ function locateOperations(raw: string, isJson: boolean): Map<string, number> {
         if (matchedPath.startsWith('/')) {
           currentPath = matchedPath
           currentPathIndent = indent
+          verbIndent = -1
           currentPathLine = i + 1
           out.set(`PATH::${currentPath}`, currentPathLine)
           continue
         }
       }
-      if (currentPath && indent > currentPathIndent) {
-        const verbMatch = /^(?:['"])?(get|post|put|delete|patch|head|options|trace)(?:['"])?\s*:/i.exec(trimmed)
-        if (verbMatch) {
-          const key = `${verbMatch[1].toUpperCase()} ${currentPath}`
-          if (!out.has(key)) out.set(key, i + 1)
+      if (currentPath && indent > currentPathIndent && !trimmed.startsWith('-')) {
+        if (verbIndent === -1) verbIndent = indent
+        if (indent === verbIndent) {
+          const verbMatch = /^(?:['"])?(get|post|put|delete|patch|head|options|trace)(?:['"])?\s*:/i.exec(trimmed)
+          if (verbMatch) {
+            const key = `${verbMatch[1].toUpperCase()} ${currentPath}`
+            if (!out.has(key)) out.set(key, i + 1)
+          }
         }
       }
     }
@@ -208,20 +263,17 @@ export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget
   const locations = locateOperations(raw, isJson)
 
   const targets: OpenApiTarget[] = []
-  let basePath = ''
-  try {
-    const server = Array.isArray(parsed.servers) ? parsed.servers[0]?.url : undefined
-    if (typeof server === 'string') basePath = new URL(server.replace(/\{[^}]+\}/g, 'x'), 'http://placeholder').pathname.replace(/\/+$/, '')
-  } catch { /* relative or templated server URL: no base path */ }
+  const basePath = expandBasePath(parsed)
   const paths = parsed.paths && typeof parsed.paths === 'object' && !Array.isArray(parsed.paths) ? parsed.paths : {}
   const globalSecurity = isSecurityRequired(parsed.security)
 
-  for (const [rawPath, methods] of Object.entries(paths)) {
-    if (!methods || typeof methods !== 'object' || Array.isArray(methods)) continue
+  for (const [rawPath, methodsRaw] of Object.entries(paths)) {
+    const pathItem = deref(parsed, methodsRaw as Json)
+    if (!pathItem || typeof pathItem !== 'object' || Array.isArray(pathItem)) continue
     const normalisedPath = normalisePath(rawPath)
-    for (const [verb, opRaw] of Object.entries<unknown>(methods as Record<string, unknown>)) {
+    for (const [verb, opRaw] of Object.entries<unknown>(pathItem)) {
       if (!VERBS.includes(verb.toLowerCase())) continue
-      const op = (opRaw && typeof opRaw === 'object' && !Array.isArray(opRaw) ? opRaw : {}) as Json
+      const op = deref(parsed, opRaw && typeof opRaw === 'object' && !Array.isArray(opRaw) ? opRaw as Json : undefined) ?? {}
       const secured = Array.isArray(op.security) ? isSecurityRequired(op.security) : globalSecurity
       const tagDomain = Array.isArray(op.tags) && op.tags.length > 0 ? op.tags[0] : undefined
       const responses = op.responses && typeof op.responses === 'object' && !Array.isArray(op.responses) ? op.responses : {}
@@ -239,7 +291,7 @@ export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget
         basePath,
         responseCodes: Object.keys(responses),
         hasObjectId: hasObjectIdParam(rawPath),
-        constrainedInputs: constrainedInputsOf(parsed, methods as Json, op)
+        constrainedInputs: constrainedInputsOf(parsed, pathItem, op)
       })
     }
   }

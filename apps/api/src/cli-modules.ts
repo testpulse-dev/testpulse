@@ -1,8 +1,6 @@
 /**
- * The repo-scan route reuses the CLI engine. `testpulse` is a workspace dependency, so it resolves through
- * node_modules (the previous relative path into packages/cli pointed at a directory that does not exist).
- * Specifiers are built at runtime so the API typechecks without the CLI having been built first;
- * the CLI must be built before the API runs (`pnpm --filter testpulse run build`).
+ * The repo-scan route reuses the CLI engine via explicit typed subpath exports (`testpulse/*`).
+ * The CLI must be built before the API typechecks or runs (`pnpm --filter testpulse run build`).
  */
 export interface CliEngine {
   analyzeDirectory: (dir: string, opts?: { skipIgnores?: boolean }) => Promise<{
@@ -20,11 +18,15 @@ export interface CliEngine {
   parseJunitFile: (filePath: string) => Promise<Array<{ suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }>>
 }
 
-const spec = (file: string) => `testpulse/dist/${file}.js`
-
 export async function loadCli(): Promise<CliEngine> {
   try {
-    const [a, c, j, r, s] = await Promise.all(['analyzer', 'codebase', 'junit', 'utils/redact', 'scoring'].map(m => import(spec(m))))
+    const [a, c, j, r, s] = await Promise.all([
+      import('testpulse/analyzer'),
+      import('testpulse/codebase'),
+      import('testpulse/junit'),
+      import('testpulse/utils/redact'),
+      import('testpulse/scoring')
+    ])
     return {
       analyzeDirectory: a.analyzeDirectory,
       scanCodebase: c.scanCodebase,

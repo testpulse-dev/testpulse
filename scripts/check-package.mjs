@@ -76,7 +76,40 @@ try {
   let parsed = null; try { parsed = JSON.parse(j.stdout) } catch { /* reported below */ }
   check(parsed && parsed.files?.length === 1, 'installed binary emits valid JSON')
   const docx = spawnSync(process.execPath, ['-e', "import('mammoth').then(()=>process.exit(0),()=>process.exit(1))"], { cwd: path.join(proj, 'node_modules', 'testpulse') })
-  check(docx.status === 0, 'runtime dependencies resolve (mammoth)')
+  check(Boolean(manifest.dependencies?.typescript), 'typescript is declared in dependencies')
+  check(Boolean(manifest.optionalDependencies?.mammoth) && !manifest.dependencies?.mammoth, 'mammoth is declared in optionalDependencies')
+  check(docx.status === 0, 'optional dependency resolves when installed (mammoth)')
+
+  const sarif = spawnSync(process.execPath, [entryPath, 'e2e', '--format', 'sarif', '--no-exit'], { cwd: proj, encoding: 'utf-8', shell: false })
+  let sarifDoc = null; try { sarifDoc = JSON.parse(sarif.stdout) } catch { /* reported below */ }
+  check(
+    sarif.status === 0 && sarifDoc?.version === '2.1.0' && sarifDoc.runs?.[0]?.results?.length >= 1 && Boolean(sarifDoc.runs[0].results[0].locations?.[0]?.physicalLocation?.artifactLocation?.uri),
+    'installed binary emits valid SARIF 2.1.0 with non-empty URIs'
+  )
+
+  writeFileSync(path.join(proj, 'openapi.yaml'), 'openapi: 3.0.3\npaths:\n  /health:\n    get:\n      responses:\n        "200": {}\n')
+  const sec = spawnSync(process.execPath, [entryPath, 'security-coverage', 'e2e', '--openapi', 'openapi.yaml', '--format', 'json'], { cwd: proj, encoding: 'utf-8', shell: false })
+  let secDoc = null; try { secDoc = JSON.parse(sec.stdout) } catch { /* reported below */ }
+  check(sec.status === 0 && typeof secDoc?.coveragePct === 'number', 'installed binary runs security-coverage')
+
+  const mcpInit = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'check-package', version: '0.0.1' } }
+  }) + '\n'
+  const mcp = spawnSync(process.execPath, [entryPath, 'mcp', '--root', proj], { cwd: proj, input: mcpInit, encoding: 'utf-8', shell: false, timeout: 15_000 })
+  let mcpDoc = null; try { mcpDoc = JSON.parse((mcp.stdout || '').trim().split(/\r?\n/)[0] || '') } catch { /* reported below */ }
+  check(mcp.status === 0 && mcpDoc?.result?.serverInfo?.name === 'testpulse', 'installed binary answers MCP initialize')
+
+  const initProj = path.join(tmp, 'init-proj')
+  mkdirSync(path.join(initProj, 'e2e'), { recursive: true })
+  writeFileSync(path.join(initProj, 'e2e', 'smoke.spec.ts'), "import { test } from '@playwright/test'\ntest('smoke', async () => {})\n")
+  const initRes = spawnSync(process.execPath, [entryPath, 'init'], { cwd: initProj, encoding: 'utf-8', shell: false })
+  check(
+    initRes.status === 0 && existsSync(path.join(initProj, '.testpulse', 'config.json')) && initRes.stdout.includes('persist-credentials: false') && initRes.stdout.includes(`testpulse-dev/testpulse@v${src.version}`),
+    'installed binary runs init and emits hardened workflow snippet'
+  )
 } catch (e) {
   failures.push(`script error: ${e.message}`)
   console.error(e.stderr?.toString() || e)

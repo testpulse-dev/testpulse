@@ -1,5 +1,6 @@
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
+import { unwrapExpectChain } from '../parsers/ts-ast-utils.js'
 
 function nodeCode(node: TSESTree.Node): string {
   if (node.type === 'Literal') return String(node.value)
@@ -35,33 +36,43 @@ function sameNode(a: TSESTree.Node, b: TSESTree.Node): boolean {
   return false
 }
 
-/** Walk up .not/.resolves/.rejects chain to find expect() subject and net negation. */
-function expectChain(node: TSESTree.Node): { subject: TSESTree.Node; negated: boolean } | null {
-  let cur: TSESTree.Node = node
-  let negated = false
-  for (;;) {
-    if (
-      cur.type === 'CallExpression' &&
-      cur.callee.type === 'Identifier' &&
-      cur.callee.name === 'expect'
-    ) {
-      const subject = (cur.arguments[0] as TSESTree.Node) ?? null
-      return subject ? { subject, negated } : null
-    }
-    if (cur.type === 'MemberExpression') {
-      if (cur.property.type === 'Identifier' && cur.property.name === 'not') negated = !negated
-      cur = cur.object as TSESTree.Node
-      continue
-    }
-    if (cur.type === 'CallExpression' && cur.callee.type === 'MemberExpression') {
-      cur = cur.callee.object as TSESTree.Node
-      continue
-    }
-    return null
-  }
+const EQUALITY_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual', 'toDeepEqual', 'eq', 'equal', 'eql'])
+
+function isChaiBeOrToObject(node: TSESTree.Node): boolean {
+  return (
+    node.type === 'MemberExpression' &&
+    node.property.type === 'Identifier' &&
+    (node.property.name === 'be' || node.property.name === 'to')
+  )
 }
 
 export function tautologicalAssertion(node: TSESTree.Node): Issue[] {
+  // Chai/Cypress property assertions: expect(true).to.be.true, expect(false).to.be.false
+  if (
+    node.type === 'MemberExpression' &&
+    node.property.type === 'Identifier' &&
+    (node.property.name === 'true' || node.property.name === 'false') &&
+    isChaiBeOrToObject(node.object)
+  ) {
+    const chain = unwrapExpectChain(node.object)
+    if (!chain) return []
+    const { subject, negated } = chain
+    const expectedBool = node.property.name === 'true'
+    const isTaut =
+      subject.type === 'Literal' &&
+      typeof subject.value === 'boolean' &&
+      (negated ? subject.value !== expectedBool : subject.value === expectedBool)
+    if (!isTaut) return []
+    return [{
+      rule: 'tautological-assertion',
+      severity: 'critical',
+      message: `Tautological assertion: expect(${nodeCode(subject)}).to.${negated ? 'not.' : ''}be.${node.property.name} can never fail`,
+      line: node.loc?.start.line ?? 0,
+      category: 'ai-slop',
+      suggestion: 'Assert the actual computed value against the expected result, not a constant against itself'
+    }]
+  }
+
   if (
     node.type !== 'CallExpression' ||
     node.callee.type !== 'MemberExpression' ||
@@ -69,7 +80,7 @@ export function tautologicalAssertion(node: TSESTree.Node): Issue[] {
   ) return []
 
   const matcherName = node.callee.property.name
-  const chain = expectChain(node.callee.object as TSESTree.Node)
+  const chain = unwrapExpectChain(node.callee.object as TSESTree.Node)
   if (!chain) return []
   const { subject, negated } = chain
 
@@ -77,8 +88,8 @@ export function tautologicalAssertion(node: TSESTree.Node): Issue[] {
   const matcherArgs = node.arguments as TSESTree.Node[]
 
   if (!negated) {
-    // expect(x).toBe(x), expect(x).toEqual(x), expect(x).toStrictEqual(x)
-    if (['toBe', 'toEqual', 'toStrictEqual', 'toDeepEqual'].includes(matcherName)) {
+    // expect(x).toBe(x), expect(x).toEqual(x), expect(x).to.eq(x), expect(x).to.deep.equal(x)
+    if (EQUALITY_MATCHERS.has(matcherName)) {
       const arg = matcherArgs[0]
       if (arg && sameNode(subject, arg)) tautological = true
     }
@@ -88,7 +99,7 @@ export function tautologicalAssertion(node: TSESTree.Node): Issue[] {
     if (selfProving && selfProving(subject)) tautological = true
   } else {
     // expect(true).not.toBe(false), expect(1).not.toBe(2)
-    if (['toBe', 'toEqual', 'toStrictEqual', 'toDeepEqual'].includes(matcherName)) {
+    if (EQUALITY_MATCHERS.has(matcherName)) {
       const arg = matcherArgs[0]
       if (arg && subject.type === 'Literal' && arg.type === 'Literal' && subject.value !== arg.value) {
         tautological = true

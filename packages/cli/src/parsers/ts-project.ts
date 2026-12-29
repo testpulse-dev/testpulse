@@ -4,6 +4,13 @@ import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import { isJsxFile } from './jsx.js'
 import { extractReceiverTypes } from './playwright-model.js'
+import {
+  isExpectAssertionCall,
+  rootIdentifierName,
+  sliceRange,
+  unwrapExpectChain,
+  unwrapExpectPropertyAssertion,
+} from './ts-ast-utils.js'
 
 export interface TsMethodInfo {
   directAssert: boolean
@@ -23,6 +30,8 @@ export interface TsProjectIndex {
 export interface TsIndexOptions {
   maxDepth?: number // default: 6
   maxFiles?: number // default: 2000
+  /** If provided, retain parsed ASTs only for these files and drop helper ASTs after indexing. */
+  retainAstFor?: ReadonlySet<string>
 }
 
 interface InternalCall {
@@ -50,44 +59,6 @@ const NOISE_IDENTIFIERS = new Set([
   'require', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'fetch'
 ])
 
-function rootIdentifier(node: TSESTree.Node): string | null {
-  let cur: TSESTree.Node = node
-  for (let i = 0; i < 20; i++) {
-    if (cur.type === 'CallExpression') cur = cur.callee as TSESTree.Node
-    else if (cur.type === 'MemberExpression') cur = cur.object as TSESTree.Node
-    else if (cur.type === 'AwaitExpression') cur = cur.argument
-    else break
-  }
-  return cur.type === 'Identifier' ? cur.name : null
-}
-
-function findExpectSubject(node: TSESTree.Node): TSESTree.Node | null {
-  let cur: TSESTree.Node = node
-  for (let i = 0; i < 20; i++) {
-    if (cur.type === 'CallExpression' && cur.callee.type === 'Identifier' && cur.callee.name === 'expect') {
-      return (cur.arguments[0] as TSESTree.Node) ?? null
-    }
-    if (
-      cur.type === 'CallExpression' &&
-      cur.callee.type === 'MemberExpression' &&
-      cur.callee.object.type === 'Identifier' &&
-      cur.callee.object.name === 'expect'
-    ) {
-      return (cur.arguments[0] as TSESTree.Node) ?? null
-    }
-    if (cur.type === 'MemberExpression') {
-      cur = cur.object as TSESTree.Node
-      continue
-    }
-    if (cur.type === 'CallExpression' && cur.callee.type === 'MemberExpression') {
-      cur = cur.callee.object as TSESTree.Node
-      continue
-    }
-    return null
-  }
-  return null
-}
-
 function isStatusOnlySubjectText(text: string): boolean {
   const cleaned = text.replace(/^await\s+/, '').trim()
   return /^(?:[\w$.]+\.)?(?:status|statusCode|ok)(?:\(\s*\))?$/i.test(cleaned)
@@ -95,6 +66,7 @@ function isStatusOnlySubjectText(text: string): boolean {
 
 function isBodyStatusFieldCheck(subjectText: string, firstArg: TSESTree.Node | undefined): boolean {
   const cleaned = subjectText.replace(/^await\s+/, '').trim()
+  if (/\.body\.(?:status|statusCode|ok)$/i.test(cleaned)) return true
   if (!/\.status$/i.test(cleaned)) return false
   // Explicit HTTP response identifiers (res.status, response.status) are HTTP status unless asserted against non-numeric value
   if (firstArg && firstArg.type === 'Literal' && typeof firstArg.value === 'string') return true
@@ -155,19 +127,32 @@ function analyzeMethodBody(
 
   simpleTraverse(body, {
     enter(node) {
+      if (node.type === 'MemberExpression') {
+        const propAssert = unwrapExpectPropertyAssertion(node)
+        if (propAssert) {
+          directAssert = true
+          const subjectText = sliceRange(source, propAssert.subject)
+          if (!isStatusOnlySubjectText(subjectText) || isBodyStatusFieldCheck(subjectText, undefined)) {
+            directBodyAssert = true
+          }
+        }
+        return
+      }
       if (node.type !== 'CallExpression') return
 
-      const root = rootIdentifier(node)
+      const root = rootIdentifierName(node)
       if (root === 'expect') {
-        directAssert = true
-        if (node.callee.type === 'MemberExpression' && node.callee.property.type === 'Identifier') {
-          const matcher = node.callee.property.name
-          const subject = findExpectSubject(node.callee.object as TSESTree.Node)
-          if (subject && matcher !== 'toBeOK') {
-            const subjectText = subject.range ? source.slice(subject.range[0], subject.range[1]) : ''
-            const firstArg = node.arguments[0] as TSESTree.Node | undefined
-            if (!isStatusOnlySubjectText(subjectText) || isBodyStatusFieldCheck(subjectText, firstArg)) {
-              directBodyAssert = true
+        if (isExpectAssertionCall(node)) {
+          directAssert = true
+          if (node.callee.type === 'MemberExpression' && node.callee.property.type === 'Identifier') {
+            const matcher = node.callee.property.name
+            const expectInfo = unwrapExpectChain(node.callee.object as TSESTree.Node)
+            if (expectInfo && matcher !== 'toBeOK') {
+              const subjectText = sliceRange(source, expectInfo.subject)
+              const firstArg = node.arguments[0] as TSESTree.Node | undefined
+              if (!isStatusOnlySubjectText(subjectText) || isBodyStatusFieldCheck(subjectText, firstArg)) {
+                directBodyAssert = true
+              }
             }
           }
         }
@@ -177,7 +162,7 @@ function analyzeMethodBody(
       if (root === 'assert') {
         directAssert = true
         const argsText = node.arguments
-          .map(a => (a.range ? source.slice(a.range[0], a.range[1]) : ''))
+          .map(a => sliceRange(source, a))
           .join(' ')
         if (argsText && !isStatusOnlySubjectText(argsText)) {
           directBodyAssert = true
@@ -270,6 +255,9 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
 
   const defs: DefEntry[] = []
   const parsedByPath = new Map<string, TSESTree.Program>()
+  const retainSet = opts?.retainAstFor
+    ? new Set([...opts.retainAstFor].map(f => path.resolve(f)))
+    : null
   const superClassMap = new Map<string, string>()
   const classes = new Set<string>()
   let nextId = 1
@@ -334,7 +322,10 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
       if (!st.isFile() || st.size > MAX_BYTES) continue
       const source = await readFile(p, 'utf-8')
       const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(p) })
-      parsedByPath.set(p, ast)
+      const resolvedPath = path.resolve(p)
+      if (!retainSet || retainSet.has(resolvedPath)) {
+        parsedByPath.set(resolvedPath, ast)
+      }
       indexedFiles++
 
       const fileReceiverTypes = extractReceiverTypes(ast)
@@ -417,37 +408,112 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
     return undefined
   }
 
-  const evalDef = (def: DefEntry, checkBody: boolean, depth: number, visited: Set<number>): boolean => {
-    if (visited.has(def.id)) return false
-    if (checkBody ? def.directBodyAssert : def.directAssert) return true
-    if (depth >= maxDepth) return false
+  // Cycle- and depth-safe memoization per (def.id, checkBody):
+  // - trueHops stores the shortest known hop count from `def` to a direct assertion.
+  // - falseAtDepth stores the smallest depth where `def` returned false without hitting any cycle.
+  const trueHops = new Map<string, number>()
+  const falseAtDepth = new Map<string, number>()
+
+  type EvalResult = { ok: boolean; hops: number; hitCycle: boolean }
+
+  const evalDef = (def: DefEntry, checkBody: boolean, depth: number, visited: Set<number>): EvalResult => {
+    if (visited.has(def.id)) return { ok: false, hops: 0, hitCycle: true }
+    const key = `${def.id}:${checkBody ? 1 : 0}`
+    if (checkBody ? def.directBodyAssert : def.directAssert) {
+      trueHops.set(key, 0)
+      return { ok: true, hops: 0, hitCycle: false }
+    }
+    const knownTrue = trueHops.get(key)
+    if (knownTrue !== undefined && depth + knownTrue <= maxDepth) {
+      return { ok: true, hops: knownTrue, hitCycle: false }
+    }
+    if (depth >= maxDepth) return { ok: false, hops: 0, hitCycle: false }
+    const knownFalseDepth = falseAtDepth.get(key)
+    if (knownFalseDepth !== undefined && depth >= knownFalseDepth) {
+      return { ok: false, hops: 0, hitCycle: false }
+    }
 
     visited.add(def.id)
+    let hitCycle = false
     try {
       for (const call of def.internalCalls) {
         if (call.receiverType !== null) {
           const targets = resolveClassMethod(call.receiverType, call.method)
-          if (targets && targets.some(t => evalDef(t, checkBody, depth + 1, visited))) {
-            return true
+          if (targets) {
+            for (const t of targets) {
+              const r = evalDef(t, checkBody, depth + 1, visited)
+              if (r.ok) {
+                const h = r.hops + 1
+                const prev = trueHops.get(key)
+                if (prev === undefined || h < prev) trueHops.set(key, h)
+                return { ok: true, hops: h, hitCycle: false }
+              }
+              if (r.hitCycle) hitCycle = true
+            }
           }
         } else if (call.isUnqualified) {
           const topTargets = topLevelByName.get(call.method)
           if (topTargets && topTargets.length > 0) {
-            if (topTargets.some(t => evalDef(t, checkBody, depth + 1, visited))) return true
+            for (const t of topTargets) {
+              const r = evalDef(t, checkBody, depth + 1, visited)
+              if (r.ok) {
+                const h = r.hops + 1
+                const prev = trueHops.get(key)
+                if (prev === undefined || h < prev) trueHops.set(key, h)
+                return { ok: true, hops: h, hitCycle: false }
+              }
+              if (r.hitCycle) hitCycle = true
+            }
           } else {
             const anyTargets = byMethod.get(call.method)
-            if (anyTargets && anyTargets.length > 0 && anyTargets.every(t => evalDef(t, checkBody, depth + 1, visited))) {
-              return true
+            if (anyTargets && anyTargets.length > 0) {
+              let allOk = true
+              let maxH = 0
+              for (const t of anyTargets) {
+                const r = evalDef(t, checkBody, depth + 1, visited)
+                if (!r.ok) {
+                  allOk = false
+                  if (r.hitCycle) hitCycle = true
+                  break
+                }
+                if (r.hops > maxH) maxH = r.hops
+              }
+              if (allOk) {
+                const h = maxH + 1
+                const prev = trueHops.get(key)
+                if (prev === undefined || h < prev) trueHops.set(key, h)
+                return { ok: true, hops: h, hitCycle: false }
+              }
             }
           }
         } else {
           const anyTargets = byMethod.get(call.method)
-          if (anyTargets && anyTargets.length > 0 && anyTargets.every(t => evalDef(t, checkBody, depth + 1, visited))) {
-            return true
+          if (anyTargets && anyTargets.length > 0) {
+            let allOk = true
+            let maxH = 0
+            for (const t of anyTargets) {
+              const r = evalDef(t, checkBody, depth + 1, visited)
+              if (!r.ok) {
+                allOk = false
+                if (r.hitCycle) hitCycle = true
+                break
+              }
+              if (r.hops > maxH) maxH = r.hops
+            }
+            if (allOk) {
+              const h = maxH + 1
+              const prev = trueHops.get(key)
+              if (prev === undefined || h < prev) trueHops.set(key, h)
+              return { ok: true, hops: h, hitCycle: false }
+            }
           }
         }
       }
-      return false
+      if (!hitCycle) {
+        const prev = falseAtDepth.get(key)
+        if (prev === undefined || depth < prev) falseAtDepth.set(key, depth)
+      }
+      return { ok: false, hops: 0, hitCycle }
     } finally {
       visited.delete(def.id)
     }
@@ -457,7 +523,7 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
     if (className !== null) {
       const targets = resolveClassMethod(className, method)
       if (!targets || targets.length === 0) return 'unknown'
-      return targets.some(t => evalDef(t, checkBody, 0, new Set())) ? 'yes' : 'no'
+      return targets.some(t => evalDef(t, checkBody, 0, new Set()).ok) ? 'yes' : 'no'
     }
 
     const targets = byMethod.get(method)
@@ -466,7 +532,7 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
     let yesCount = 0
     let noCount = 0
     for (const t of targets) {
-      if (evalDef(t, checkBody, 0, new Set())) yesCount++
+      if (evalDef(t, checkBody, 0, new Set()).ok) yesCount++
       else noCount++
     }
     if (yesCount > 0 && noCount > 0) return 'unknown'
@@ -476,7 +542,7 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
   return {
     classes,
     getParsed(filePath: string) {
-      return parsedByPath.get(filePath)
+      return parsedByPath.get(path.resolve(filePath))
     },
     asserts(className, method) {
       return lookup(className, method, false)

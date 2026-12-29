@@ -1,17 +1,22 @@
-import { readFile } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import path from 'path'
 import { isHelperNamespace } from '../helper-names.js'
 import { classifyCall, type TestKind } from '../security/classify.js'
-import { isIgnored, parseFeature, type KarateScenario, type KarateFeature } from './karate.js'
+import { isIgnored, parseFeature, type KarateScenario, type KarateFeature, type KarateStep } from './karate.js'
 
+const MAX_FILE_BYTES = 2 * 1024 * 1024
 export const ASSERTION_TOKENS = /\b(match|status|assert|responseStatus)\b|\bretry\s+until\b/
 const CLASSPATH_CALL = /call\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
+const READ_FEATURE_CALL = /call\s+(?:read\s*\(\s*)?['"](?:classpath:([^'"]+?)|([^'":]+?\.feature))['"]/g
 const HELPER_ASSIGNMENT = /^\*\s*(?:set|def)\s+([\w.]+)\s*=\s*read\s*\(\s*['"]classpath:([^'"]+?)['"]\s*\)/
 const HELPER_ALIAS = /^\*\s*def\s+([\w$]+)\s*=\s*([\w.$]+)\s*$/
 const HELPER_CALL = /\bcall\s+([a-zA-Z_$][\w.$]*)(?=\s|\{|$)/g
+const HAS_CALL_STEP = /\bcall\s+(?:read\s*\(|[a-zA-Z_$][\w.$]*)/
 
+const URL_STEP = /^url\s+(.+)$/i
+const ONLY_PATH_STEP = /^path\s+(.+)$/i
 const PATH_STEP = /^(?:path|url)\s+(.+)$/i
-const METHOD_STEP = /^method\s+(get|post|put|delete|patch|head|options)\b/i
+const METHOD_STEP = /^method\s+(get|post|put|delete|patch|head|options|trace)\b/i
 
 export interface DuplicateRef {
   file: string
@@ -123,37 +128,101 @@ function normalisePathLiteral(raw: string): string {
   s = s.replace(/:var\s*\+\s*[\w.$()[\]]+/g, ':var')
   s = s.replace(/['"]/g, '')
   s = s.replace(/\?.*$/, '')
+  // Strip scheme + host + port BEFORE replacing numeric path segments so `:8080` never becomes `::id`.
+  s = s.replace(/^https?:\/\/[^/?#]+/i, '')
   s = s.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ':uuid')
   s = s.replace(/\b\d+\b/g, ':id')
   s = s.replace(/\s+/g, '').replace(/\/+/g, '/').replace(/,+$/, '')
   if (!s || s.includes('+')) return ''
-  if (!s.startsWith('/') && !s.startsWith('http')) s = '/' + s
+  if (!s.startsWith('/')) s = '/' + s
   return s
+}
+
+function normaliseUrlExpr(raw: string): string {
+  const t = raw.trim()
+  // Bare variable references like `* url baseUrl` carry no literal path prefix.
+  if (/^[A-Za-z_$][\w.$]*$/.test(t)) return ''
+  return normalisePathLiteral(t)
+}
+
+function extractPathSegments(raw: string): string[] {
+  const args = splitTopLevelArgs(raw.trim())
+  const segments: string[] = []
+  for (const arg of args) {
+    const lit = /^(['"])(.*)\1$/.exec(arg)
+    let norm = ''
+    if (lit) {
+      norm = normalisePathLiteral(arg)
+    } else if (arg.startsWith('/') || arg.includes('+')) {
+      norm = normalisePathLiteral(arg)
+    } else if (arg) {
+      norm = ':id'
+    }
+    if (norm === '/') {
+      segments.push('/')
+    } else {
+      const clean = norm.replace(/^\/+|\/+$/g, '')
+      if (clean) segments.push(clean)
+    }
+  }
+  return segments
+}
+
+function joinUrlAndPath(baseUrl: string, pathSegments: string[]): string {
+  const sawRoot = pathSegments.includes('/')
+  const joined = [baseUrl.replace(/\/+$/, ''), ...pathSegments.map(s => s.replace(/^\/+|\/+$/g, ''))]
+    .filter(Boolean)
+    .join('/')
+  if (!joined) return sawRoot ? '/' : ''
+  const res = (joined.startsWith('/') ? joined : '/' + joined).replace(/\/+/g, '/')
+  return res.includes(' ') ? '' : res
 }
 
 type EndpointTuple = { verb: string; endpoint: string; line: number; kinds: TestKind[]; status: number | null }
 
-function extractEndpoints(scenario: KarateScenario): EndpointTuple[] {
+function extractEndpoints(scenario: KarateScenario, backgroundSteps: KarateStep[] = []): EndpointTuple[] {
   const tuples: EndpointTuple[] = []
-  let rollingPath: string | null = null
+  let baseUrl = ''
+  let pathSegments: string[] = []
+
+  const applyUrlOrPath = (text: string): boolean => {
+    const urlMatch = URL_STEP.exec(text)
+    if (urlMatch) {
+      baseUrl = normaliseUrlExpr(urlMatch[1])
+      pathSegments = []
+      return true
+    }
+    const pathMatch = ONLY_PATH_STEP.exec(text)
+    if (pathMatch) {
+      pathSegments.push(...extractPathSegments(pathMatch[1]))
+      return true
+    }
+    return false
+  }
+
+  for (const bg of backgroundSteps) {
+    if (applyUrlOrPath(bg.text)) continue
+    if (METHOD_STEP.test(bg.text)) pathSegments = []
+  }
+
   for (let idx = 0; idx < scenario.steps.length; idx++) {
     const step = scenario.steps[idx]
-    const pathMatch = PATH_STEP.exec(step.text)
-    if (pathMatch) {
-      rollingPath = normalisePathLiteral(pathMatch[1])
-      continue
-    }
+    if (applyUrlOrPath(step.text)) continue
     const methodMatch = METHOD_STEP.exec(step.text)
-    if (methodMatch && rollingPath) {
-      let boundary = scenario.steps.length
-      for (let j = idx + 1; j < scenario.steps.length; j++) {
-        if (METHOD_STEP.test(scenario.steps[j].text) || PATH_STEP.test(scenario.steps[j].text)) { boundary = j; break }
+    if (methodMatch) {
+      const endpoint = joinUrlAndPath(baseUrl, pathSegments)
+      if (endpoint) {
+        let boundary = scenario.steps.length
+        for (let j = idx + 1; j < scenario.steps.length; j++) {
+          if (METHOD_STEP.test(scenario.steps[j].text) || PATH_STEP.test(scenario.steps[j].text)) { boundary = j; break }
+        }
+        const { kinds, status } = classifyCall({ scenarioName: scenario.name, steps: scenario.steps, methodIndex: idx, nextBoundaryIndex: boundary })
+        tuples.push({ verb: methodMatch[1].toUpperCase(), endpoint, line: step.line, kinds, status })
       }
-      const { kinds, status } = classifyCall({ scenarioName: scenario.name, steps: scenario.steps, methodIndex: idx, nextBoundaryIndex: boundary })
-      tuples.push({ verb: methodMatch[1].toUpperCase(), endpoint: rollingPath, line: step.line, kinds, status })
+      pathSegments = []
     }
   }
-  return tuples.filter(t => t.endpoint && !t.endpoint.includes(' '))
+  return tuples
 }
 
 interface ScenarioRecord {
@@ -166,6 +235,7 @@ interface ScenarioRecord {
   dataSig: string
   endpoints: EndpointTuple[]
   classpathRefs: string[]
+  relativeRefs: string[]
   helperRefs: string[]
 }
 
@@ -179,6 +249,10 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
 
   for (const fp of featurePaths) {
     try {
+      if ((await stat(fp)).size > MAX_FILE_BYTES) {
+        featuresByPath.set(fp, { asserts: false, classpathRoot: null })
+        continue
+      }
       const source = await readFile(fp, 'utf-8')
       const feature = parseFeature(source)
       const anyAsserts = feature.scenarios.some(scenarioAsserts)
@@ -200,14 +274,19 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
       if (fileAliases.size > 0) aliasesByFile.set(fp, fileAliases)
 
       for (const scenario of feature.scenarios) {
-        if (scenario.steps.length < 2) continue
+        const hasCall = scenario.steps.some(s => HAS_CALL_STEP.test(s.text))
+        if (scenario.steps.length < 2 && !hasCall) continue
 
         const classpathRefs: string[] = []
+        const relativeRefs: string[] = []
         const helperRefs: string[] = []
         for (const step of scenario.steps) {
-          const cpRe = /call\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
+          READ_FEATURE_CALL.lastIndex = 0
           let m: RegExpExecArray | null
-          while ((m = cpRe.exec(step.text)) !== null) classpathRefs.push(m[1])
+          while ((m = READ_FEATURE_CALL.exec(step.text)) !== null) {
+            if (m[1]) classpathRefs.push(m[1])
+            else if (m[2]) relativeRefs.push(m[2])
+          }
 
           if (!/call\s+read\s*\(/.test(step.text)) {
             const helpRe = /\bcall\s+([a-zA-Z_$][\w.$]*)(?=\s|\{|$)/g
@@ -225,8 +304,9 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
           ignored: isIgnored(scenario, feature),
           exactSig: scenarioSignature(scenario, normaliseExact),
           dataSig: scenarioSignature(scenario, normaliseForDataVariation),
-          endpoints: extractEndpoints(scenario),
+          endpoints: extractEndpoints(scenario, feature.backgroundSteps),
           classpathRefs,
+          relativeRefs,
           helperRefs
         })
       }
@@ -378,34 +458,58 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
   const MAX_DEPTH = 4
 
   type Collected = Array<EndpointTuple & { via: 'direct' | 'helper' }>
+  type FileEval = { eps: Collected; hitCycle: boolean }
+  const memo = new Map<string, FileEval>()
 
-  function endpointsForRecord(rec: ScenarioRecord, visited: Set<string>, depth: number): Collected {
+  function endpointsForRecord(rec: ScenarioRecord, visited: Set<string>, depth: number): FileEval {
     const out: Collected = []
+    let hitCycle = false
     for (const ep of rec.endpoints) out.push({ ...ep, via: 'direct' })
+
+    const visitFile = (target: string) => {
+      const res = endpointsForFile(target, visited, depth + 1)
+      if (res.hitCycle) hitCycle = true
+      for (const childEp of res.eps) out.push({ ...childEp, via: 'helper' })
+    }
 
     for (const ref of rec.classpathRefs) {
       const resolved = resolveClasspath(rec.file, ref)
-      if (resolved) {
-        for (const childEp of endpointsForFile(resolved, visited, depth + 1)) out.push({ ...childEp, via: 'helper' })
-      }
+      if (resolved) visitFile(resolved)
+    }
+    for (const rel of rec.relativeRefs) {
+      const candidate = path.resolve(path.dirname(rec.file), rel)
+      if (featuresByPath.has(candidate)) visitFile(candidate)
     }
     for (const id of rec.helperRefs) {
       const resolved = resolveHelperCall(rec.file, id)
-      if (resolved) {
-        for (const childEp of endpointsForFile(resolved, visited, depth + 1)) out.push({ ...childEp, via: 'helper' })
-      }
+      if (resolved) visitFile(resolved)
     }
-    return out
+    return { eps: out, hitCycle }
   }
 
   // Helper files are aggregated as a whole: any scenario inside may be the one called.
-  function endpointsForFile(filePath: string, visited: Set<string>, depth: number): Collected {
-    if (depth > MAX_DEPTH) return []
-    if (visited.has(filePath)) return []
+  // Memoize per (filePath, depth) when no cycle was encountered so dense diamond DAGs stay linear.
+  function endpointsForFile(filePath: string, visited: Set<string>, depth: number): FileEval {
+    if (depth > MAX_DEPTH) return { eps: [], hitCycle: false }
+    if (visited.has(filePath)) return { eps: [], hitCycle: true }
+    const memoKey = `${filePath}\0${depth}`
+    const cached = memo.get(memoKey)
+    if (cached) return cached
     visited.add(filePath)
+    let hitCycle = false
     const out: Collected = []
-    for (const rec of recordsByFile.get(filePath) ?? []) out.push(...endpointsForRecord(rec, visited, depth))
-    return out
+    try {
+      for (const rec of recordsByFile.get(filePath) ?? []) {
+        const res = endpointsForRecord(rec, visited, depth)
+        if (res.hitCycle) hitCycle = true
+        out.push(...res.eps)
+      }
+    } finally {
+      visited.delete(filePath)
+    }
+    const result: FileEval = { eps: out, hitCycle }
+    if (!hitCycle) memo.set(memoKey, result)
+    return result
   }
 
   const collectAllEndpoints = (): EndpointUsage[] => {
@@ -416,7 +520,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
       if (!featureInfo) continue
 
       const visited = new Set<string>([rec.file])
-      const eps = endpointsForRecord(rec, visited, 0)
+      const { eps } = endpointsForRecord(rec, visited, 0)
       for (const ep of eps) {
         // one entry per distinct outcome: a scenario may call an endpoint expecting 200 and again expecting 401
         const key = `${ep.verb} ${ep.endpoint} ${ep.status} ${[...(ep.kinds ?? [])].sort().join(',')} :: ${rec.file}#${rec.line}`

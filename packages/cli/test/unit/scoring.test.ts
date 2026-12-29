@@ -52,7 +52,7 @@ test.describe('group', () => {
   // test('commented', async () => {})
   test.step('not a test', async () => {})
 })
-it('c', () => {})`), 3)
+it('c', () => {})`), 2)
   assert.equal(countTests('karate', `Feature: f\n  Scenario: a\n  Scenario Outline: b\n  @ignore\n  Scenario: helper\n`), 2)
   assert.equal(countTests('selenium-java', `import org.openqa.selenium.WebDriver;\nclass T {\n @Test public void a() {}\n @Test(enabled = false) public void b() {}\n @Test public void c() {}\n void helper() {}\n}`), 2)
   assert.equal(countTests('cucumber-java', `@Then("x") public void x() {}`), 0)

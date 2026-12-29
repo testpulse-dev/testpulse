@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs'
+import { existsSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { diffOpenApiTargets, parseOpenApiFile } from '../openapi.js'
@@ -8,7 +8,7 @@ import { securityCoverageToSarif } from '../reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from '../security/coverage.js'
 import { scaffoldSecurityTests, type ScaffoldFramework } from '../security/scaffold.js'
 import { oneLine } from '../utils/text.js'
-import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot } from './shared.js'
+import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse security-coverage <tests-path> --openapi <spec.yaml|json> [options]
 
@@ -30,7 +30,12 @@ function normalizeScaffoldArg(argv: string[]): string[] {
     const a = argv[i]
     if (a === '--scaffold') {
       const next = argv[i + 1]
-      if (next === 'playwright' || next === 'karate') {
+      const isFrameworkLike = Boolean(
+        next &&
+        !next.startsWith('-') &&
+        (next === 'playwright' || next === 'karate' || (!existsSync(next) && !/[\\/]/.test(next) && !next.startsWith('.')))
+      )
+      if (isFrameworkLike) {
         out.push('--scaffold-framework', next)
         i++
       } else {
@@ -65,6 +70,11 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   if (values.help) {
     console.log(USAGE)
     return
+  }
+
+  if (positionals.length > 1) {
+    console.error(`Unexpected extra argument(s): ${positionals.slice(1).join(' ')}\n\n${USAGE}`)
+    process.exit(2)
   }
 
   const dir = positionals[0]
@@ -131,7 +141,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
-  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true })
+  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, endpointsOnly: true })
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
   if (scaffoldChoice) {
@@ -140,7 +150,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
       : scaffoldChoice
     const generated = scaffoldSecurityTests(report.gaps, targets, detectedFramework)
     if (output) {
-      writeFileSync(output, generated, 'utf-8')
+      writeReportFile(output, generated)
       console.log(`Wrote ${detectedFramework} security test scaffold to ${output}`)
     } else {
       process.stdout.write(generated)
@@ -156,7 +166,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   if (format === 'json') {
     const text = JSON.stringify(enrichedReport, null, 2)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote json report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -165,7 +175,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
     const sarif = securityCoverageToSarif(report, specFile, rootDir)
     const text = JSON.stringify(sarif, null, 2)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote sarif report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -173,7 +183,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   } else if (format === 'html') {
     const text = securityCoverageToHtml(report, specFile, rootDir, diffMeta)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote html report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -181,7 +191,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   } else if (format === 'markdown') {
     const text = securityCoverageToMarkdown(report, diffMeta)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote markdown report to ${output}`)
     } else {
       process.stdout.write(text.endsWith('\n') ? text : text + '\n')
@@ -202,10 +212,10 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   }
 
   if (jsonOutput) {
-    writeFileSync(jsonOutput, JSON.stringify(enrichedReport, null, 2))
+    writeReportFile(jsonOutput, JSON.stringify(enrichedReport, null, 2))
   }
   if (sarifOutput) {
-    writeFileSync(sarifOutput, JSON.stringify(securityCoverageToSarif(report, specFile, rootDir), null, 2))
+    writeReportFile(sarifOutput, JSON.stringify(securityCoverageToSarif(report, specFile, rootDir), null, 2))
   }
 
   const blocking = failOn === 'critical'

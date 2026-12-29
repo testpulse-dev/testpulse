@@ -19,7 +19,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'critical', description: 'Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert)'
   },
   'no-hard-wait': {
-    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright', 'cypress'],
+    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright', 'cucumber', 'cypress'],
     severity: 'warning', description: 'page.waitForTimeout() — use auto-waiting locators'
   },
   'missing-await': {
@@ -27,7 +27,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'critical', description: 'Async Playwright method called without await'
   },
   'no-css-selector': {
-    id: 'no-css-selector', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'no-css-selector', category: 'ai-slop', frameworks: ['playwright', 'cucumber'],
     severity: 'warning', description: 'CSS selector — prefer getByRole / getByTestId'
   },
   'no-generic-name': {
@@ -154,7 +154,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
   'karate-excessive-retry-window': {
     id: 'karate-excessive-retry-window', category: 'ai-slop', frameworks: ['karate'],
-    severity: 'warning', description: 'Retry window > 30s — masks slow or unreliable infrastructure'
+    severity: 'warning', description: 'Retry window > 60s — masks slow or unreliable infrastructure'
   },
   'karate-retry-plus-sleep': {
     id: 'karate-retry-plus-sleep', category: 'ai-slop', frameworks: ['karate'],
@@ -185,37 +185,37 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
 
   // ── Security hygiene (all frameworks) ───────────────────────────────────
   'hardcoded-secret': {
-    id: 'hardcoded-secret', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'hardcoded-secret', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'critical', description: 'API key / token / password literal in test code'
   },
   'tls-verification-disabled': {
-    id: 'tls-verification-disabled', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'tls-verification-disabled', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'TLS certificate verification turned off'
   },
   'production-target': {
-    id: 'production-target', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'production-target', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'critical', description: 'Test references a production domain (configured in .testpulse/config.json)'
   },
   'real-looking-pii': {
-    id: 'real-looking-pii', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'real-looking-pii', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Valid card (Luhn) / IBAN / PESEL / non-reserved e-mail in test data'
   },
   'secret-in-test-output': {
-    id: 'secret-in-test-output', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'secret-in-test-output', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Token / credential printed to test output'
   },
   'insecure-http': {
-    id: 'insecure-http', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'insecure-http', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'info', description: 'Plain http:// to a non-local host'
   },
 
   // ── AI-app (tests of LLM-backed apps) ───────────────────────────────────
   'nondeterministic-exact-match': {
-    id: 'nondeterministic-exact-match', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'nondeterministic-exact-match', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Exact string match on LLM output — flaky by nature'
   },
   'eval-without-baseline': {
-    id: 'eval-without-baseline', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'eval-without-baseline', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Eval score checked only for existence / > 0 — no baseline'
   },
 

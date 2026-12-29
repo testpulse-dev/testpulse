@@ -1,14 +1,23 @@
-import { existsSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { mkdir, readdir, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { createBaselineFile, writeBaselineFile } from '../utils/baseline.js'
 import { canonical, parseStrictArgs, reportRoot } from './shared.js'
 
+const CLI_VERSION: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: string }
+    return pkg.version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
+
 const USAGE = `Usage: testpulse init [path] [options]
 
-Auto-detects test directories (Playwright, Karate, Cucumber, Selenium) and OpenAPI specs,
-creates .testpulse/config.json, optionally generates .testpulse/baseline.json, and prints
+Auto-detects test directories (Playwright, Cypress, Vitest/Jest, Karate, Cucumber, Selenium, REST Assured)
+and OpenAPI specs, creates .testpulse/config.json, optionally generates .testpulse/baseline.json, and prints
 a ready-to-use GitHub Actions workflow block.
 
 Options:
@@ -52,27 +61,40 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
       continue
     }
 
-    let matchedFramework: string | null = null
-    if (norm.endsWith('.spec.ts') || norm.endsWith('.spec.tsx')) {
-      matchedFramework = 'playwright'
-    } else if (norm.endsWith('.feature')) {
-      matchedFramework = 'karate/cucumber'
-    } else if (/\.(?:e2e|pw|test)\.[cm]?[jt]sx?$/.test(norm)) {
+    const matchedFrameworks: string[] = []
+    if (/\.cy\.[cm]?[jt]sx?$/i.test(norm)) {
+      matchedFrameworks.push('cypress')
+    } else if (norm.endsWith('.spec.ts') || norm.endsWith('.spec.tsx')) {
       try {
         const text = await readFile(path.join(rootDir, raw), 'utf-8')
-        if (/@playwright\/test/.test(text)) matchedFramework = 'playwright'
-        else if (/@cucumber\/cucumber/.test(text)) matchedFramework = 'cucumber'
+        if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
+        else matchedFrameworks.push('playwright')
+      } catch {
+        matchedFrameworks.push('playwright')
+      }
+    } else if (norm.endsWith('.feature')) {
+      matchedFrameworks.push('karate/cucumber')
+    } else if (/\.(?:e2e|pw|test|api|int)\.[cm]?[jt]sx?$/.test(norm)) {
+      try {
+        const text = await readFile(path.join(rootDir, raw), 'utf-8')
+        if (/@playwright\/test/.test(text)) matchedFrameworks.push('playwright')
+        else if (/@cucumber\/cucumber/.test(text)) matchedFrameworks.push('cucumber')
+        else if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
+        else if (/(?:from\s+|require\s*\(\s*)['"]vitest['"]/.test(text)) matchedFrameworks.push('vitest')
+        else if (/(?:from\s+|require\s*\(\s*)['"]@jest\/globals['"]/.test(text)) matchedFrameworks.push('jest')
+        else if (/(?:from\s+|require\s*\(\s*)['"]supertest['"]/.test(text)) matchedFrameworks.push('vitest/jest-api')
       } catch { /* ignore unreadable */ }
     } else if (norm.endsWith('.java')) {
       try {
         const text = await readFile(path.join(rootDir, raw), 'utf-8')
-        if (/io\.cucumber\.java/.test(text)) matchedFramework = 'cucumber-java'
-        else if (/org\.openqa\.selenium/.test(text)) matchedFramework = 'selenium-java'
+        if (/io\.cucumber\.java/.test(text)) matchedFrameworks.push('cucumber-java')
+        if (/org\.openqa\.selenium/.test(text)) matchedFrameworks.push('selenium-java')
+        if (/io\.restassured/.test(text)) matchedFrameworks.push('rest-assured')
       } catch { /* ignore unreadable */ }
     }
 
-    if (matchedFramework) {
-      frameworks.add(matchedFramework)
+    if (matchedFrameworks.length > 0) {
+      for (const fw of matchedFrameworks) frameworks.add(fw)
       const bucket = topBucket(norm)
       dirCounts.set(bucket, (dirCounts.get(bucket) ?? 0) + 1)
     }
@@ -110,7 +132,8 @@ export function renderWorkflowYaml(testDir: string, openapiFile: string | null):
     '      - uses: actions/checkout@v4',
     '        with:',
     '          fetch-depth: 0',
-    '      - uses: testpulse-dev/testpulse@v0.6.0',
+    '          persist-credentials: false',
+    `      - uses: testpulse-dev/testpulse@v${CLI_VERSION}`,
     '        with:',
     `          path: ${testDir}`,
     '          changed-since: origin/main',
@@ -164,7 +187,8 @@ export async function runInit(argv: string[]): Promise<void> {
     const testTarget = path.resolve(rootDir, detected.primaryTestDir)
     if (existsSync(testTarget)) {
       const outcome = await analyzeDirectory(testTarget)
-      const baseline = createBaselineFile(outcome.results, reportRoot(rootDir))
+      const baselineRoot = outcome.config.configDir ? path.dirname(outcome.config.configDir) : reportRoot(rootDir)
+      const baseline = createBaselineFile(outcome.results, baselineRoot)
       const baselinePath = path.join(configDir, 'baseline.json')
       await writeBaselineFile(baselinePath, baseline)
       console.log(`  Baseline file:        ${path.relative(process.cwd(), baselinePath) || '.testpulse/baseline.json'} (${baseline.count} finding(s) recorded)`)

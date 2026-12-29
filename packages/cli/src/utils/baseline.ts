@@ -28,19 +28,19 @@ export interface BaselinePartition {
 }
 
 export function createBaselineFile(results: AnalysisResult[], rootDir: string, now = new Date().toISOString()): BaselineFile {
-  const seen = new Map<string, BaselineEntry>()
+  const entries: BaselineEntry[] = []
   for (const r of results) {
     const rel = path.relative(rootDir, r.file).replace(/\\/g, '/')
     for (const issue of r.issues) {
-      if (!issue.fingerprint || seen.has(issue.fingerprint)) continue
-      seen.set(issue.fingerprint, {
+      if (!issue.fingerprint) continue
+      entries.push({
         fingerprint: issue.fingerprint,
         rule: issue.rule,
         file: rel
       })
     }
   }
-  const entries = [...seen.values()].sort((a, b) =>
+  entries.sort((a, b) =>
     (a.file ?? '').localeCompare(b.file ?? '') ||
     (a.rule ?? '').localeCompare(b.rule ?? '') ||
     a.fingerprint.localeCompare(b.fingerprint)
@@ -67,16 +67,13 @@ export async function readBaselineFile(filePath: string): Promise<BaselineFile |
         : null
     if (!rawEntries) return null
     const entries: BaselineEntry[] = []
-    const seen = new Set<string>()
     for (const item of rawEntries) {
-      if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
-        seen.add(item)
+      if (typeof item === 'string' && item.length > 0) {
         entries.push({ fingerprint: item })
       } else if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).fingerprint === 'string') {
         const rec = item as Record<string, unknown>
         const fp = rec.fingerprint as string
-        if (!fp || seen.has(fp)) continue
-        seen.add(fp)
+        if (!fp) continue
         entries.push({
           fingerprint: fp,
           ...(typeof rec.rule === 'string' ? { rule: rec.rule } : {}),
@@ -107,8 +104,15 @@ export function baselineFingerprintSet(baseline: BaselineFile): Set<string> {
   return new Set(baseline.entries.map(e => e.fingerprint))
 }
 
+function countFingerprints(fingerprints: Iterable<string>): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const fp of fingerprints) counts.set(fp, (counts.get(fp) ?? 0) + 1)
+  return counts
+}
+
 /**
- * Partition analysed results into new findings vs baseline debt.
+ * Partition analysed results into new findings vs baseline debt using multiset counting,
+ * so baselining 1 occurrence of a legacy duplicate fingerprint never hides newly added duplicates.
  * When `partialScan` is true (e.g. `--changed-since`), resolved fingerprints are not computed
  * because untouched files were not included in the scan.
  */
@@ -117,26 +121,39 @@ export function partitionWithBaseline(
   baseline: BaselineFile,
   opts: { partialScan?: boolean } = {}
 ): BaselinePartition {
-  const baseSet = baselineFingerprintSet(baseline)
-  const currentFingerprints = new Set<string>()
+  const remainingBase = countFingerprints(baseline.entries.map(e => e.fingerprint))
+  const currentCounts = new Map<string, number>()
   let existingCount = 0
 
   const newResults: AnalysisResult[] = results.map(r => {
     const kept: Issue[] = []
     for (const issue of r.issues) {
-      if (issue.fingerprint) currentFingerprints.add(issue.fingerprint)
-      if (issue.fingerprint && baseSet.has(issue.fingerprint)) {
-        existingCount++
-      } else {
-        kept.push(issue)
+      const fp = issue.fingerprint
+      if (fp) {
+        currentCounts.set(fp, (currentCounts.get(fp) ?? 0) + 1)
+        const avail = remainingBase.get(fp) ?? 0
+        if (avail > 0) {
+          remainingBase.set(fp, avail - 1)
+          existingCount++
+          continue
+        }
       }
+      kept.push(issue)
     }
     return { ...r, issues: kept }
   })
 
-  const resolvedFingerprints = opts.partialScan
-    ? []
-    : baseline.entries.filter(e => !currentFingerprints.has(e.fingerprint)).map(e => e.fingerprint)
+  const resolvedFingerprints: string[] = []
+  if (!opts.partialScan) {
+    for (const entry of baseline.entries) {
+      const avail = currentCounts.get(entry.fingerprint) ?? 0
+      if (avail > 0) {
+        currentCounts.set(entry.fingerprint, avail - 1)
+      } else {
+        resolvedFingerprints.push(entry.fingerprint)
+      }
+    }
+  }
 
   return {
     newResults,
@@ -151,13 +168,22 @@ export function pruneBaseline(
   currentResults: AnalysisResult[],
   now = new Date().toISOString()
 ): { updated: BaselineFile; prunedCount: number } {
-  const currentFingerprints = new Set<string>()
+  const currentCounts = new Map<string, number>()
   for (const r of currentResults) {
     for (const issue of r.issues) {
-      if (issue.fingerprint) currentFingerprints.add(issue.fingerprint)
+      if (issue.fingerprint) {
+        currentCounts.set(issue.fingerprint, (currentCounts.get(issue.fingerprint) ?? 0) + 1)
+      }
     }
   }
-  const kept = baseline.entries.filter(e => currentFingerprints.has(e.fingerprint))
+  const kept: BaselineEntry[] = []
+  for (const entry of baseline.entries) {
+    const avail = currentCounts.get(entry.fingerprint) ?? 0
+    if (avail > 0) {
+      currentCounts.set(entry.fingerprint, avail - 1)
+      kept.push(entry)
+    }
+  }
   const prunedCount = baseline.entries.length - kept.length
   return {
     updated: {

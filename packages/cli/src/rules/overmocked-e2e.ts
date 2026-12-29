@@ -2,6 +2,7 @@ import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
 import { getTestCallback } from '../parsers/playwright-model.js'
+import { getTestTitle, isTestCall, rootIdentifierName } from '../parsers/ts-ast-utils.js'
 
 const INTERACTION_METHODS = new Set([
   'click', 'dblclick', 'fill', 'type', 'press', 'pressSequentially',
@@ -23,17 +24,6 @@ const PLAYWRIGHT_BUILTIN_ROOTS = new Set([
   'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number',
   'Set', 'Map', 'RegExp', 'Error', 'URL', 'URLSearchParams', 'Buffer', 'Boolean'
 ])
-
-function rootIdentifier(node: TSESTree.Node): string | null {
-  let cur: TSESTree.Node = node
-  for (let i = 0; i < 20; i++) {
-    if (cur.type === 'CallExpression') cur = cur.callee as TSESTree.Node
-    else if (cur.type === 'MemberExpression') cur = cur.object as TSESTree.Node
-    else if (cur.type === 'AwaitExpression') cur = cur.argument
-    else break
-  }
-  return cur.type === 'Identifier' ? cur.name : null
-}
 
 function isRouteRegistration(call: TSESTree.CallExpression): boolean {
   return (
@@ -121,13 +111,10 @@ function isRealApiCall(call: TSESTree.CallExpression): boolean {
 }
 
 export function overmockedE2e(node: TSESTree.Node): Issue[] {
-  if (
-    node.type !== 'CallExpression' ||
-    node.callee.type !== 'Identifier' ||
-    !['test', 'it'].includes(node.callee.name)
-  ) return []
+  if (!isTestCall(node, { includeSpecify: false })) return []
+  const call = node as TSESTree.CallExpression
 
-  const callback = getTestCallback(node)
+  const callback = getTestCallback(call)
   if (!callback) return []
 
   const routeCalls: TSESTree.CallExpression[] = []
@@ -152,7 +139,7 @@ export function overmockedE2e(node: TSESTree.Node): Issue[] {
   simpleTraverse(callback.body as TSESTree.Node, {
     enter(inner) {
       if (inner.type === 'VariableDeclarator' && inner.id.type === 'Identifier' && inner.init) {
-        const root = rootIdentifier(inner.init)
+        const root = rootIdentifierName(inner.init)
         if (root && PLAYWRIGHT_BUILTIN_ROOTS.has(root)) {
           pwDerivedVars.add(inner.id.name)
         }
@@ -186,7 +173,7 @@ export function overmockedE2e(node: TSESTree.Node): Issue[] {
         }
       }
 
-      const root = rootIdentifier(inner)
+      const root = rootIdentifierName(inner)
       if (root && !PLAYWRIGHT_BUILTIN_ROOTS.has(root) && !pwDerivedVars.has(root)) {
         disqualified = true
       }
@@ -195,8 +182,8 @@ export function overmockedE2e(node: TSESTree.Node): Issue[] {
 
   if (disqualified) return []
 
-  const nameArg = node.arguments[0]
-  const label = nameArg?.type === 'Literal' && typeof nameArg.value === 'string' ? ` "${nameArg.value}"` : ''
+  const title = getTestTitle(call.arguments[0] as TSESTree.Node | undefined)
+  const label = title !== null ? ` "${title}"` : ''
   return [{
     rule: 'overmocked-e2e',
     severity: 'warning',

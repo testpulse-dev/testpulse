@@ -39,15 +39,88 @@ export interface ResolvedConfig {
   ignoreSet: Set<string>
   fileGlobs: GlobMatcher[]
   baselinePath: string | null
+  configWarnings: string[]
 }
 
-async function readJson<T>(filePath: string): Promise<T | null> {
+const VALID_SEVERITIES = new Set<IssueSeverity>(['critical', 'warning', 'info'])
+
+async function readJson<T>(filePath: string): Promise<T> {
+  let raw: string
   try {
-    const raw = await readFile(filePath, 'utf-8')
-    return JSON.parse(raw) as T
-  } catch {
-    return null
+    raw = await readFile(filePath, 'utf-8')
+  } catch (err) {
+    throw new Error(`Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
   }
+  try {
+    return JSON.parse(raw) as T
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+function validateConfig(raw: unknown, filePath: string): { config: TestpulseConfig; warnings: string[] } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid config in ${filePath}: expected a JSON object`)
+  }
+  const obj = raw as Record<string, unknown>
+  const warnings: string[] = []
+
+  if (obj.ignoreFiles !== undefined) {
+    if (!Array.isArray(obj.ignoreFiles) || !obj.ignoreFiles.every(x => typeof x === 'string')) {
+      throw new Error(`Invalid config in ${filePath}: "ignoreFiles" must be an array of strings`)
+    }
+  }
+  if (obj.productionDomains !== undefined) {
+    if (!Array.isArray(obj.productionDomains) || !obj.productionDomains.every(x => typeof x === 'string')) {
+      throw new Error(`Invalid config in ${filePath}: "productionDomains" must be an array of strings`)
+    }
+  }
+  if (obj.requireIgnoreReason !== undefined && typeof obj.requireIgnoreReason !== 'boolean') {
+    throw new Error(`Invalid config in ${filePath}: "requireIgnoreReason" must be a boolean`)
+  }
+  if (obj.scanUnitTests !== undefined && typeof obj.scanUnitTests !== 'boolean') {
+    throw new Error(`Invalid config in ${filePath}: "scanUnitTests" must be a boolean`)
+  }
+  if (obj.rules !== undefined) {
+    if (!obj.rules || typeof obj.rules !== 'object' || Array.isArray(obj.rules)) {
+      throw new Error(`Invalid config in ${filePath}: "rules" must be a JSON object`)
+    }
+    for (const [ruleId, ruleVal] of Object.entries(obj.rules as Record<string, unknown>)) {
+      if (!Object.hasOwn(RULE_REGISTRY, ruleId)) {
+        warnings.push(`Unknown rule "${ruleId}" in ${filePath}`)
+      }
+      if (ruleVal === 'off') continue
+      if (!ruleVal || typeof ruleVal !== 'object' || Array.isArray(ruleVal)) {
+        throw new Error(`Invalid config in ${filePath}: rules["${ruleId}"] must be "off" or an object`)
+      }
+      const rc = ruleVal as Record<string, unknown>
+      if (rc.off !== undefined && typeof rc.off !== 'boolean') {
+        throw new Error(`Invalid config in ${filePath}: rules["${ruleId}"].off must be a boolean`)
+      }
+      if (rc.severity !== undefined && (typeof rc.severity !== 'string' || !VALID_SEVERITIES.has(rc.severity as IssueSeverity))) {
+        throw new Error(`Invalid config in ${filePath}: rules["${ruleId}"].severity must be "critical", "warning", or "info" (got ${JSON.stringify(rc.severity)})`)
+      }
+    }
+  }
+
+  return { config: raw as TestpulseConfig, warnings }
+}
+
+function validateIgnores(raw: unknown, filePath: string): IgnoreFile {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ignores file in ${filePath}: expected a JSON object`)
+  }
+  const obj = raw as Record<string, unknown>
+  if (!Array.isArray(obj.ignores)) {
+    throw new Error(`Invalid ignores file in ${filePath}: "ignores" must be an array`)
+  }
+  for (let i = 0; i < obj.ignores.length; i++) {
+    const entry = obj.ignores[i]
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as Record<string, unknown>).fingerprint !== 'string' || !(entry as Record<string, unknown>).fingerprint) {
+      throw new Error(`Invalid ignores file in ${filePath}: ignores[${i}] must be an object with a non-empty "fingerprint" string`)
+    }
+  }
+  return raw as IgnoreFile
 }
 
 function emptyResolvedConfig(): ResolvedConfig {
@@ -57,7 +130,8 @@ function emptyResolvedConfig(): ResolvedConfig {
     ignores: null,
     ignoreSet: new Set<string>(),
     fileGlobs: [],
-    baselinePath: null
+    baselinePath: null,
+    configWarnings: []
   }
 }
 
@@ -131,11 +205,16 @@ export async function loadConfig(projectRoot: string, opts?: { stopAt?: string }
   const ignoresPath = path.join(configDir, 'ignores.json')
   const baselineCandidate = path.join(configDir, 'baseline.json')
 
-  const config = (await isSafeConfigFile(configPath, realBoundary))
-    ? await readJson<TestpulseConfig>(configPath)
-    : null
+  let config: TestpulseConfig | null = null
+  const configWarnings: string[] = []
+  if (await isSafeConfigFile(configPath, realBoundary)) {
+    const parsed = validateConfig(await readJson<unknown>(configPath), configPath)
+    config = parsed.config
+    configWarnings.push(...parsed.warnings)
+  }
+
   const ignores = (await isSafeConfigFile(ignoresPath, realBoundary))
-    ? await readJson<IgnoreFile>(ignoresPath)
+    ? validateIgnores(await readJson<unknown>(ignoresPath), ignoresPath)
     : null
 
   const ignoreSet = new Set<string>()
@@ -146,7 +225,7 @@ export async function loadConfig(projectRoot: string, opts?: { stopAt?: string }
   const fileGlobs = (config?.ignoreFiles ?? []).map(compileGlob)
   const baselinePath = (await isSafeConfigFile(baselineCandidate, realBoundary)) ? baselineCandidate : null
 
-  return { configDir, config, ignores, ignoreSet, fileGlobs, baselinePath }
+  return { configDir, config, ignores, ignoreSet, fileGlobs, baselinePath, configWarnings }
 }
 
 export function isFileIgnored(relPath: string, globs: GlobMatcher[]): boolean {

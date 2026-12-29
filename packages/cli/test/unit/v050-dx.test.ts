@@ -151,7 +151,7 @@ test('baseline workflow: snapshot, non-blocking legacy debt, blocking new critic
     assert.match(withNew.out, /brand new empty test/)
     assert.match(withNew.out, /Critical issues \(new\): 1/)
 
-    // Fix the legacy test -> normal run reports 1 fixed baseline issue, and --prune removes it without adding the new one
+    // Fix the legacy test -> full project-root run reports 1 fixed baseline issue, and --prune removes it without adding the new one
     await writeFile(specFile, [
       "import { test, expect } from '@playwright/test'",
       "test('legacy empty test', async ({ page }) => {",
@@ -159,7 +159,7 @@ test('baseline workflow: snapshot, non-blocking legacy debt, blocking new critic
       "  await expect(page.getByText('Home')).toBeVisible()",
       '})'
     ].join('\n'))
-    const fixedRun = run(['e2e', '--no-exit'], dir)
+    const fixedRun = run(['.', '--no-exit'], dir)
     assert.match(fixedRun.out, /1 baseline issue\(s\) fixed/)
 
     const pruneRes = run(['baseline', 'e2e', '--prune'], dir)

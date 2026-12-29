@@ -1,10 +1,14 @@
 import type { Issue } from '../types.js'
-import { parseJava, type JavaFile } from './java-model.js'
+import { HELPER_SLEEP_SOURCE } from '../helper-names.js'
+import { lineIndex, parseJava, type JavaFile } from './java-model.js'
 
 const STEP_ANNOTATIONS = new Set(['Given', 'When', 'Then', 'And', 'But'])
 const STEP_LABEL = /@(?:[\w.]+\.)?(?:Given|When|Then|And|But)\s*\(\s*(?:value\s*=\s*)?["']([^"'\n]{1,1000})["']/
-const SLEEP_RE = /\b(Thread\.sleep|TimeUnit\.\w+\.sleep|(?:helpers?|helperFunctions?|utils?|utilities|tools?|fixtures?|support|common|lib)\.(?:sleep|pause|delay))\s*\(\s*(\d+)\s*\)/i
-const PRINT_RE = /\bSystem\.(out|err)\.(print|println)\s*\(/
+const SLEEP_RE = new RegExp(
+  `(${HELPER_SLEEP_SOURCE}|\\b(?:Thread\\.sleep|TimeUnit\\.\\w+\\.sleep)\\s*\\()\\s*([^)\\n]{0,100})\\)`,
+  'gi'
+)
+const PRINT_RE = /\bSystem\.(out|err)\.(print|println)\s*\(/g
 
 export function looksLikeCucumberJavaStepFile(filePath: string, source: string): boolean {
   if (!filePath.endsWith('.java')) return false
@@ -30,23 +34,25 @@ export function parseCucumberJava(source: string, _filePath: string, parsed?: Ja
       continue
     }
 
-    const sleepMatch = SLEEP_RE.exec(m.body)
-    if (sleepMatch) {
+    const lineAt = lineIndex(m.body)
+    for (const sleepMatch of m.body.matchAll(SLEEP_RE)) {
+      const callName = sleepMatch[1].replace(/\s*\($/, '')
+      const rawArg = sleepMatch[2].trim()
+      const arg = rawArg.includes('(') ? '...' : rawArg
       issues.push({
         rule: 'cucumber-java-explicit-sleep',
         severity: 'warning',
-        message: `Step "${stepText}" uses ${sleepMatch[1]}(${sleepMatch[2]}) — use explicit waits / retry instead`,
-        line: m.bodyLine + m.body.slice(0, sleepMatch.index).split('\n').length - 1
+        message: `Step "${stepText}" uses ${callName}(${arg}) — use explicit waits / retry instead`,
+        line: m.bodyLine + lineAt(sleepMatch.index ?? 0) - 1
       })
     }
 
-    const printMatch = PRINT_RE.exec(m.body)
-    if (printMatch) {
+    for (const printMatch of m.body.matchAll(PRINT_RE)) {
       issues.push({
         rule: 'cucumber-java-print-in-step',
         severity: 'info',
         message: `Step "${stepText}" contains System.${printMatch[1]}.${printMatch[2]}(...) — remove debug prints before merging`,
-        line: m.bodyLine + m.body.slice(0, printMatch.index).split('\n').length - 1
+        line: m.bodyLine + lineAt(printMatch.index ?? 0) - 1
       })
     }
   }

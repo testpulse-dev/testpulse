@@ -2,13 +2,13 @@
   "version": 1,
   "ignores": [
     {
-      "fingerprint": "ba3c199b89df",
+      "fingerprint": "56d3ecc678c4",
       "rule": "karate-generic-scenario-name",
       "file": "examples/api.feature",
       "reason": "Intentional 'test' scenario in the demo fixture — keep as-is"
     },
     {
-      "fingerprint": "4454065b29d3",
+      "fingerprint": "d9602edc651a",
       "rule": "cucumber-java-print-in-step",
       "file": "examples/cucumber/steps/LoginSteps.java",
       "reason": "Demo fixture — print stays for example purposes"

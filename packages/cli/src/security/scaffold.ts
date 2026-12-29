@@ -3,12 +3,44 @@ import type { SecurityGap } from './coverage.js'
 
 export type ScaffoldFramework = 'playwright' | 'karate'
 
-function examplePath(target: OpenApiTarget | undefined, fallbackPath: string): string {
+function joinSpecPath(target: OpenApiTarget | undefined, fallbackPath: string): string {
   const base = target?.basePath ?? ''
   const raw = target?.rawPath ?? fallbackPath
-  const joined = `${base}${raw.startsWith('/') ? raw : '/' + raw}`.replace(/\/+/g, '/')
-  return joined.replace(/\{([^}]+)\}/g, (_m, name: string) => `123`)
+  return `${base}${raw.startsWith('/') ? raw : '/' + raw}`.replace(/\/+/g, '/')
+}
+
+function escapeTemplateLiteral(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\$\{/g, '\\${')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+}
+
+function escapeKarateString(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+}
+
+function formatKarateParamName(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `'${escapeKarateString(name)}'`
+}
+
+function examplePath(target: OpenApiTarget | undefined, fallbackPath: string): string {
+  return joinSpecPath(target, fallbackPath)
+    .replace(/(?<!\$)\{([^}]+)\}/g, '123')
     .replace(/:id\b/g, '123')
+}
+
+function exampleBolaTemplate(target: OpenApiTarget | undefined, fallbackPath: string): string {
+  const parts = joinSpecPath(target, fallbackPath).split(/((?<!\$)\{[^}]+\}|:id\b)/g)
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? '${otherUserResourceId}' : escapeTemplateLiteral(part)))
+    .join('')
 }
 
 function exampleInvalidPayload(target: OpenApiTarget | undefined): Record<string, unknown> {
@@ -31,6 +63,14 @@ function exampleInvalidQuery(target: OpenApiTarget | undefined): string {
 }
 
 const BODY_VERBS = new Set(['POST', 'PUT', 'PATCH'])
+const PLAYWRIGHT_DIRECT_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'])
+
+function pwCallPrefix(verb: string, urlExpr: string): { call: string; methodLine: string | null } {
+  if (PLAYWRIGHT_DIRECT_METHODS.has(verb)) {
+    return { call: `request.${verb.toLowerCase()}(\`\${BASE_URL}${urlExpr}\``, methodLine: null }
+  }
+  return { call: `request.fetch(\`\${BASE_URL}${urlExpr}\``, methodLine: `method: '${verb}',` }
+}
 
 function playwrightScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget>): string {
   const actionable = gaps.filter(g => g.check !== 'undocumented-endpoint-tested')
@@ -61,24 +101,30 @@ function playwrightScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget
   for (const [opKey, opGaps] of grouped) {
     const target = byOp.get(opKey)
     const verb = opGaps[0].verb
-    const method = verb.toLowerCase()
-    const urlPath = examplePath(target, opGaps[0].path)
+    const urlPath = escapeTemplateLiteral(examplePath(target, opGaps[0].path))
     const needsBody = BODY_VERBS.has(verb)
 
     lines.push(`test.describe(${JSON.stringify(`Security: ${opKey}`)}, () => {`)
 
     for (const gap of opGaps) {
       if (gap.check === 'missing-unauthenticated-test') {
+        const req = pwCallPrefix(verb, urlPath)
         lines.push(`  test(${JSON.stringify(`${opKey} rejects unauthenticated request with 401`)}, async ({ request }) => {`)
-        lines.push(needsBody
-          ? `    const res = await request.${method}(\`\${BASE_URL}${urlPath}\`, { data: {} })`
-          : `    const res = await request.${method}(\`\${BASE_URL}${urlPath}\`)`)
+        if (needsBody) {
+          lines.push(`    const res = await ${req.call}, { ${req.methodLine ? `${req.methodLine} ` : ''}data: {} })`)
+        } else if (req.methodLine) {
+          lines.push(`    const res = await ${req.call}, { method: '${verb}' })`)
+        } else {
+          lines.push(`    const res = await ${req.call})`)
+        }
         lines.push('    expect(res.status()).toBe(401)')
         lines.push('  })')
         lines.push('')
       } else if (gap.check === 'missing-forbidden-test') {
+        const req = pwCallPrefix(verb, urlPath)
         lines.push(`  test(${JSON.stringify(`${opKey} rejects under-privileged caller with 403`)}, async ({ request }) => {`)
-        lines.push(`    const res = await request.${method}(\`\${BASE_URL}${urlPath}\`, {`)
+        lines.push(`    const res = await ${req.call}, {`)
+        if (req.methodLine) lines.push(`      ${req.methodLine}`)
         lines.push('      headers: { Authorization: `Bearer ${VIEWER_TOKEN}` },')
         if (needsBody) lines.push('      data: {}')
         lines.push('    })')
@@ -86,11 +132,13 @@ function playwrightScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget
         lines.push('  })')
         lines.push('')
       } else if (gap.check === 'missing-object-level-authz-test') {
+        const bolaExpr = exampleBolaTemplate(target, gap.path)
+        const req = pwCallPrefix(verb, bolaExpr)
         lines.push(`  test(${JSON.stringify(`${opKey} blocks another user from accessing foreign resource (BOLA/IDOR)`)}, async ({ request }) => {`)
         lines.push("    // TODO: create or fetch a resource owned by USER_A and pass its ID below")
         lines.push("    const otherUserResourceId = process.env.TEST_USER_A_RESOURCE_ID ?? '123'")
-        const bolaPath = (target?.basePath ?? '') + (target?.rawPath ?? gap.path).replace(/\{[^}]+\}/g, '${otherUserResourceId}').replace(/:id\b/g, '${otherUserResourceId}')
-        lines.push(`    const res = await request.${method}(\`\${BASE_URL}${bolaPath.replace(/\/+/g, '/')}\`, {`)
+        lines.push(`    const res = await ${req.call}, {`)
+        if (req.methodLine) lines.push(`      ${req.methodLine}`)
         lines.push('      headers: { Authorization: `Bearer ${USER_B_TOKEN}` },')
         if (needsBody) lines.push('      data: {}')
         lines.push('    })')
@@ -100,14 +148,18 @@ function playwrightScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget
       } else if (gap.check === 'missing-input-validation-test') {
         lines.push(`  test(${JSON.stringify(`${opKey} rejects invalid input with 400/422`)}, async ({ request }) => {`)
         if (needsBody) {
+          const req = pwCallPrefix(verb, urlPath)
           const payload = JSON.stringify(exampleInvalidPayload(target))
-          lines.push(`    const res = await request.${method}(\`\${BASE_URL}${urlPath}\`, {`)
+          lines.push(`    const res = await ${req.call}, {`)
+          if (req.methodLine) lines.push(`      ${req.methodLine}`)
           lines.push('      headers: { Authorization: `Bearer ${USER_A_TOKEN}` },')
           lines.push(`      data: ${payload}`)
           lines.push('    })')
         } else {
           const qs = exampleInvalidQuery(target)
-          lines.push(`    const res = await request.${method}(\`\${BASE_URL}${urlPath}${qs}\`, {`)
+          const req = pwCallPrefix(verb, `${urlPath}${qs}`)
+          lines.push(`    const res = await ${req.call}, {`)
+          if (req.methodLine) lines.push(`      ${req.methodLine}`)
           lines.push('      headers: { Authorization: `Bearer ${USER_A_TOKEN}` }')
           lines.push('    })')
         }
@@ -145,18 +197,19 @@ function karateScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget>): 
     const target = byOp.get(`${gap.verb} ${gap.path}`)
     const verb = gap.verb
     const method = verb.toLowerCase()
-    const urlPath = examplePath(target, gap.path)
+    const urlPath = escapeKarateString(examplePath(target, gap.path))
+    const labelPath = gap.path.replace(/[\r\n]+/g, ' ')
     const needsBody = BODY_VERBS.has(verb)
 
     if (gap.check === 'missing-unauthenticated-test') {
-      lines.push(`  Scenario: ${verb} ${gap.path} rejects unauthenticated request with 401`)
+      lines.push(`  Scenario: ${verb} ${labelPath} rejects unauthenticated request with 401`)
       lines.push(`    Given path '${urlPath}'`)
       if (needsBody) lines.push('    And request {}')
       lines.push(`    When method ${method}`)
       lines.push('    Then status 401')
       lines.push('')
     } else if (gap.check === 'missing-forbidden-test') {
-      lines.push(`  Scenario: ${verb} ${gap.path} rejects under-privileged caller with 403`)
+      lines.push(`  Scenario: ${verb} ${labelPath} rejects under-privileged caller with 403`)
       lines.push(`    Given path '${urlPath}'`)
       lines.push("    And header Authorization = 'Bearer ' + viewerToken")
       if (needsBody) lines.push('    And request {}')
@@ -164,7 +217,7 @@ function karateScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget>): 
       lines.push('    Then status 403')
       lines.push('')
     } else if (gap.check === 'missing-object-level-authz-test') {
-      lines.push(`  Scenario: ${verb} ${gap.path} blocks another user from accessing foreign resource (BOLA/IDOR)`)
+      lines.push(`  Scenario: ${verb} ${labelPath} blocks another user from accessing foreign resource (BOLA/IDOR)`)
       lines.push("    # TODO: replace '123' with a resource ID owned by userA")
       lines.push(`    Given path '${urlPath}'`)
       lines.push("    And header Authorization = 'Bearer ' + userBToken")
@@ -173,7 +226,7 @@ function karateScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget>): 
       lines.push('    Then assert responseStatus == 403 || responseStatus == 404')
       lines.push('')
     } else if (gap.check === 'missing-input-validation-test') {
-      lines.push(`  Scenario: ${verb} ${gap.path} rejects invalid input with 400/422`)
+      lines.push(`  Scenario: ${verb} ${labelPath} rejects invalid input with 400/422`)
       lines.push(`    Given path '${urlPath}'`)
       lines.push("    And header Authorization = 'Bearer ' + userAToken")
       if (needsBody) {
@@ -183,7 +236,7 @@ function karateScaffold(gaps: SecurityGap[], byOp: Map<string, OpenApiTarget>): 
           .filter(i => i.startsWith('query:'))
           .map(i => i.slice(6).split('.')[0])
         if (queryFields.length > 0) {
-          lines.push(`    And param ${queryFields[0]} = '__invalid__'`)
+          lines.push(`    And param ${formatKarateParamName(queryFields[0])} = '__invalid__'`)
         }
       }
       lines.push(`    When method ${method}`)

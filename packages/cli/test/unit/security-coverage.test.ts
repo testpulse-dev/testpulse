@@ -92,7 +92,7 @@ test('Karate multi-argument paths are extracted (path "a", var, "b")', async () 
 // Golden numbers: these move only when a rule or the matcher changes on purpose. Update them deliberately, with VALIDATION.md.
 const GOLDEN: Array<[string, number]> = [
   ['ai-generated/bookings', 45], ['ai-generated/bookstore', 59], ['ai-generated/users', 25],
-  ['ai-generated/holdout/inventory', 62], ['ai-generated/holdout/tickets', 67], ['security-coverage', 50]
+  ['ai-generated/holdout/inventory', 77], ['ai-generated/holdout/tickets', 67], ['security-coverage', 50]
 ]
 for (const [proj, pct] of GOLDEN) {
   test(`golden security coverage: ${proj} = ${pct}%`, async () => {
