@@ -329,24 +329,41 @@ async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRo
     } catch {
       throw new Error(`git ref "${baseRef}" not found`)
     }
+    let baseCommit = baseRef
+    try {
+      const { stdout: mbRaw } = await execFileAsync('git', ['merge-base', baseRef, 'HEAD'], {
+        cwd: top,
+        encoding: 'utf-8',
+        timeout: toolTimeoutMs
+      })
+      const mb = mbRaw.trim()
+      if (mb) baseCommit = mb
+    } catch {
+      // Fall back to `baseRef` when HEAD is unborn or shares no common ancestor.
+    }
     const relSpec = path.relative(top, specFile).replace(/\\/g, '/')
     let baseRaw = ''
     try {
-      const { stdout } = await execFileAsync('git', ['show', `${baseRef}:${relSpec}`], {
+      const { stdout } = await execFileAsync('git', ['show', `${baseCommit}:${relSpec}`], {
         cwd: top,
         encoding: 'utf-8',
         maxBuffer: 16 * 1024 * 1024,
         timeout: toolTimeoutMs
       })
       baseRaw = stdout
-    } catch {
-      baseRaw = ''
+    } catch (err) {
+      const stderr = err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr ?? '') : ''
+      if (/exists on disk, but not in|does not exist in|path .* does not exist/i.test(stderr)) {
+        baseRaw = ''
+      } else {
+        throw new Error(`could not read "${relSpec}" at ${baseCommit}: ${stderr.trim() || (err instanceof Error ? err.message.split('\n')[0] : String(err))}`)
+      }
     }
     const baseTargets = baseRaw ? parseOpenApiContent(baseRaw, specFile.endsWith('.json')) : []
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
-  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, rootBoundary: realRoot })
+  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, rootBoundary: realRoot, endpointsOnly: true })
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
   const summary = `Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks, ${report.gaps.length} gap(s)${baseRef ? `, diff vs ${baseRef}: ${targets.length}/${totalOperations} operations` : ''}).`

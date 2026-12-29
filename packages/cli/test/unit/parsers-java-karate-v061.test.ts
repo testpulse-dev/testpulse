@@ -464,3 +464,35 @@ Feature: Root
     )
   })
 })
+
+test('F5: analyzeDirectory respects fileFilter for Karate endpoints', async () => {
+  await withTempProject({
+    'a.feature': `
+Feature: A
+  Scenario: get a
+    Given url 'https://api.example.com'
+    And path 'alpha'
+    When method get
+    Then status 200
+`,
+    'b.feature': `
+Feature: B
+  Scenario: get b
+    Given url 'https://api.example.com'
+    And path 'beta'
+    When method get
+    Then status 200
+`
+  }, async (dir) => {
+    const fileA = path.resolve(dir, 'a.feature')
+    const out = await analyzeDirectory(dir, {
+      skipIgnores: true,
+      fileFilter: f => path.resolve(f) === fileA
+    })
+    assert.deepEqual(
+      out.endpoints.map(e => e.path),
+      ['/alpha'],
+      `expected only /alpha from fileFilter, got ${JSON.stringify(out.endpoints)}`
+    )
+  })
+})

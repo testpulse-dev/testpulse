@@ -609,3 +609,61 @@ Feature: Disabled LLM helper
   assert.ok(regexSkip.covered.includes('missing-prompt-injection-test'), 'regex literal inside test.skip must not break paren balance')
   assert.ok(!regexSkip.covered.includes('missing-system-prompt-leak-test'))
 })
+
+test('NEW P1/P2-B: Karate Background Authorization header enables cross-user BOLA classification on status 404', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-karate-bg-auth-'))
+  try {
+    await writeFile(path.join(dir, 'orders.feature'), `
+Feature: Orders BOLA
+  Background:
+    * url baseUrl
+    * header Authorization = 'Bearer ' + otherUserToken
+
+  Scenario: another user cannot read order
+    Given path '/orders/123'
+    When method get
+    Then status 404
+`, 'utf-8')
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const ep = out.endpoints.find(e => e.verb === 'GET' && e.path === '/orders/:id')
+    assert.ok(ep, `expected GET /orders/:id endpoint, got ${JSON.stringify(out.endpoints)}`)
+    assert.equal(ep.status, 404)
+    assert.ok(ep.kinds?.includes('cross-user'), `expected kinds to include 'cross-user', got ${JSON.stringify(ep.kinds)}`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('NEW P1/P2-B negative: Karate Background * def variable setup does not pollute unrelated scenarios', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-karate-bg-nopollute-'))
+  try {
+    await writeFile(path.join(dir, 'orders.feature'), `
+Feature: Orders access
+  Background:
+    * url baseUrl
+    * def ownerToken = 'tok-owner'
+    * def otherUserToken = 'tok-other'
+
+  Scenario: get non-existent order
+    * header Authorization = 'Bearer ' + ownerToken
+    Given path '/orders/999999'
+    When method get
+    Then status 404
+
+  Scenario: viewer cannot delete order
+    * header Authorization = 'Bearer ' + ownerToken
+    Given path '/orders/123'
+    When method delete
+    Then status 403
+`, 'utf-8')
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const getEp = out.endpoints.find(e => e.verb === 'GET' && e.path === '/orders/:id')
+    assert.ok(getEp)
+    assert.deepEqual(getEp.kinds, [], 'Background * def otherUserToken must not turn an ordinary 404 into cross-user')
+    const delEp = out.endpoints.find(e => e.verb === 'DELETE' && e.path === '/orders/:id')
+    assert.ok(delEp)
+    assert.deepEqual(delEp.kinds, ['forbidden'], 'Background * def otherUserToken must not flip 403 forbidden into cross-user')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

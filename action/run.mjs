@@ -59,7 +59,7 @@ function printUntrusted(out, text) {
 }
 
 /** A code block that nothing inside it can close: its fence is longer than any run of backticks in the text. */
-function codeBlock(text, maxChars = MAX_OUTPUT_CHARS) {
+export function codeBlock(text, maxChars = MAX_OUTPUT_CHARS) {
   const limit = Math.min(MAX_OUTPUT_CHARS, Math.max(0, maxChars))
   let clipped = text.length > limit
     ? `${text.slice(0, Math.max(0, limit - TRUNC_SUFFIX.length))}${TRUNC_SUFFIX}`
@@ -72,6 +72,7 @@ function codeBlock(text, maxChars = MAX_OUTPUT_CHARS) {
     const next = `${text.slice(0, target)}${TRUNC_SUFFIX}`
     if (next.length >= clipped.length) {
       clipped = ''
+      fenceLen = 3
       break
     }
     clipped = next
@@ -262,7 +263,7 @@ export async function main(env = process.env, deps = {}) {
 
     const common = [inp.path, ...(inp.changedSince ? ['--changed-since', inp.changedSince] : []), ...(inp.junit ? ['--junit', inp.junit] : [])]
     const pushArgs = inp.apiUrl ? ['--push', inp.apiUrl, '--project', inp.project] : []
-    const cliEnv = { ...safeEnv, ...(env.TP_TOKEN ? { TESTPULSE_TOKEN: env.TP_TOKEN } : {}) }
+    const cliEnv = { ...safeEnv, ...(inp.apiUrl && env.TP_TOKEN ? { TESTPULSE_TOKEN: env.TP_TOKEN } : {}) }
 
     // Single CLI invocation emits text on stdout, JSON to jsonFile, and SARIF to sarifFile when requested.
     const jsonFile = path.join(tmp, 'result.json')
@@ -309,6 +310,8 @@ export async function main(env = process.env, deps = {}) {
       ]
       const secRun = run(node, secArgs, { env: safeEnv })
       if (secRun.code !== 0) {
+        const diag = [secRun.stdout, secRun.stderr].filter(Boolean).join('\n')
+        if (diag) printUntrusted(out, diag)
         const msg = `testpulse security-coverage exited with ${secRun.code}`
         fail(msg)
         securitySection = `\n### Security coverage\n\nError: ${msg}\n`
@@ -407,7 +410,7 @@ async function upsertComment({ fetchFn, apiBase, repo, pr, token, body, warn }) 
     const comments = await list.json()
     if (!Array.isArray(comments)) { warn('could not read PR comments: unexpected response format'); return }
     // only a bot's comment is ours: anyone can write the marker into their own comment
-    existing = comments.find(c => c.user?.type === 'Bot' && typeof c.body === 'string' && c.body.startsWith(MARKER)) ?? null
+    existing = comments.find(c => c?.user?.type === 'Bot' && typeof c.body === 'string' && c.body.startsWith(MARKER)) ?? null
     if (existing) break
     nextUrl = nextPageUrl(list.headers?.get?.('link'), expectedOrigin, warn)
   }

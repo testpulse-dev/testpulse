@@ -216,7 +216,13 @@ function extractEndpoints(scenario: KarateScenario, backgroundSteps: KarateStep[
         for (let j = idx + 1; j < scenario.steps.length; j++) {
           if (METHOD_STEP.test(scenario.steps[j].text) || PATH_STEP.test(scenario.steps[j].text)) { boundary = j; break }
         }
-        const { kinds, status } = classifyCall({ scenarioName: scenario.name, steps: scenario.steps, methodIndex: idx, nextBoundaryIndex: boundary })
+        const { kinds, status } = classifyCall({
+          scenarioName: scenario.name,
+          steps: scenario.steps,
+          methodIndex: idx,
+          nextBoundaryIndex: boundary,
+          backgroundSteps
+        })
         tuples.push({ verb: methodMatch[1].toUpperCase(), endpoint, line: step.line, kinds, status })
       }
       pathSegments = []

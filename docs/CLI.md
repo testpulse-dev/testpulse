@@ -46,7 +46,7 @@ For GitLab CI and Azure DevOps Pipelines templates (HTML report artifacts, exit 
 - `1` — critical findings (new findings when a baseline is active) or a configured subcommand gate (`security-coverage --min-coverage`, `judge --min-score`, `--fail-on`) did not pass
 - `2` — invalid arguments, runtime failure, or failed HTTP upload (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`)
 
-Uploads carrying an authentication token require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`); set `TESTPULSE_ALLOW_INSECURE_HTTP=1` only on a trusted private network.
+Uploads (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`, and `judge` via `TESTPULSE_JUDGE_BASE_URL`) require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`), even without an authentication token; set `TESTPULSE_ALLOW_INSECURE_HTTP=1` only on a trusted private network.
 
 ---
 
@@ -58,7 +58,7 @@ Uploads carrying an authentication token require `https://` outside loopback (`l
 npx testpulse init [path] [--baseline] [--force]
 ```
 
-Auto-detects test directories (Playwright, Karate, Cucumber, Selenium) and OpenAPI specs (`openapi.{yaml,yml,json}`, `swagger.*`), creates `.testpulse/config.json` (preserving an existing one unless `--force`), optionally snapshots an initial `.testpulse/baseline.json` with `--baseline`, and prints a ready-to-paste `.github/workflows/testpulse.yml` block.
+Auto-detects test directories (Playwright, Cypress, Vitest/Jest, Karate, Cucumber, Selenium, REST Assured) and OpenAPI specs (`openapi.{yaml,yml,json}`, `swagger.*`), creates `.testpulse/config.json` (preserving an existing one unless `--force`), optionally snapshots an initial `.testpulse/baseline.json` with `--baseline`, and prints a ready-to-paste `.github/workflows/testpulse.yml` block.
 
 ### `baseline` (ratchet mode)
 
@@ -136,7 +136,7 @@ with credentials redacted first and untrusted code wrapped in per-call random bo
 
 ```bash
 npx testpulse ai-coverage ./tests [--fail-on critical]
-npx testpulse audit-mcp --stdio "npx -y some-mcp-server" --tests ./tests [--fail-on critical]
+npx testpulse audit-mcp --stdio "npx -y some-mcp-server" [--env KEY=VAL] --tests ./tests [--fail-on critical]
 npx testpulse audit-mcp --url https://mcp.example.com/mcp
 ```
 
@@ -146,6 +146,7 @@ npx testpulse audit-mcp --url https://mcp.example.com/mcp
 - Two per-file rules run in the normal analysis: `nondeterministic-exact-match` and `eval-without-baseline`.
 - `audit-mcp` lists a server's tools and flags tool poisoning (hidden instructions, exfiltration cues, invisible Unicode), excessive permissions,
   unconstrained free-form inputs, missing annotations and tools no test mentions. `--stdio` **starts the given command locally** — only audit servers you would run anyway.
+  By default, `--stdio` passes only a minimal safe environment allowlist (`PATH`, `HOME`, `USER`, `TMPDIR`/`TEMP`/`TMP`, `LANG`, `LC_ALL`, `LC_CTYPE`, `NODE_ENV`, and Windows system basics); pass `--env KEY=VAL` (repeatable) to opt in specific environment variables for the child process.
 
 ---
 

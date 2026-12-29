@@ -74,7 +74,7 @@ export function buildProjectsSummaryQuery(demoSlug?: string, limit = 100, offset
     .leftJoinLateral(runStatsSub, sql`true`)
     .leftJoinLateral(latestRunSub, sql`true`)
     .where(demoSlug ? eq(projects.slug, demoSlug) : undefined)
-    .orderBy(sql`"stats"."last_run_at" desc nulls last`)
+    .orderBy(sql`"stats"."last_run_at" desc nulls last`, projects.slug)
     .limit(limit)
     .offset(offset)
 }

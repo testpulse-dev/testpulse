@@ -285,6 +285,44 @@ test('MCP testpulse_security_coverage openapiBase works inside workspace git rep
     assert.ok(escaped && !escaped.error)
     assert.equal((escaped.result as any).isError, true)
     assert.match((escaped.result as any).content[0].text, /escapes workspace root/i)
+
+    // Non-existent openapiBase ref fails closed with isError: true
+    const badRef = await handleRpcMessage({
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: { name: 'testpulse_security_coverage', arguments: { testsPath: 'sub/tests', openapiPath: 'sub/openapi.yaml', openapiBase: 'nonexistent-ref-xyz' } }
+    }, { workspaceRoot: dir, toolTimeoutMs: 15_000 })
+    assert.ok(badRef && !badRef.error)
+    assert.equal((badRef.result as any).isError, true)
+    assert.match((badRef.result as any).content[0].text, /nonexistent-ref-xyz|not found/i)
+
+    // Diverged branch uses git merge-base so changes on main after branching are not reported as changed
+    execFileSync('git', ['checkout', '-b', 'main-base'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['checkout', '-b', 'feature'], { cwd: dir, stdio: 'ignore' })
+    await writeFile(path.join(sub, 'openapi.yaml'), nextSpec)
+    execFileSync('git', ['add', 'sub/openapi.yaml'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'add orders on feature'], { cwd: dir, stdio: 'ignore' })
+
+    execFileSync('git', ['checkout', 'main-base'], { cwd: dir, stdio: 'ignore' })
+    await writeFile(
+      path.join(sub, 'openapi.yaml'),
+      `openapi: 3.0.3\ninfo: { title: T, version: '1' }\nsecurity: [{ bearerAuth: [] }]\npaths:\n  /items:\n    get:\n      responses: { '200': { description: OK } }\n`
+    )
+    execFileSync('git', ['add', 'sub/openapi.yaml'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'secure items on main'], { cwd: dir, stdio: 'ignore' })
+
+    execFileSync('git', ['checkout', 'feature'], { cwd: dir, stdio: 'ignore' })
+    const diverged = await handleRpcMessage({
+      jsonrpc: '2.0',
+      id: 43,
+      method: 'tools/call',
+      params: { name: 'testpulse_security_coverage', arguments: { testsPath: 'sub/tests', openapiPath: 'sub/openapi.yaml', openapiBase: 'main-base' } }
+    }, { workspaceRoot: dir, toolTimeoutMs: 15_000 })
+    assert.ok(diverged && !diverged.error)
+    assert.equal((diverged.result as any).isError, undefined, (diverged.result as any).content[0].text)
+    const divergedJson = JSON.parse(/```json\r?\n([\s\S]+?)\r?\n```/.exec((diverged.result as any).content[0].text)![1])
+    assert.deepEqual(divergedJson.rows.map((r: { path: string }) => r.path), ['/orders'], 'must diff against merge-base, not main tip')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

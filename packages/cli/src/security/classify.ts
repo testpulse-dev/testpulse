@@ -196,11 +196,12 @@ export interface CallContext {
   steps: KarateStep[]
   methodIndex: number
   nextBoundaryIndex: number
+  backgroundSteps?: KarateStep[]
 }
 
 /** Classify one HTTP call inside a Karate scenario. Pure heuristic, no I/O. */
 export function classifyCall(ctx: CallContext): { kinds: TestKind[]; status: number | null } {
-  const { steps, methodIndex, nextBoundaryIndex, scenarioName } = ctx
+  const { steps, methodIndex, nextBoundaryIndex, scenarioName, backgroundSteps } = ctx
 
   let status: number | null = null
   for (let i = methodIndex + 1; i < nextBoundaryIndex; i++) {
@@ -209,22 +210,32 @@ export function classifyCall(ctx: CallContext): { kinds: TestKind[]; status: num
   }
 
   const before = steps.slice(0, methodIndex).map(s => s.text).join('\n')
+  const backgroundText = (backgroundSteps ?? []).map(s => s.text).join('\n')
   const kinds = classifyOutcome(
-    { status, scenarioName, contextText: before },
+    { status, scenarioName, contextText: before, backgroundText },
     { slashComments: false, hashComments: true }
   )
   return { kinds, status }
 }
 
+const KARATE_ACTIVE_BG_RE = /^\s*(?:\*\s*)?(?:headers?|configure\s+headers|call\b)/i
+
 /** Shared by Karate and Playwright: turn an observed expected status + hints into test kinds. */
 export function classifyOutcome(
-  o: { status: number | null; scenarioName: string; contextText: string },
+  o: { status: number | null; scenarioName: string; contextText: string; backgroundText?: string },
   opts?: Pick<LexOptions, 'slashComments' | 'hashComments'>
 ): TestKind[] {
-  const { status, scenarioName, contextText } = o
+  const { status, scenarioName, contextText, backgroundText = '' } = o
   const cleanContext = stripCommentsForClassification(contextText, opts)
-  const hasAuth = AUTH_RE.test(cleanContext.replace(NEGATED_AUTH_RE, ''))
-  const crossHint = CROSS_USER_RE.test(scenarioName) || CROSS_USER_RE.test(cleanContext)
+  const cleanBg = backgroundText ? stripCommentsForClassification(backgroundText, opts) : ''
+  // Only active Background directives (header/headers/configure headers/call) apply to every scenario;
+  // variable definitions (* def otherUserToken = ...) must not pollute unrelated scenarios.
+  const activeBg = cleanBg
+    ? cleanBg.split('\n').filter(line => KARATE_ACTIVE_BG_RE.test(line)).join('\n')
+    : ''
+  const combinedContext = activeBg ? `${activeBg}\n${cleanContext}` : cleanContext
+  const hasAuth = AUTH_RE.test(combinedContext.replace(NEGATED_AUTH_RE, ''))
+  const crossHint = CROSS_USER_RE.test(scenarioName) || CROSS_USER_RE.test(combinedContext)
   const noAuthHint = NO_AUTH_RE.test(scenarioName)
 
   const kinds: TestKind[] = []
@@ -233,7 +244,7 @@ export function classifyOutcome(
     kinds.push(crossHint ? 'cross-user' : 'forbidden')
   } else if (status === 404) {
     // Require an auth signal when code context is present so unauthenticated 404 tests never count as BOLA.
-    if (crossHint && !noAuthHint && (hasAuth || cleanContext.trim() === '')) kinds.push('cross-user')
+    if (crossHint && !noAuthHint && (hasAuth || combinedContext.trim() === '')) kinds.push('cross-user')
   } else if (status === 400 || status === 422) kinds.push('invalid-input')
   else if (status !== null && status >= 200 && status < 300) kinds.push('happy')
   else if (status === null) kinds.push('happy') // unknown outcome: counts as plain coverage only

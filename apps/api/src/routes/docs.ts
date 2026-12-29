@@ -16,7 +16,7 @@ export const docsSchema = z.object({
     text: z.string().max(200_000)
   })).max(5_000),
   /** Accepted for backward compatibility with older clients; ignored in favor of contentText.length. */
-  charCount: z.number().int().min(0).max(5_000_000).optional(),
+  charCount: z.number().int().min(0).optional(),
   source: z.string().max(100).default('upload')
 })
 

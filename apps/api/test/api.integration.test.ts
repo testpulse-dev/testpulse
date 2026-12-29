@@ -113,6 +113,15 @@ test('admin creates projects; project tokens are scoped to their own project', {
   assert.equal((await call('GET', `/api/runs/${runId}`, { token: tokenB })).status, 403, 'reading another project run by id')
   assert.equal((await call('GET', `/api/projects/${slugA}/docs`, { token: tokenA })).status, 200)
   assert.equal((await call('GET', `/api/projects/${slugA}/docs`, { token: tokenB })).status, 403)
+
+  const summary = await call('GET', '/api/projects', { token: adminToken })
+  assert.equal(summary.status, 200)
+  assert.ok(Array.isArray(summary.body?.projects))
+  const projA = summary.body.projects.find((p: { slug: string }) => p.slug === slugA)
+  assert.ok(projA, `expected ${slugA} in GET /api/projects summary`)
+  assert.equal(projA.runCount, 1)
+  assert.equal(projA.latestScore, 80)
+  assert.ok(projA.lastRunAt, 'expected lastRunAt to be populated')
 })
 
 test('project tokens cannot reach admin-only endpoints', { skip }, async () => {

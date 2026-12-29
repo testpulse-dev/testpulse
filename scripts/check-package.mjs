@@ -39,6 +39,13 @@ try {
   console.log(`\n${packed.name}@${packed.version}: ${files.length} files, ${(packed.size / 1024).toFixed(1)} kB packed\n`)
   for (const must of ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/analyzer.js'])
     check(files.includes(must), `tarball contains ${must}`)
+  for (const [subpath, target] of Object.entries(src.exports ?? {})) {
+    const entry = typeof target === 'string' ? target : target?.default
+    if (typeof entry === 'string') {
+      const normalized = entry.replace(/^\.\//, '')
+      check(files.includes(normalized), `exports[${subpath}] target ${normalized} is packed`)
+    }
+  }
   const stray = files.filter(f => /\.map$|\.d\.ts$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)/.test(f))
   check(stray.length === 0, `no maps, declarations, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)
   check(packed.size < 200 * 1024, `packed size ${(packed.size / 1024).toFixed(0)} kB is under 200 kB`)

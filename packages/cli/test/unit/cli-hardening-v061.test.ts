@@ -600,3 +600,47 @@ test('bonus fixes: --scaffold invalid framework error, Object.hasOwn in config, 
     )
   })
 })
+
+test('NEW P1-A: default boundaryDir anchors to repo root so subdir and single-file scans resolve sibling Page Objects while explicit rootBoundary blocks escape', async () => {
+  const loginPage = [
+    "import { expect, type Page } from '@playwright/test'",
+    'export class LoginPage {',
+    '  constructor(private readonly page: Page) {}',
+    '  async openDashboard() {',
+    "    await expect(this.page.getByText('Home')).toBeVisible()",
+    '  }',
+    '}'
+  ].join('\n')
+  const spec = [
+    "import { test } from '@playwright/test'",
+    "import { LoginPage } from '../pages/LoginPage'",
+    "test('logs in', async ({ page }) => {",
+    '  const loginPage = new LoginPage(page)',
+    '  await loginPage.openDashboard()',
+    '})'
+  ].join('\n')
+
+  await withTempProject({
+    'pages/LoginPage.ts': loginPage,
+    'tests/login.spec.ts': spec
+  }, async (repoDir) => {
+    git(repoDir, 'init', '-b', 'main')
+    git(repoDir, 'add', '.')
+    git(repoDir, 'commit', '-m', 'init')
+
+    const subdirOut = await analyzeDirectory(path.join(repoDir, 'tests'), { skipIgnores: true })
+    const subdirNoAssert = subdirOut.results.flatMap(r => r.issues.filter(i => i.rule === 'no-assertion'))
+    assert.equal(subdirNoAssert.length, 0, 'subdir scan must resolve ../pages/LoginPage inside repo root')
+
+    const fileOut = await analyzeDirectory(path.join(repoDir, 'tests', 'login.spec.ts'), { skipIgnores: true })
+    const fileNoAssert = fileOut.results.flatMap(r => r.issues.filter(i => i.rule === 'no-assertion'))
+    assert.equal(fileNoAssert.length, 0, 'single-file scan must resolve ../pages/LoginPage inside repo root')
+
+    const confinedOut = await analyzeDirectory(path.join(repoDir, 'tests'), {
+      skipIgnores: true,
+      rootBoundary: path.join(repoDir, 'tests')
+    })
+    const confinedNoAssert = confinedOut.results.flatMap(r => r.issues.filter(i => i.rule === 'no-assertion'))
+    assert.equal(confinedNoAssert.length, 1, 'explicit rootBoundary must keep blocking ../pages/LoginPage')
+  })
+})

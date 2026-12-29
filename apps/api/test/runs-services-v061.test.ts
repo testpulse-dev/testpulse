@@ -83,12 +83,12 @@ test('input validation schemas enforce explicit .max() bounds', () => {
   assert.equal(coverageTargetsSchema.safeParse({ targets: [{ verb: 'GET', path: '/'.repeat(1001) }] }).success, false)
   assert.equal(coverageTargetsSchema.safeParse({ targets: [{ verb: 'V'.repeat(21), path: '/a' }] }).success, false)
 
-  // docsSchema + server-side charCount derivation
+  // docsSchema + server-side charCount derivation (no artificial max on ignored charCount)
   const docParsed = docsSchema.safeParse({
     filename: 'spec.md',
     contentText: 'hello world',
     chunks: [{ index: 0, heading: 'Intro', text: 'hello world' }],
-    charCount: 999_999
+    charCount: 8_000_000
   })
   assert.equal(docParsed.success, true)
   if (docParsed.success) {
@@ -235,6 +235,7 @@ test('SQL queries use LATERAL, GROUP BY, PERCENTILE_DISC, tuple timestamp compar
   assert.doesNotMatch(projectsSql.sql, /array_agg/i)
   assert.match(projectsSql.sql, /"stats"\."run_count"/i)
   assert.match(projectsSql.sql, /"stats"\."last_run_at"/i)
+  assert.match(projectsSql.sql, /order by "stats"\."last_run_at" desc nulls last, "projects"\."slug"/i)
   assert.match(projectsSql.sql, /limit \$1/i)
   assert.equal(projectsSql.params[0], 1)
   assert.equal(projectsSql.params[1], 'demo-acme-bank')

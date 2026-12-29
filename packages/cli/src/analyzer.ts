@@ -451,12 +451,12 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   const isSingleFile = targetStat.isFile()
   const baseDir = isSingleFile ? path.dirname(dir) : dir
   const resolved = await loadConfig(baseDir, { stopAt: opts.rootBoundary })
-  const boundaryDir = opts.rootBoundary ?? path.resolve(baseDir)
   const fingerprintBase = resolved.configDir
     ? path.dirname(resolved.configDir)
     : (opts.rootBoundary !== undefined
         ? realOrResolved(opts.rootBoundary)
         : (findGitRoot(baseDir) ?? opts.fingerprintRoot ?? baseDir))
+  const boundaryDir = opts.rootBoundary ?? path.resolve(fingerprintBase)
 
   const candidates: { framework: Framework; absolutePath: string; relPath: string; size: number }[] = []
   const oversizedResults: AnalysisResult[] = []
@@ -501,7 +501,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       if (looksLikeJsOrTs(rel) && !/\.d\.[cm]?ts$/i.test(rel)) allTsJsFiles.push(absFile)
     }
   } else {
-    const walked = await walkFiles(baseDir, { rootBoundary: opts.rootBoundary })
+    const walked = await walkFiles(baseDir, { rootBoundary: boundaryDir })
     for (const { absolutePath, relPath, size } of walked) {
       if (size <= MAX_FILE_BYTES) {
         if (relPath.endsWith('.java')) allJavaFiles.push(absolutePath)
@@ -642,18 +642,17 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
     }
   }
 
-  const endpoints: EndpointCoverage[] = karateCtx
-    ? karateCtx.collectAllEndpoints().map(e => ({
-        verb: e.verb,
-        path: e.endpoint,
-        file: e.file,
-        line: e.line,
-        scenarioName: e.scenarioName,
-        via: e.via,
-        kinds: e.kinds,
-        status: e.status
-      }))
-    : []
+  const karateEndpoints = karateCtx ? karateCtx.collectAllEndpoints() : []
+  const endpoints: EndpointCoverage[] = (opts.fileFilter ? karateEndpoints.filter(e => opts.fileFilter!(e.file)) : karateEndpoints).map(e => ({
+    verb: e.verb,
+    path: e.endpoint,
+    file: e.file,
+    line: e.line,
+    scenarioName: e.scenarioName,
+    via: e.via,
+    kinds: e.kinds,
+    status: e.status
+  }))
 
   endpoints.push(...parserEndpoints)
 

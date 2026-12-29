@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { escapeWorkflowCommand, main, parseInputs, renderSecurityCoverageMarkdown, withoutSecrets } from './run.mjs'
+import { codeBlock, escapeWorkflowCommand, main, parseInputs, renderSecurityCoverageMarkdown, withoutSecrets } from './run.mjs'
 
 const report = (score, criticals) => ({ score, files: [{ file: 'a.spec.ts', issues: [...Array(criticals).fill({ rule: 'no-assertion', severity: 'critical' }), { rule: 'x', severity: 'warning' }] }] })
 
@@ -257,9 +257,15 @@ test('npm install runs without scripts, and neither it nor the CLI sees the repo
     assert.equal(c.env.ANTHROPIC_API_KEY, undefined)
   }
   assert.equal(seen[0].env.TESTPULSE_TOKEN, undefined)
-  assert.equal(seen[1].env.TESTPULSE_TOKEN, 'push-token')
+  assert.equal(seen[1].env.TESTPULSE_TOKEN, undefined, 'TESTPULSE_TOKEN must not be forwarded when TP_API_URL is empty')
   assert.equal(withoutSecrets({ PATH: '/bin', MY_SECRET: 'x', GITHUB_SHA: 'abc' }).MY_SECRET, undefined)
   assert.equal(withoutSecrets({ PATH: '/bin', MY_SECRET: 'x', GITHUB_SHA: 'abc' }).GITHUB_SHA, 'abc')
+})
+
+test('F4: codeBlock resets fence length under tight limit so output never exceeds limit', () => {
+  const rendered = codeBlock('``````````', 8).join('\n')
+  assert.ok(rendered.length <= 8, `expected <= 8 chars, got ${rendered.length}: ${JSON.stringify(rendered)}`)
+  assert.equal(rendered, '```\n\n```')
 })
 
 test('path rejects CLI subcommand collisions, workflow commands are escaped, and TP_LOCAL_CLI skips npm install', async () => {
@@ -365,6 +371,13 @@ test('security-coverage exit failure and bad JSON still flush main outputs, summ
       assert.equal(posted.length, 1, mode)
       assert.match(posted[0], /quality score 88\/100/, mode)
       assert.match(posted[0], /security-coverage/i, mode)
+      if (mode === 'nonzero') {
+        const stop = f.lines.findLastIndex(l => l.startsWith('::stop-commands::'))
+        const token = stop >= 0 ? f.lines[stop].split('::')[2] : ''
+        const resume = token ? f.lines.indexOf(`::${token}::`, stop + 1) : -1
+        const diag = f.lines.findIndex(l => l.includes('invalid spec'))
+        assert.ok(stop >= 0 && stop < diag && diag < resume, `expected secRun stderr wrapped in ::stop-commands::, got:\n${f.lines.join('\n')}`)
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

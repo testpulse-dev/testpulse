@@ -20,9 +20,12 @@
 | `WEBHOOK_ALLOWED_HOSTS` | | Extra hosts allowed for outbound webhooks (`hooks.slack.com` always allowed) |
 | `ANTHROPIC_API_KEY` | | Required for LLM gap analysis |
 | `ENCRYPTION_KEY` | ✓ (prod) | 64 hex chars for AES-256-GCM column encryption. Generate: `openssl rand -hex 32`. Startup fails in production without it |
+| `ENCRYPTION_KEY_PREVIOUS` | | Optional decrypt-only 64-hex rotation key tried when decrypting existing secrets encrypted under an older `ENCRYPTION_KEY` |
+| `DB_POOL_MAX` | | Postgres connection pool cap (default `20`, clamped to `1–200`) |
 | `AUTO_SEED` | | Set `true` to auto-seed `demo-acme-bank` demo project on first start |
 | `DEMO_READ_ONLY` | | Set `true` to enable public read-only demo mode (disabled by default) |
-| `DEMO_PROJECT_SLUG` | | Optional project slug to scope demo reads to (default in UI: `demo-acme-bank`) |
+| `DEMO_PROJECT_SLUG` | | Project slug to scope demo reads to (fail-closed default: `demo-acme-bank` unless `DEMO_ALLOW_ALL_PROJECTS=true`) |
+| `DEMO_ALLOW_ALL_PROJECTS` | | Set `true` to allow `DEMO_READ_ONLY=true` to expose all projects when `DEMO_PROJECT_SLUG` is unset or blank |
 
 ### Local setup (three terminals)
 
@@ -82,7 +85,7 @@ When `DEMO_READ_ONLY=true`:
 
 - **Fail-closed API gate**: Anonymous visitors are permitted **only** on an explicit allowlist of safe dashboard `GET`/`HEAD` endpoints (`/api/admin/session`, `/api/projects`, `/api/runs`, `/api/runs/:id*`, and project read views such as `health`, `health-trend`, `flaky`, `slowest`, `coverage`, `coverage-history`, `coverage-trend`, `branches`, `branch-comparison`, `digest`, `ignores`, `docs`, and `gap-suggestions`).
 - **Hard-blocked writes & admin routes**: All `POST`, `PUT`, `PATCH`, and `DELETE` requests, all `/api/admin/*` endpoints (except `/api/admin/session`), `/api/projects/:slug/repo`, `/api/projects/:slug/scan`, `/api/projects/:slug/codebase-scan`, `/api/projects/:slug/digest/send`, and any non-allowlisted `GET` route return `403 Forbidden`. Setting `TESTPULSE_INSECURE_NO_AUTH=true` cannot bypass `DEMO_READ_ONLY=true`.
-- **Single-project scoping**: When `DEMO_PROJECT_SLUG` is set, `/api/projects` returns only that project and project/run-scoped routes reject any other slug with `403 Forbidden`.
+- **Single-project scoping**: Demo reads default fail-closed to `DEMO_PROJECT_SLUG=demo-acme-bank` when `DEMO_PROJECT_SLUG` is unset or blank (only `DEMO_ALLOW_ALL_PROJECTS=true` exposes all projects). `/api/projects` returns only the scoped project and project/run-scoped routes reject any other slug with `403 Forbidden`.
 - **Dashboard UI**: `GET /api/admin/session` returns `demoReadOnly: true` and `demoProjectSlug`, prompting the frontend to bypass the login screen, open the demo project immediately with a top read-only banner, and hide the Admin tab, Log out button, and all mutating actions.
 
 ### Deploying `demo.testpulse.app`
