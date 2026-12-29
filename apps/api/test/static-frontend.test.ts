@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DASHBOARD_CSP, resolveStaticDir } from '../src/static.js'
@@ -53,13 +53,13 @@ test('resolveStaticDir honors explicit opt-out and STATIC_DIR env var', () => {
   const saved = process.env.STATIC_DIR
   try {
     assert.equal(resolveStaticDir(false), null)
-    assert.equal(resolveStaticDir(webDist), webDist)
+    assert.equal(resolveStaticDir(webDist), realpathSync(webDist))
 
     process.env.STATIC_DIR = 'false'
     assert.equal(resolveStaticDir(), null)
 
     process.env.STATIC_DIR = webDist
-    assert.equal(resolveStaticDir(), webDist)
+    assert.equal(resolveStaticDir(), realpathSync(webDist))
 
     process.env.STATIC_DIR = path.join(base, 'does-not-exist')
     assert.equal(resolveStaticDir(), null)

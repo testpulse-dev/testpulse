@@ -1,31 +1,28 @@
-import { migrate } from 'drizzle-orm/node-postgres/migrator'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
-import { db, pool } from './db/index.js'
-import { validateEncryptionKey } from './crypto.js'
+import { pool } from './db/index.js'
+import { runMigrationsWithLock } from './db/migrate.js'
+import { validateEncryptionConfig } from './crypto.js'
 import { buildApp } from './app.js'
+import { drainBackgroundTasks } from './background.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // Secrets at rest (repo tokens, Slack webhooks, the MFA secret) are only encrypted when ENCRYPTION_KEY is set.
-if (!process.env.ENCRYPTION_KEY) {
-  const msg = 'ENCRYPTION_KEY is not set: repo tokens, Slack webhooks and the MFA secret would be stored in plaintext (generate one with `openssl rand -hex 32`)'
-  if (process.env.NODE_ENV === 'production') { console.error(msg); process.exit(1) }
-  console.warn(`WARNING: ${msg}`)
-} else {
-  try {
-    validateEncryptionKey(process.env.ENCRYPTION_KEY)
-  } catch (err) {
-    console.error(err instanceof Error ? err.message : String(err))
-    process.exit(1)
-  }
+const encryptionConfig = validateEncryptionConfig(process.env)
+if (!encryptionConfig.ok) {
+  console.error(encryptionConfig.error)
+  process.exit(1)
+}
+if (encryptionConfig.warning) {
+  console.warn(`WARNING: ${encryptionConfig.warning}`)
 }
 
 const log = { info: (m: string) => console.log(m), warn: (o: unknown, m: string) => console.warn(m, o), error: (o: unknown, m: string) => console.error(m, o) }
 
 // Run migrations on startup
 try {
-  await migrate(db, { migrationsFolder: join(__dirname, '..', 'drizzle') })
+  await runMigrationsWithLock(pool, join(__dirname, '..', 'drizzle'))
   log.info('Database migrations complete')
 } catch (err) {
   log.error({ err }, 'Migration failed — check DATABASE_URL and schema')
@@ -49,13 +46,17 @@ let shuttingDown = false
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
-  log.info(`Received ${signal}, shutting down gracefully…`)
+  app.log.info({ signal }, 'Received signal, shutting down gracefully')
   try {
     await app.close()
+    const drained = await drainBackgroundTasks(5_000)
+    if (drained.timedOut) {
+      app.log.warn({ remaining: drained.remaining }, 'Timed out waiting for background tasks during shutdown')
+    }
     await pool.end()
     process.exit(0)
   } catch (err) {
-    log.error({ err }, 'Error during shutdown')
+    app.log.error({ err }, 'Error during shutdown')
     process.exit(1)
   }
 }

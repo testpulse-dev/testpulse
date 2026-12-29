@@ -141,7 +141,7 @@ test('MFA codes cannot be guessed without limit, even with a session', { skip },
   mfaLimiter.reset()
   try {
     const guess = () => call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })
-    await call('POST', '/api/admin/mfa/setup', { token: adminToken })
+    await call('POST', '/api/admin/mfa/setup', { token: adminToken, body: { password: PASSWORD } })
     for (let i = 0; i < 5; i++) assert.equal((await guess()).status, 403)
     assert.equal((await guess()).status, 429)
     assert.equal((await call('POST', '/api/admin/mfa/disable', { token: adminToken, body: { code: '000000' }, ip: '203.0.113.8' })).status, 429)
@@ -166,7 +166,7 @@ test('stored secrets are encrypted at rest', { skip }, async () => {
   const { eq } = await import('drizzle-orm')
   const [row] = await db.select().from(projects).where(eq(projects.slug, slugA))
   assert.ok(row.repoToken && !row.repoToken.includes('ghp_plaintext'), 'repo token must not be stored in clear')
-  assert.match(row.repoToken!, /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/)
+  assert.match(row.repoToken!, /^v1:[0-9a-f]{24}:[0-9a-f]+:[0-9a-f]{32}$/)
   for (const body of [{}, { name: 'A' }]) {
     const patched = await call('PATCH', `/api/projects/${slugA}`, { token: adminToken, body })
     assert.ok(!('repoToken' in patched.body.project), 'a project response must not carry stored secrets')
@@ -181,7 +181,7 @@ test('MFA: setup, enable, login needs a code, codes are single-use, setup is ref
   const { mfaLimiter } = await import('../src/limiter.js')
   mfaLimiter.reset()
   const otherSession = (await call('POST', '/api/admin/login', { body: { password: PASSWORD } })).body.token
-  const setup = await call('POST', '/api/admin/mfa/setup', { token: adminToken })
+  const setup = await call('POST', '/api/admin/mfa/setup', { token: adminToken, body: { password: PASSWORD } })
   assert.equal(setup.status, 200)
   assert.equal(setup.headers['cache-control'], 'no-store')
   const totp = OTPAuth.URI.parse(setup.body.otpUri) as import('otpauth').TOTP
@@ -190,7 +190,7 @@ test('MFA: setup, enable, login needs a code, codes are single-use, setup is ref
   assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: 'bad' } })).status, 400)
   assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: '000000' } })).status, 403)
   assert.equal((await call('POST', '/api/admin/mfa/enable', { token: adminToken, body: { code: at(-1) } })).status, 200)
-  assert.equal((await call('POST', '/api/admin/mfa/setup', { token: adminToken })).status, 409, 'must not be able to reset MFA with a session alone')
+  assert.equal((await call('POST', '/api/admin/mfa/setup', { token: adminToken, body: { password: PASSWORD } })).status, 409, 'must not be able to reset MFA with a session alone')
   assert.equal((await call('GET', '/api/admin/projects', { token: otherSession })).status, 401, 'enabling MFA must revoke other sessions')
 
   const noCode = await call('POST', '/api/admin/login', { body: { password: PASSWORD } })

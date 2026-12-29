@@ -7,6 +7,7 @@ import { generateToken, hashToken } from '../auth.js'
 import { requireAdmin } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { publicProject } from '../project-view.js'
+import { SLUG_RE } from '../services/projects.js'
 
 export async function adminRoutes(app: FastifyInstance) {
   // The global auth gate already rejects anonymous callers; this keeps the plugin safe if mounted elsewhere.
@@ -40,28 +41,32 @@ export async function adminRoutes(app: FastifyInstance) {
   app.post('/api/admin/projects', async (req, reply) => {
     reply.header('cache-control', 'no-store')
     const body = z.object({
-      slug: z.string().min(1).max(100).regex(/^[a-z0-9_-]+$/),
+      slug: z.string().min(1).max(100).regex(SLUG_RE),
       name: z.string().min(1).max(200)
     }).safeParse(req.body)
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
 
-    const [project] = await db.insert(projects).values({
-      slug: body.data.slug,
-      name: body.data.name
-    }).onConflictDoNothing({ target: projects.slug }).returning()
-    if (!project) { reply.code(409); return { error: 'project slug already exists' } }
+    const created = await db.transaction(async (tx) => {
+      const [project] = await tx.insert(projects).values({
+        slug: body.data.slug,
+        name: body.data.name
+      }).onConflictDoNothing({ target: projects.slug }).returning()
+      if (!project) return null
 
-    const raw = generateToken(project.slug)
-    await db.insert(apiTokens).values({
-      projectId: project.id,
-      tokenHash: hashToken(raw),
-      name: 'default'
+      const raw = generateToken(project.slug)
+      await tx.insert(apiTokens).values({
+        projectId: project.id,
+        tokenHash: hashToken(raw),
+        name: 'default'
+      })
+      return { project, token: raw }
     })
+    if (!created) { reply.code(409); return { error: 'project slug already exists' } }
 
     reply.code(201)
     return {
-      project: publicProject(project),
-      token: raw,
+      project: publicProject(created.project),
+      token: created.token,
       warning: 'Save this token — it will not be shown again.'
     }
   })

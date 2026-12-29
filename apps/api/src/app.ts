@@ -2,7 +2,12 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import cors from '@fastify/cors'
 import helmet from '@fastify/helmet'
 import rateLimit from '@fastify/rate-limit'
+import { projectsRoutes } from './routes/projects.js'
 import { runsRoutes } from './routes/runs.js'
+import { analyticsRoutes } from './routes/analytics.js'
+import { coverageRoutes } from './routes/coverage.js'
+import { docsRoutes } from './routes/docs.js'
+import { ignoresRoutes } from './routes/ignores.js'
 import { gapsRoutes } from './routes/gaps.js'
 import { adminRoutes } from './routes/admin.js'
 import { scanRoutes } from './routes/scan.js'
@@ -42,7 +47,7 @@ export async function buildApp(opts: { logger?: boolean; staticDir?: string | fa
     timeWindow: '1 minute'
   })
 
-  app.get('/health', async () => ({ status: 'ok' }))
+  app.get('/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }))
 
   // Never leak internals (SQL, stack traces, file paths) to clients.
   app.setErrorHandler((error, req, reply) => {
@@ -56,7 +61,12 @@ export async function buildApp(opts: { logger?: boolean; staticDir?: string | fa
   registerAuthGate(app)
 
   await app.register(sessionRoutes)
+  await app.register(projectsRoutes)
   await app.register(runsRoutes)
+  await app.register(analyticsRoutes)
+  await app.register(coverageRoutes)
+  await app.register(docsRoutes)
+  await app.register(ignoresRoutes)
   await app.register(gapsRoutes)
   await app.register(adminRoutes)
   await app.register(scanRoutes)

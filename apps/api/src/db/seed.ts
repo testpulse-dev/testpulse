@@ -147,95 +147,109 @@ const GAP_SAMPLES: Record<string, Array<{ title: string; rationale: string; seve
 }
 
 export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
-  if (opts.onlyIfMissing) {
-    const existing = await db.select().from(projects).where(eq(projects.slug, PROJECT_SLUG))
-    if (existing.length > 0) {
+  await db.transaction(async (tx) => {
+    if (opts.onlyIfMissing) {
+      console.log('⏳ seeding demo project…')
+    } else {
+      console.log('⏳ cleaning existing demo data…')
+      const deleted = await tx.delete(projects).where(eq(projects.slug, PROJECT_SLUG)).returning({ id: projects.id })
+      if (deleted.length > 0) {
+        console.log('   removed previous demo project (cascades cleared)')
+      }
+    }
+
+    const [project] = await tx
+      .insert(projects)
+      .values({ slug: PROJECT_SLUG, name: PROJECT_NAME })
+      .onConflictDoNothing({ target: projects.slug })
+      .returning()
+
+    if (!project) {
       console.log(`Demo project "${PROJECT_SLUG}" already exists, skipping seed.`)
       return
     }
-    console.log('⏳ seeding demo project…')
-  } else {
-    console.log('⏳ cleaning existing demo data…')
-    const existing = await db.select().from(projects).where(eq(projects.slug, PROJECT_SLUG))
-    if (existing.length > 0) {
-      await db.delete(projects).where(eq(projects.slug, PROJECT_SLUG))
-      console.log('   removed previous demo project (cascades cleared)')
-    }
-  }
+    console.log(`✓ project: ${project.slug}`)
 
-  const [project] = await db.insert(projects).values({ slug: PROJECT_SLUG, name: PROJECT_NAME }).returning()
-  console.log(`✓ project: ${project.slug}`)
-
-  console.log('⏳ seeding coverage targets…')
-  const targetRows = await db.insert(coverageTargets).values(DEMO_TARGETS.map(t => ({
-    projectId: project.id,
-    verb: t.verb,
-    path: t.path,
-    domain: t.domain,
-    summary: t.summary,
-    source: 'demo-seed'
-  }))).returning()
-  console.log(`✓ ${targetRows.length} coverage targets`)
-
-  console.log('⏳ seeding runs + endpoints + issues…')
-  for (const r of RUNS) {
-    const createdAt = new Date(Date.now() - r.daysAgo * 24 * 60 * 60 * 1000)
-    const totalIssues = r.critical + r.warning + r.info
-    const [run] = await db.insert(runs).values({
-      projectId: project.id,
-      commitSha: r.commitSha,
-      branch: r.branch,
-      score: r.score,
-      totalIssues,
-      criticalIssues: r.critical,
-      filesScanned: r.filesScanned,
-      createdAt
-    }).returning()
-
-    if (r.exampleIssues.length > 0) {
-      await db.insert(issues).values(r.exampleIssues.map(i => ({
-        runId: run.id,
-        file: i.file,
-        line: i.line,
-        rule: i.rule,
-        severity: i.severity,
-        message: i.message,
-        fingerprint: `demo-${run.id.slice(0, 8)}-${i.line}`
+    console.log('⏳ seeding coverage targets…')
+    const targetRows = await tx
+      .insert(coverageTargets)
+      .values(DEMO_TARGETS.map(t => ({
+        projectId: project.id,
+        verb: t.verb,
+        path: t.path,
+        domain: t.domain,
+        summary: t.summary,
+        source: 'demo-seed'
       })))
+      .onConflictDoNothing()
+      .returning()
+    console.log(`✓ ${targetRows.length} coverage targets`)
+
+    console.log('⏳ seeding runs + endpoints + issues…')
+    for (const r of RUNS) {
+      const createdAt = new Date(Date.now() - r.daysAgo * 24 * 60 * 60 * 1000)
+      const totalIssues = r.critical + r.warning + r.info
+      const [run] = await tx
+        .insert(runs)
+        .values({
+          projectId: project.id,
+          commitSha: r.commitSha,
+          branch: r.branch,
+          score: r.score,
+          totalIssues,
+          criticalIssues: r.critical,
+          filesScanned: r.filesScanned,
+          createdAt
+        })
+        .onConflictDoNothing()
+        .returning()
+      if (!run) continue
+
+      if (r.exampleIssues.length > 0) {
+        await tx.insert(issues).values(r.exampleIssues.map(i => ({
+          runId: run.id,
+          file: i.file,
+          line: i.line,
+          rule: i.rule,
+          severity: i.severity,
+          message: i.message,
+          fingerprint: `demo-${run.id.slice(0, 8)}-${i.line}`
+        }))).onConflictDoNothing()
+      }
+
+      if (r.endpointsCovered.length > 0) {
+        await tx.insert(runEndpoints).values(r.endpointsCovered.map(e => ({
+          runId: run.id,
+          verb: e.verb,
+          path: e.path,
+          scenarioName: e.scenarioName
+        }))).onConflictDoNothing()
+      }
     }
+    console.log(`✓ ${RUNS.length} runs seeded with endpoints + issues`)
 
-    if (r.endpointsCovered.length > 0) {
-      await db.insert(runEndpoints).values(r.endpointsCovered.map(e => ({
-        runId: run.id,
-        verb: e.verb,
-        path: e.path,
-        scenarioName: e.scenarioName
-      })))
+    console.log('⏳ seeding gap suggestions…')
+    let suggestionCount = 0
+    for (const target of targetRows) {
+      const key = `${target.verb} ${target.path}`
+      const samples = GAP_SAMPLES[key]
+      if (!samples) continue
+      await tx.insert(gapSuggestions).values(samples.map(s => ({
+        projectId: project.id,
+        targetId: target.id,
+        title: s.title,
+        rationale: s.rationale,
+        severity: s.severity,
+        steps: s.steps,
+        endpointHash: `demo-${target.id.slice(0, 8)}`,
+        model: 'demo-seed'
+      }))).onConflictDoNothing()
+      suggestionCount += samples.length
     }
-  }
-  console.log(`✓ ${RUNS.length} runs seeded with endpoints + issues`)
+    console.log(`✓ ${suggestionCount} gap suggestions`)
 
-  console.log('⏳ seeding gap suggestions…')
-  let suggestionCount = 0
-  for (const target of targetRows) {
-    const key = `${target.verb} ${target.path}`
-    const samples = GAP_SAMPLES[key]
-    if (!samples) continue
-    await db.insert(gapSuggestions).values(samples.map(s => ({
-      projectId: project.id,
-      targetId: target.id,
-      title: s.title,
-      rationale: s.rationale,
-      severity: s.severity,
-      steps: s.steps,
-      endpointHash: `demo-${target.id.slice(0, 8)}`,
-      model: 'demo-seed'
-    })))
-    suggestionCount += samples.length
-  }
-  console.log(`✓ ${suggestionCount} gap suggestions`)
-
-  console.log(`\n✅ demo project ready: open /coverage and /dashboard with project slug "${PROJECT_SLUG}"`)
+    console.log(`\n✅ demo project ready: open /coverage and /dashboard with project slug "${PROJECT_SLUG}"`)
+  })
 }
 
 // Allow running directly: tsx src/db/seed.ts
