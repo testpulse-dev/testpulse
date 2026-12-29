@@ -1,10 +1,13 @@
-import { lstat, readFile, readdir } from 'fs/promises'
+import { lstat, readFile } from 'fs/promises'
 import path from 'path'
 import { compileGlob, globSearchRoot, toPosixPath } from './utils/glob.js'
 import { redactSecrets } from './utils/redact.js'
+import { resolveRealIfInside, walkFiles } from './utils/walk.js'
 
 const MAX_DOC_BYTES = 10 * 1024 * 1024
 const SKIP_DOC_DIRS = new Set(['.git', 'node_modules'])
+const DOC_EXTENSIONS = ['.txt', '.md', '.markdown', '.docx'] as const
+const DOC_EXT_RE = /\.(txt|md|markdown|docx)$/i
 
 export interface DocChunk {
   index: number
@@ -105,44 +108,35 @@ export async function parseDocFile(filePath: string): Promise<ParsedDoc> {
   }
 }
 
-async function* walkDocs(dir: string): AsyncGenerator<string> {
-  let entries: string[]
-  try { entries = await readdir(dir) } catch { return }
-  for (const entry of entries) {
-    if (SKIP_DOC_DIRS.has(entry)) continue
-    const full = path.join(dir, entry)
-    let s
-    try { s = await lstat(full) } catch { continue }
-    if (s.isSymbolicLink()) continue
-    if (s.isDirectory()) {
-      yield* walkDocs(full)
-    } else if (s.isFile() && s.size <= MAX_DOC_BYTES && /\.(txt|md|markdown|docx)$/i.test(entry)) {
-      yield full
-    }
-  }
-}
-
 export async function findDocFiles(rootDir: string, pattern: string): Promise<string[]> {
-  const abs = path.isAbsolute(pattern) ? pattern : path.join(rootDir, pattern)
+  const abs = path.resolve(rootDir, pattern)
   const isGlob = pattern.includes('*') || pattern.includes('?')
   if (!isGlob) {
     try {
       const s = await lstat(abs)
       if (s.isSymbolicLink()) return []
-      if (s.isFile()) return s.size <= MAX_DOC_BYTES ? [abs] : []
+      if ((await resolveRealIfInside(abs, rootDir)) === null) return []
+      if (s.isFile()) return s.size <= MAX_DOC_BYTES && DOC_EXT_RE.test(abs) ? [abs] : []
       if (s.isDirectory()) {
-        const files: string[] = []
-        for await (const f of walkDocs(abs)) files.push(f)
-        return files
+        const walked = await walkFiles(abs, {
+          skipDirs: SKIP_DOC_DIRS,
+          maxBytes: MAX_DOC_BYTES,
+          rootBoundary: rootDir,
+          extensions: DOC_EXTENSIONS
+        })
+        return walked.map(w => w.absolutePath)
       }
     } catch { return [] }
   }
 
   const searchRoot = globSearchRoot(abs)
+  if ((await resolveRealIfInside(searchRoot, rootDir)) === null) return []
   const match = compileGlob(toPosixPath(abs))
-  const files: string[] = []
-  for await (const full of walkDocs(searchRoot)) {
-    if (match(toPosixPath(full))) files.push(full)
-  }
-  return files
+  const walked = await walkFiles(searchRoot, {
+    skipDirs: SKIP_DOC_DIRS,
+    maxBytes: MAX_DOC_BYTES,
+    rootBoundary: rootDir,
+    extensions: DOC_EXTENSIONS
+  })
+  return walked.filter(w => match(toPosixPath(w.absolutePath))).map(w => w.absolutePath)
 }

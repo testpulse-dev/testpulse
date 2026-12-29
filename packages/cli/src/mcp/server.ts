@@ -1,17 +1,22 @@
-import { execFileSync } from 'child_process'
+import { execFile } from 'child_process'
 import { readFileSync } from 'fs'
 import { realpath, stat } from 'fs/promises'
 import path from 'path'
 import type { Readable, Writable } from 'stream'
+import { promisify } from 'util'
 import { analyzeDirectory } from '../analyzer.js'
 import { diffOpenApiTargets, parseOpenApiContent, parseOpenApiFile } from '../openapi.js'
 import { RULE_REGISTRY } from '../rule-registry.js'
 import { computeScore } from '../scoring.js'
 import { computeSecurityCoverage } from '../security/coverage.js'
+import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
 import { redactSecrets } from '../utils/redact.js'
+import { isInsideBoundary } from '../utils/walk.js'
 
+const execFileAsync = promisify(execFile)
 const PROTOCOL_VERSION = '2025-03-26'
 const MAX_LINE_BYTES = 2 * 1024 * 1024
+const MAX_PENDING_REQUESTS = 32
 const MAX_OUTPUT_CHARS = 512 * 1024
 const DEFAULT_TOOL_TIMEOUT_MS = 30_000
 const GIT_REF_RE = /^(?!-)[A-Za-z0-9_./~^@-]+$/
@@ -57,6 +62,10 @@ export const MCP_TOOLS = [
         skipInlineIgnores: {
           type: 'boolean',
           description: 'Ignore inline testpulse-disable-next-line comments when true (default: false)'
+        },
+        skipBaseline: {
+          type: 'boolean',
+          description: 'Ignore .testpulse/baseline.json when true (default: false)'
         },
         maxFindings: {
           type: 'integer',
@@ -137,8 +146,7 @@ export async function resolveWithinWorkspace(workspaceRoot: string, userPath: st
 
   const realRoot = await realpath(workspaceRoot)
   const candidate = path.resolve(realRoot, userPath)
-  const relPre = path.relative(realRoot, candidate)
-  if (relPre.startsWith('..') || path.isAbsolute(relPre)) {
+  if (!isInsideBoundary(candidate, realRoot)) {
     throw new Error(`Path "${userPath}" escapes workspace root`)
   }
 
@@ -149,8 +157,7 @@ export async function resolveWithinWorkspace(workspaceRoot: string, userPath: st
     throw new Error(`Path "${userPath}" does not exist`)
   }
 
-  const relPost = path.relative(realRoot, realTarget)
-  if (relPost.startsWith('..') || path.isAbsolute(relPost)) {
+  if (!isInsideBoundary(realTarget, realRoot)) {
     throw new Error(`Path "${userPath}" resolves via symlink outside workspace root`)
   }
   return realTarget
@@ -190,33 +197,53 @@ export interface McpServerOptions {
 
 async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: string) {
   const rawPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '.'
-  const rawFiles = Array.isArray(args.files) ? args.files.filter((f): f is string => typeof f === 'string') : undefined
   const skipIgnores = args.skipIgnores === true
   const skipInlineIgnores = args.skipInlineIgnores === true
+  const skipBaseline = args.skipBaseline === true
   const maxFindings = typeof args.maxFindings === 'number' && Number.isInteger(args.maxFindings)
     ? Math.max(1, Math.min(500, args.maxFindings))
     : 100
 
+  const realRoot = await realpath(workspaceRoot)
   let targetDir: string
   let onlyFiles: string[] | undefined
 
-  if (rawFiles && rawFiles.length > 0) {
-    if (rawFiles.length > 100) throw new Error('files array exceeds limit of 100 items')
+  if (args.files !== undefined) {
+    if (!Array.isArray(args.files) || args.files.length === 0 || !args.files.every(f => typeof f === 'string' && f.trim().length > 0)) {
+      throw new Error('files must be a non-empty array of non-empty strings')
+    }
+    if (args.files.length > 100) throw new Error('files array exceeds limit of 100 items')
     const resolvedFiles: string[] = []
-    for (const f of rawFiles) {
+    for (const f of args.files as string[]) {
       const abs = await resolveWithinWorkspace(workspaceRoot, f)
       if (!(await stat(abs)).isFile()) throw new Error(`"${f}" is not a file`)
       resolvedFiles.push(abs)
     }
-    targetDir = await realpath(workspaceRoot)
+    targetDir = realRoot
     onlyFiles = resolvedFiles
   } else {
     targetDir = await resolveWithinWorkspace(workspaceRoot, rawPath)
   }
 
-  const realRoot = await realpath(workspaceRoot)
-  const outcome = await analyzeDirectory(targetDir, { skipIgnores, skipInlineIgnores, onlyFiles })
-  const allIssues = outcome.results.flatMap(r =>
+  const outcome = await analyzeDirectory(targetDir, { skipIgnores, skipInlineIgnores, onlyFiles, rootBoundary: realRoot })
+  let activeResults = outcome.results
+  let baselineSummary: { existing: number; resolved: number; total: number } | undefined
+
+  if (!skipBaseline && outcome.config.baselinePath) {
+    const baseline = await readBaselineFile(outcome.config.baselinePath)
+    if (baseline) {
+      const partialScan = Boolean(onlyFiles && onlyFiles.length > 0) || targetDir !== realRoot
+      const part = partitionWithBaseline(outcome.results, baseline, { partialScan })
+      activeResults = part.newResults
+      baselineSummary = {
+        existing: part.existingCount,
+        resolved: part.resolvedFingerprints.length,
+        total: part.baselineTotal
+      }
+    }
+  }
+
+  const allIssues = activeResults.flatMap(r =>
     r.issues.map(issue => ({
       file: path.relative(realRoot, r.file).replace(/\\/g, '/'),
       line: issue.line,
@@ -232,10 +259,10 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   const critical = allIssues.filter(i => i.severity === 'critical').length
   const warning = allIssues.filter(i => i.severity === 'warning').length
   const info = allIssues.filter(i => i.severity === 'info').length
-  const clean = outcome.results.filter(r => r.issues.length === 0 && !r.parseError).length
+  const clean = activeResults.filter(r => r.issues.length === 0 && !r.parseError).length
   const details = computeScore({
-    tests: outcome.results.reduce((n, r) => n + (r.tests ?? 0), 0),
-    files: outcome.results.length,
+    tests: activeResults.reduce((n, r) => n + (r.tests ?? 0), 0),
+    files: activeResults.length,
     cleanFiles: clean,
     critical,
     warning,
@@ -247,26 +274,28 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   const truncated = sorted.length > maxFindings
   const findings = sorted.slice(0, maxFindings)
 
-  const summary = `Testpulse analysis: score ${details.score}/100 (grade ${details.grade}), ${outcome.results.length} file(s), ${details.tests} test(s), ${critical} critical, ${warning} warning, ${info} info.`
+  const summary = `Testpulse analysis: score ${details.score}/100 (grade ${details.grade}), ${activeResults.length} file(s), ${details.tests} test(s), ${critical} critical, ${warning} warning, ${info} info${baselineSummary ? `, ${baselineSummary.existing} baselined` : ''}.`
   return formatToolResult(summary, {
     score: details.score,
     grade: details.grade,
     tests: details.tests,
-    filesScanned: outcome.results.length,
+    filesScanned: activeResults.length,
     cleanFilesPercent: details.cleanFilesPercent,
     findingsPer100Tests: details.findingsPer100Tests,
     counts: { critical, warning, info, total: allIssues.length },
     suppressed: outcome.suppressed,
     inlineSuppressed: outcome.inlineSuppressed,
+    ...(baselineSummary ? { baseline: baselineSummary } : {}),
     truncated,
     findings
   })
 }
 
-async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRoot: string) {
+async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRoot: string, toolTimeoutMs: number) {
   if (typeof args.testsPath !== 'string' || typeof args.openapiPath !== 'string') {
     throw new Error('testsPath and openapiPath are required strings')
   }
+  const realRoot = await realpath(workspaceRoot)
   const testsDir = await resolveWithinWorkspace(workspaceRoot, args.testsPath)
   const specFile = await resolveWithinWorkspace(workspaceRoot, args.openapiPath)
 
@@ -279,16 +308,23 @@ async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRo
     if (!GIT_REF_RE.test(baseRef)) {
       throw new Error('openapiBase must be a plain git ref')
     }
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    const { stdout: topRaw } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
       cwd: path.dirname(specFile),
       encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    }).trim()
+      timeout: toolTimeoutMs
+    })
+    const top = await realpath(topRaw.trim())
+    if (!isInsideBoundary(top, realRoot)) {
+      throw new Error('git repository root escapes workspace root')
+    }
+    if (!isInsideBoundary(specFile, top)) {
+      throw new Error('OpenAPI spec escapes git repository root')
+    }
     try {
-      execFileSync('git', ['rev-parse', '--verify', `${baseRef}^{commit}`], {
+      await execFileAsync('git', ['rev-parse', '--verify', `${baseRef}^{commit}`], {
         cwd: top,
         encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'pipe']
+        timeout: toolTimeoutMs
       })
     } catch {
       throw new Error(`git ref "${baseRef}" not found`)
@@ -296,12 +332,13 @@ async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRo
     const relSpec = path.relative(top, specFile).replace(/\\/g, '/')
     let baseRaw = ''
     try {
-      baseRaw = execFileSync('git', ['show', `${baseRef}:${relSpec}`], {
+      const { stdout } = await execFileAsync('git', ['show', `${baseRef}:${relSpec}`], {
         cwd: top,
         encoding: 'utf-8',
         maxBuffer: 16 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'pipe']
+        timeout: toolTimeoutMs
       })
+      baseRaw = stdout
     } catch {
       baseRaw = ''
     }
@@ -309,9 +346,8 @@ async function handleSecurityCoverage(args: Record<string, unknown>, workspaceRo
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
-  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true })
+  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, rootBoundary: realRoot })
   const report = computeSecurityCoverage(targets, outcome.endpoints)
-  const realRoot = await realpath(workspaceRoot)
 
   const summary = `Security coverage: ${report.coveragePct}% (${report.satisfiedChecks}/${report.applicableChecks} applicable checks, ${report.gaps.length} gap(s)${baseRef ? `, diff vs ${baseRef}: ${targets.length}/${totalOperations} operations` : ''}).`
   return formatToolResult(summary, {
@@ -436,7 +472,7 @@ export async function handleRpcMessage(
       if (params.name === 'testpulse_analyze') {
         result = await withTimeout(handleAnalyze(toolArgs, opts.workspaceRoot), opts.toolTimeoutMs, 'testpulse_analyze')
       } else if (params.name === 'testpulse_security_coverage') {
-        result = await withTimeout(handleSecurityCoverage(toolArgs, opts.workspaceRoot), opts.toolTimeoutMs, 'testpulse_security_coverage')
+        result = await withTimeout(handleSecurityCoverage(toolArgs, opts.workspaceRoot, opts.toolTimeoutMs), opts.toolTimeoutMs, 'testpulse_security_coverage')
       } else if (params.name === 'testpulse_list_rules') {
         result = handleListRules(toolArgs)
       } else {
@@ -471,11 +507,16 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
   const output = opts.stdout ?? process.stdout
   const errOut = opts.stderr ?? process.stderr
 
-  // Guard stdout against any accidental console.log calls from internal analyzers or parsers.
+  // Guard stdout against any accidental console.{log,info,debug} calls from internal analyzers or parsers.
   const origLog = console.log
-  console.log = (...args: unknown[]) => {
+  const origInfo = console.info
+  const origDebug = console.debug
+  const redirectToErr = (...args: unknown[]) => {
     errOut.write(args.map(String).join(' ') + '\n')
   }
+  console.log = redirectToErr
+  console.info = redirectToErr
+  console.debug = redirectToErr
 
   const send = (res: JsonRpcResponse) => {
     if (!output.destroyed && output.writable) {
@@ -484,26 +525,45 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
   }
 
   let buffer = ''
+  let bufferBytes = 0
+  let discardUntilNewline = false
+  let pendingCount = 0
+  let paused = false
+  let ended = false
+  let finished = false
   let pending = Promise.resolve()
 
-  const processLine = (line: string) => {
+  const enqueueLine = (line: string) => {
+    if (!line.trim()) return
+    pendingCount++
+    if (pendingCount >= MAX_PENDING_REQUESTS && !paused) {
+      paused = true
+      input.pause()
+    }
     pending = pending.then(async () => {
-      if (!line.trim()) return
-      let parsed: JsonRpcRequest
+      let parsed: JsonRpcRequest | undefined
       try {
-        parsed = JSON.parse(line) as JsonRpcRequest
-      } catch {
-        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
-        return
-      }
-      try {
-        const res = await handleRpcMessage(parsed, { workspaceRoot, toolTimeoutMs })
-        if (res) send(res)
-      } catch (err) {
-        const message = redactSecrets(err instanceof Error ? err.message : String(err))
-        errOut.write(`testpulse mcp error: ${message}\n`)
-        if (parsed.id !== undefined) {
-          send({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Internal error' } })
+        try {
+          parsed = JSON.parse(line) as JsonRpcRequest
+        } catch {
+          send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+          return
+        }
+        try {
+          const res = await handleRpcMessage(parsed, { workspaceRoot, toolTimeoutMs })
+          if (res) send(res)
+        } catch (err) {
+          const message = redactSecrets(err instanceof Error ? err.message : String(err))
+          errOut.write(`testpulse mcp error: ${message}\n`)
+          if (parsed && typeof parsed === 'object' && parsed.id !== undefined) {
+            send({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Internal error' } })
+          }
+        }
+      } finally {
+        pendingCount--
+        if (paused && pendingCount < MAX_PENDING_REQUESTS && !ended) {
+          paused = false
+          input.resume()
         }
       }
     })
@@ -511,29 +571,63 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
 
   await new Promise<void>(resolve => {
     const finish = () => {
+      if (finished) return
+      finished = true
+      ended = true
       pending.finally(() => {
         console.log = origLog
+        console.info = origInfo
+        console.debug = origDebug
         resolve()
       })
     }
 
     input.setEncoding('utf-8')
     input.on('data', (chunk: string) => {
-      buffer += chunk
-      if (Buffer.byteLength(buffer, 'utf-8') > MAX_LINE_BYTES && !buffer.includes('\n')) {
+      let offset = 0
+      while (offset < chunk.length) {
+        const nl = chunk.indexOf('\n', offset)
+        if (discardUntilNewline) {
+          if (nl === -1) return
+          discardUntilNewline = false
+          offset = nl + 1
+          continue
+        }
+
+        if (nl === -1) {
+          const piece = chunk.slice(offset)
+          bufferBytes += Buffer.byteLength(piece, 'utf-8')
+          if (bufferBytes > MAX_LINE_BYTES) {
+            buffer = ''
+            bufferBytes = 0
+            discardUntilNewline = true
+            send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `Request exceeded ${MAX_LINE_BYTES} byte limit` } })
+          } else {
+            buffer += piece
+          }
+          return
+        }
+
+        const piece = chunk.slice(offset, nl)
+        offset = nl + 1
+        const lineBytes = bufferBytes + Buffer.byteLength(piece, 'utf-8')
+        if (lineBytes > MAX_LINE_BYTES) {
+          buffer = ''
+          bufferBytes = 0
+          send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `Request exceeded ${MAX_LINE_BYTES} byte limit` } })
+          continue
+        }
+        const line = buffer + piece
         buffer = ''
-        send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: `Request exceeded ${MAX_LINE_BYTES} byte limit` } })
-        return
-      }
-      let nl: number
-      while ((nl = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, nl)
-        buffer = buffer.slice(nl + 1)
-        processLine(line)
+        bufferBytes = 0
+        enqueueLine(line)
       }
     })
     input.on('end', () => {
-      if (buffer.trim()) processLine(buffer)
+      ended = true
+      if (!discardUntilNewline && buffer.trim()) enqueueLine(buffer)
+      buffer = ''
+      bufferBytes = 0
       finish()
     })
     input.on('error', finish)

@@ -1,8 +1,9 @@
 import { RULE_REGISTRY } from '../rule-registry.js'
-import { readFile, stat } from 'fs/promises'
+import { lstat, readFile, realpath, stat } from 'fs/promises'
 import path from 'path'
 import type { IssueSeverity } from '../types.js'
 import { compileGlob, type GlobMatcher } from './glob.js'
+import { isInsideBoundary, resolveRealIfInside } from './walk.js'
 
 export interface RuleConfig {
   off?: boolean
@@ -49,26 +50,93 @@ async function readJson<T>(filePath: string): Promise<T | null> {
   }
 }
 
-async function findConfigDir(startDir: string): Promise<string | null> {
-  let dir = startDir
+function emptyResolvedConfig(): ResolvedConfig {
+  return {
+    configDir: null,
+    config: null,
+    ignores: null,
+    ignoreSet: new Set<string>(),
+    fileGlobs: [],
+    baselinePath: null
+  }
+}
+
+async function isSafeConfigDir(dirPath: string, realBoundary: string | null): Promise<boolean> {
+  if (realBoundary === null) return true
+  try {
+    const st = await lstat(dirPath)
+    if (st.isSymbolicLink() || !st.isDirectory()) return false
+    return (await resolveRealIfInside(dirPath, realBoundary)) !== null
+  } catch {
+    return false
+  }
+}
+
+async function isSafeConfigFile(filePath: string, realBoundary: string | null): Promise<boolean> {
+  try {
+    if (realBoundary !== null) {
+      const st = await lstat(filePath)
+      if (st.isSymbolicLink() || !st.isFile()) return false
+      return (await resolveRealIfInside(filePath, realBoundary)) !== null
+    }
+    return (await stat(filePath)).isFile()
+  } catch {
+    return false
+  }
+}
+
+async function findConfigDir(startDir: string, realBoundary: string | null): Promise<string | null> {
+  let dir: string
+  if (realBoundary !== null) {
+    try {
+      dir = await realpath(startDir)
+    } catch {
+      return null
+    }
+    if (!isInsideBoundary(dir, realBoundary)) return null
+  } else {
+    dir = path.resolve(startDir)
+  }
+
   while (true) {
     const candidate = path.join(dir, '.testpulse')
     // only a directory that configures something counts; a bare one (say, an old cache) must not hide the project's
-    for (const name of ['config.json', 'ignores.json', 'baseline.json']) {
-      try {
-        if ((await stat(path.join(candidate, name))).isFile()) return candidate
-      } catch { /* continue looking */ }
+    if (await isSafeConfigDir(candidate, realBoundary)) {
+      for (const name of ['config.json', 'ignores.json', 'baseline.json']) {
+        if (await isSafeConfigFile(path.join(candidate, name), realBoundary)) return candidate
+      }
     }
+    if (realBoundary !== null && dir === realBoundary) return null
     const parent = path.dirname(dir)
     if (parent === dir) return null
+    if (realBoundary !== null && !isInsideBoundary(parent, realBoundary)) return null
     dir = parent
   }
 }
 
-export async function loadConfig(projectRoot: string): Promise<ResolvedConfig> {
-  const configDir = await findConfigDir(projectRoot)
-  const config = configDir ? await readJson<TestpulseConfig>(path.join(configDir, 'config.json')) : null
-  const ignores = configDir ? await readJson<IgnoreFile>(path.join(configDir, 'ignores.json')) : null
+export async function loadConfig(projectRoot: string, opts?: { stopAt?: string }): Promise<ResolvedConfig> {
+  let realBoundary: string | null = null
+  if (opts?.stopAt !== undefined) {
+    try {
+      realBoundary = await realpath(opts.stopAt)
+    } catch {
+      return emptyResolvedConfig()
+    }
+  }
+
+  const configDir = await findConfigDir(projectRoot, realBoundary)
+  if (!configDir) return emptyResolvedConfig()
+
+  const configPath = path.join(configDir, 'config.json')
+  const ignoresPath = path.join(configDir, 'ignores.json')
+  const baselineCandidate = path.join(configDir, 'baseline.json')
+
+  const config = (await isSafeConfigFile(configPath, realBoundary))
+    ? await readJson<TestpulseConfig>(configPath)
+    : null
+  const ignores = (await isSafeConfigFile(ignoresPath, realBoundary))
+    ? await readJson<IgnoreFile>(ignoresPath)
+    : null
 
   const ignoreSet = new Set<string>()
   if (ignores?.ignores) {
@@ -76,13 +144,7 @@ export async function loadConfig(projectRoot: string): Promise<ResolvedConfig> {
   }
 
   const fileGlobs = (config?.ignoreFiles ?? []).map(compileGlob)
-  let baselinePath: string | null = null
-  if (configDir) {
-    const candidate = path.join(configDir, 'baseline.json')
-    try {
-      if ((await stat(candidate)).isFile()) baselinePath = candidate
-    } catch { /* no baseline file */ }
-  }
+  const baselinePath = (await isSafeConfigFile(baselineCandidate, realBoundary)) ? baselineCandidate : null
 
   return { configDir, config, ignores, ignoreSet, fileGlobs, baselinePath }
 }

@@ -1,4 +1,9 @@
+import { assertSafeUploadUrl, readBoundedText } from '../pusher.js'
+import { redactSecrets } from '../utils/redact.js'
+import { oneLine } from '../utils/text.js'
 import { buildSystemPrompt, TOOL } from './prompt.js'
+
+export const MAX_JUDGE_RESPONSE_BYTES = 5 * 1024 * 1024
 
 export type JudgeProvider = 'anthropic' | 'openai'
 
@@ -64,12 +69,32 @@ export function validateEvaluations(raw: unknown): Evaluation[] {
   return valid
 }
 
-/** Resolve the OpenAI-compatible chat completions endpoint from a base URL (supports OpenAI, Gemini, Ollama). */
+/** Resolve the Anthropic messages endpoint from a base URL, avoiding `/v1/v1/messages` duplication. */
+export function resolveAnthropicUrl(baseUrl?: string): string {
+  const u = new URL(baseUrl ?? 'https://api.anthropic.com')
+  const p = u.pathname.replace(/\/+$/, '')
+  if (/\/messages$/i.test(p)) {
+    u.pathname = p
+  } else if (/\/v\d+$/i.test(p)) {
+    u.pathname = `${p}/messages`
+  } else {
+    u.pathname = `${p}/v1/messages`
+  }
+  return u.toString()
+}
+
+/** Resolve the OpenAI-compatible chat completions endpoint from a base URL (supports OpenAI, Azure, Gemini, Ollama). */
 export function resolveOpenAiUrl(baseUrl?: string): string {
-  const clean = (baseUrl ?? 'https://api.openai.com/v1').replace(/\/+$/, '')
-  if (/\/chat\/completions$/i.test(clean)) return clean
-  if (/\/(?:v\d+(?:beta)?(?:\/openai)?|openai)$/i.test(clean)) return `${clean}/chat/completions`
-  return `${clean}/v1/chat/completions`
+  const u = new URL(baseUrl ?? 'https://api.openai.com/v1')
+  const p = u.pathname.replace(/\/+$/, '')
+  if (/\/chat\/completions$/i.test(p)) {
+    u.pathname = p
+  } else if (/\/(?:v\d+(?:beta)?(?:\/openai)?|openai(?:\/deployments\/[^/]+)?)$/i.test(p)) {
+    u.pathname = `${p}/chat/completions`
+  } else {
+    u.pathname = `${p}/v1/chat/completions`
+  }
+  return u.toString()
 }
 
 function parseJsonObjectFromText(text: string): unknown {
@@ -178,9 +203,12 @@ export async function callJudge(userContent: string, opts: JudgeClientOptions): 
   const provider: JudgeProvider = opts.provider ?? 'anthropic'
   const systemPrompt = buildSystemPrompt(opts.boundaryNonce)
 
+  if (opts.baseUrl !== undefined) {
+    assertSafeUploadUrl(opts.baseUrl, Boolean(opts.apiKey))
+  }
   const url = provider === 'openai'
     ? resolveOpenAiUrl(opts.baseUrl)
-    : `${(opts.baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '')}/v1/messages`
+    : resolveAnthropicUrl(opts.baseUrl)
 
   const headers: Record<string, string> = provider === 'openai'
     ? {
@@ -230,15 +258,30 @@ export async function callJudge(userContent: string, opts: JudgeClientOptions): 
         method: 'POST',
         headers,
         body,
+        redirect: 'error',
         signal: controller.signal
       })
-      if (res.status === 429 || res.status >= 500) { lastErr = `HTTP ${res.status}`; continue }
-      if (!res.ok) {
-        // never echo the request (it contains code); the API error body is safe and useful
-        const text = await res.text()
-        throw new Error(`Judge API error ${res.status}: ${text.slice(0, 300)}`)
+      if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {})
+        throw new Error(`Judge API redirect rejected (HTTP ${res.status})`)
       }
-      const data = await res.json() as unknown
+      if (res.status === 429 || res.status >= 500) {
+        await res.body?.cancel().catch(() => {})
+        lastErr = `HTTP ${res.status}`
+        continue
+      }
+      if (!res.ok) {
+        // never echo the request (it contains code); redact and bound the API error body
+        const text = await readBoundedText(res, MAX_JUDGE_RESPONSE_BYTES, 'Judge API response')
+        throw new Error(`Judge API error ${res.status}: ${oneLine(redactSecrets(text)).slice(0, 300)}`)
+      }
+      const rawText = await readBoundedText(res, MAX_JUDGE_RESPONSE_BYTES, 'Judge API response')
+      let data: unknown
+      try {
+        data = JSON.parse(rawText)
+      } catch {
+        throw new Error('Judge returned invalid JSON')
+      }
       if (provider === 'openai') {
         const payload = extractOpenAiPayload(data)
         return validateEvaluations(payload)
@@ -248,7 +291,10 @@ export async function callJudge(userContent: string, opts: JudgeClientOptions): 
       return validateEvaluations(block?.input)
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('Judge')) throw err
-      lastErr = err instanceof Error ? err.message : String(err)
+      if (err instanceof TypeError && /redirect/i.test(String((err as { cause?: unknown }).cause ?? err.message))) {
+        throw new Error('Judge API redirect rejected')
+      }
+      lastErr = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
     } finally {
       clearTimeout(timer)
     }

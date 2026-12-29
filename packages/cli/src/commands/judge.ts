@@ -85,7 +85,14 @@ export async function runJudge(argv: string[]): Promise<void> {
   for (const c of candidates) {
     try {
       const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir, rootDir })
-      if (j) judged.push(j)
+      if (j) {
+        if (j.evaluations.length === 0) {
+          judgeFailures++
+          console.error(`  ✗ ${oneLine(path.relative(dir, c.file))}: judge returned 0 evaluations`)
+        } else {
+          judged.push(j)
+        }
+      }
     } catch (err) {
       judgeFailures++
       console.error(`  ✗ ${oneLine(path.relative(dir, c.file))}: ${oneLine(err instanceof Error ? err.message : String(err))}`)

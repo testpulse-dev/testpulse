@@ -4,10 +4,13 @@ import type { Issue } from '../types.js'
 export const LLM_SIGNAL = /\b(openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex|llm|chatbot|copilot|completions?|embeddings?)\b|system[_ ]prompt/i
 export const TOOL_SIGNAL = /\b(tool_use|tool_calls?|function_call|tools\/call|mcp|agent(ic)?|function[-_ ]calling)\b/i
 
+const MAX_LINE_LENGTH = 4000
 const LLM_OUTPUT_SUBJECT = /(content|text|answer|completion|message|output|reply|response\.?body|result)/i
-const EXACT_LLM_STRING = /expect\(([^)]*)\)\s*\.(toBe|toEqual|toStrictEqual)\(\s*(['"`])((?:(?!\3).){20,})\3/
-const KARATE_EXACT = /\bmatch\s+(\S*(content|text|answer|completion|message|output|reply)\S*)\s*==\s*(['"])((?:(?!\3).){20,})\3/i
-const WEAK_SCORE = /expect\(([^)]*(score|accuracy|similarity|f1|rouge|bleu)[^)]*)\)\s*\.(toBeGreaterThan\(\s*0\s*\)|toBeDefined\(\s*\)|toBeTruthy\(\s*\)|toBeLessThanOrEqual\(\s*1\s*\))/i
+const KARATE_SUBJECT = /(content|text|answer|completion|message|output|reply)/i
+const SCORE_SUBJECT = /(score|accuracy|similarity|f1|rouge|bleu)/i
+const EXACT_LLM_STRING = /expect\(([^)]{1,200})\)\s{0,20}\.(toBe|toEqual|toStrictEqual)\(\s{0,20}(['"`])((?:(?!\3).){20,})\3/g
+const KARATE_EXACT = /\bmatch\s{1,20}(\S{1,200})\s{0,20}==\s{0,20}(['"])((?:(?!\2).){20,})\2/gi
+const WEAK_SCORE = /expect\(([^)]{1,200})\)\s{0,20}\.(toBeGreaterThan\(\s{0,10}0\s{0,10}\)|toBeDefined\(\s{0,10}\)|toBeTruthy\(\s{0,10}\)|toBeLessThanOrEqual\(\s{0,10}1\s{0,10}\))/gi
 
 export function scanAiApp(source: string): Issue[] {
   if (!LLM_SIGNAL.test(source)) return []
@@ -15,9 +18,17 @@ export function scanAiApp(source: string): Issue[] {
   const lines = source.split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    const exact = EXACT_LLM_STRING.exec(line)
-    const karate = KARATE_EXACT.exec(line)
-    if ((exact && LLM_OUTPUT_SUBJECT.test(exact[1])) || karate) {
+    if (line.length > MAX_LINE_LENGTH) continue
+    let exactMatched = false
+    for (const m of line.matchAll(EXACT_LLM_STRING)) {
+      if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
+    }
+    if (!exactMatched) {
+      for (const m of line.matchAll(KARATE_EXACT)) {
+        if (KARATE_SUBJECT.test(m[1])) { exactMatched = true; break }
+      }
+    }
+    if (exactMatched) {
       issues.push({
         rule: 'nondeterministic-exact-match',
         severity: 'warning',
@@ -27,7 +38,11 @@ export function scanAiApp(source: string): Issue[] {
         suggestion: 'Assert structure/properties (JSON schema, required facts, regex, semantic similarity) or pin temperature=0 and mock the model'
       })
     }
-    if (WEAK_SCORE.test(line)) {
+    let weakMatched = false
+    for (const m of line.matchAll(WEAK_SCORE)) {
+      if (SCORE_SUBJECT.test(m[1])) { weakMatched = true; break }
+    }
+    if (weakMatched) {
       issues.push({
         rule: 'eval-without-baseline',
         severity: 'warning',

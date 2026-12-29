@@ -1,7 +1,9 @@
-import { lstat, readFile, readdir } from 'fs/promises'
+import { lstat, readFile } from 'fs/promises'
 import path from 'path'
 import { XMLParser } from 'fast-xml-parser'
 import { compileGlob, globSearchRoot, toPosixPath } from './utils/glob.js'
+import { redactSecrets } from './utils/redact.js'
+import { resolveRealIfInside, walkFiles } from './utils/walk.js'
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 const SKIP_DIRS = new Set(['.git', 'node_modules'])
@@ -44,49 +46,37 @@ const parser = new XMLParser({
   trimValues: true
 })
 
-async function* walk(dir: string): AsyncGenerator<string> {
-  let entries: string[]
-  try { entries = await readdir(dir) } catch { return }
-  for (const entry of entries) {
-    if (SKIP_DIRS.has(entry)) continue
-    const full = path.join(dir, entry)
-    let s
-    try { s = await lstat(full) } catch { continue }
-    if (s.isSymbolicLink()) continue
-    if (s.isDirectory()) {
-      yield* walk(full)
-    } else if (s.isFile() && s.size <= MAX_FILE_BYTES) {
-      yield full
-    }
-  }
-}
-
 export async function findJunitFiles(rootDir: string, pattern: string): Promise<string[]> {
-  const absolutePattern = path.isAbsolute(pattern) ? pattern : path.join(rootDir, pattern)
+  const absolutePattern = path.resolve(rootDir, pattern)
   const isGlob = pattern.includes('*') || pattern.includes('?')
   if (!isGlob) {
     try {
       const s = await lstat(absolutePattern)
       if (s.isSymbolicLink()) return []
+      if ((await resolveRealIfInside(absolutePattern, rootDir)) === null) return []
       if (s.isFile()) return s.size <= MAX_FILE_BYTES ? [absolutePattern] : []
       if (s.isDirectory()) {
-        const files: string[] = []
-        for await (const f of walk(absolutePattern)) {
-          if (f.endsWith('.xml')) files.push(f)
-        }
-        return files
+        const walked = await walkFiles(absolutePattern, {
+          skipDirs: SKIP_DIRS,
+          maxBytes: MAX_FILE_BYTES,
+          rootBoundary: rootDir,
+          extensions: ['.xml']
+        })
+        return walked.map(w => w.absolutePath)
       }
     } catch {
       return []
     }
   }
   const searchRoot = globSearchRoot(absolutePattern)
+  if ((await resolveRealIfInside(searchRoot, rootDir)) === null) return []
   const match = compileGlob(toPosixPath(absolutePattern))
-  const files: string[] = []
-  for await (const f of walk(searchRoot)) {
-    if (match(toPosixPath(f))) files.push(f)
-  }
-  return files
+  const walked = await walkFiles(searchRoot, {
+    skipDirs: SKIP_DIRS,
+    maxBytes: MAX_FILE_BYTES,
+    rootBoundary: rootDir
+  })
+  return walked.filter(w => match(toPosixPath(w.absolutePath))).map(w => w.absolutePath)
 }
 
 function asArray<T>(v: T | T[] | undefined): T[] {
@@ -97,11 +87,11 @@ function asArray<T>(v: T | T[] | undefined): T[] {
 function failureBlock(tc: RawTestCase): { message: string | null; detail: string | null } {
   const raw = tc.failure ?? tc.error
   if (!raw) return { message: null, detail: null }
-  if (typeof raw === 'string') return { message: null, detail: raw.slice(0, 2000) }
+  if (typeof raw === 'string') return { message: null, detail: redactSecrets(raw).slice(0, 2000) }
   const first = Array.isArray(raw) ? raw[0] : raw
   return {
-    message: first['@_message'] ?? null,
-    detail: first['#text'] ? first['#text'].slice(0, 2000) : null
+    message: first['@_message'] !== undefined ? redactSecrets(String(first['@_message'])) : null,
+    detail: first['#text'] ? redactSecrets(String(first['#text'])).slice(0, 2000) : null
   }
 }
 

@@ -1,4 +1,4 @@
-import { readdir, readFile, stat } from 'fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { parsePlaywrightDetailed } from './parsers/playwright.js'
@@ -20,6 +20,7 @@ import { fingerprintFor } from './utils/fingerprint.js'
 import { parseInlineDirectives, checkInlineSuppression } from './utils/inline-ignore.js'
 import { redactSecrets } from './utils/redact.js'
 import { oneLine } from './utils/text.js'
+import { DEFAULT_SKIPPED_DIRS, isInsideBoundary, resolveRealIfInside, walkFiles } from './utils/walk.js'
 import {
   loadConfig,
   isFileIgnored,
@@ -34,9 +35,8 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_TS_INDEX_FILES = 2000
 
 /** Installed dependencies, version control and build or report output: not the project's own tests. */
-const SKIPPED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'target', 'playwright-report', 'test-results'])
-const inSkippedDir = (relPath: string) => relPath.split(/[\\/]/).slice(0, -1).some(part => SKIPPED_DIRS.has(part))
-const hasSkippedSegment = (absPath: string) => absPath.split(/[\\/]/).some(part => SKIPPED_DIRS.has(part))
+const inSkippedDir = (relPath: string) => relPath.split(/[\\/]/).slice(0, -1).some(part => DEFAULT_SKIPPED_DIRS.has(part))
+const hasSkippedSegment = (absPath: string) => absPath.split(/[\\/]/).some(part => DEFAULT_SKIPPED_DIRS.has(part))
 
 type Framework =
   | 'playwright'
@@ -55,6 +55,8 @@ export interface AnalyzeOptions {
   skipInlineIgnores?: boolean
   /** Optional explicit list of file paths (absolute) to restrict analysis to. */
   onlyFiles?: string[]
+  /** Optional workspace boundary; symlinks, imports, and config traversal will not escape it. */
+  rootBoundary?: string
 }
 
 export interface AnalyzeOutcome {
@@ -77,50 +79,73 @@ function looksLikeJsOrTs(file: string): boolean {
   return /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(file)
 }
 
-async function pickFramework(file: string, absolutePath: string, config?: TestpulseConfig | null): Promise<Framework> {
-  if (/\.cy\.[cm]?[jt]sx?$/i.test(file)) return 'cypress'
-  if (file.endsWith('.feature')) return 'karate'
-  if (file.endsWith('.java')) {
-    try {
-      const source = await readFile(absolutePath, 'utf-8')
-      if (looksLikeCucumberJavaStepFile(absolutePath, source)) return 'cucumber-java'
-      if (looksLikeSeleniumJava(source) || (/@(?:org\.testng\.annotations\.)?Test\b/.test(source) && /\b\w{0,80}Page\w{0,80}\s{0,20}\./.test(source))) return 'selenium-java'
-      if (looksLikeRestAssured(source)) return 'rest-assured'
-    } catch { /* ignore */ }
+function looksLikeOversizedTestFile(file: string): boolean {
+  return (
+    /\.cy\.[cm]?[jt]sx?$/i.test(file) ||
+    file.endsWith('.feature') ||
+    TEST_FILENAME_RE.test(file) ||
+    /(?:Test|Tests|IT|Steps?|StepDefs?)\.java$/i.test(file)
+  )
+}
+
+async function readFileWithinLimit(absolutePath: string, size: number): Promise<string | null> {
+  if (size > MAX_FILE_BYTES) return null
+  try {
+    return await readFile(absolutePath, 'utf-8')
+  } catch {
     return null
   }
+}
+
+async function pickFramework(
+  file: string,
+  absolutePath: string,
+  size: number,
+  config?: TestpulseConfig | null
+): Promise<{ framework: Framework | 'oversized'; source?: string }> {
+  if (size > MAX_FILE_BYTES) {
+    return { framework: looksLikeOversizedTestFile(file) ? 'oversized' : null }
+  }
+  if (/\.cy\.[cm]?[jt]sx?$/i.test(file)) return { framework: 'cypress' }
+  if (file.endsWith('.feature')) return { framework: 'karate' }
+  if (file.endsWith('.java')) {
+    const source = await readFileWithinLimit(absolutePath, size)
+    if (source === null) return { framework: null }
+    if (looksLikeCucumberJavaStepFile(absolutePath, source)) return { framework: 'cucumber-java', source }
+    if (looksLikeSeleniumJava(source) || (/@(?:org\.testng\.annotations\.)?Test\b/.test(source) && /\b\w{0,80}Page\w{0,80}\s{0,20}\./.test(source))) return { framework: 'selenium-java', source }
+    if (looksLikeRestAssured(source)) return { framework: 'rest-assured', source }
+    return { framework: null }
+  }
   if (looksLikeJsOrTs(file)) {
-    if (/\.d\.[cm]?ts$/i.test(file)) return null
-    let source: string
-    try {
-      source = await readFile(absolutePath, 'utf-8')
-    } catch {
-      return (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) ? 'playwright' : null
+    if (/\.d\.[cm]?ts$/i.test(file)) return { framework: null }
+    const source = await readFileWithinLimit(absolutePath, size)
+    if (source === null) {
+      return { framework: (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) ? 'playwright' : null }
     }
-    if (looksLikeCucumberStepFile(absolutePath, source)) return 'cucumber-ts'
+    if (looksLikeCucumberStepFile(absolutePath, source)) return { framework: 'cucumber-ts', source }
 
     const isTestFile = TEST_FILENAME_RE.test(file)
     const importsPlaywright = PLAYWRIGHT_IMPORT_RE.test(source)
     if (importsPlaywright && (isTestFile || /\b(?:test|it)\s*(?:\.\s*(?:only|skip|fixme|fail|slow|describe))?\s*\(/.test(source))) {
-      return 'playwright'
+      return { framework: 'playwright', source }
     }
     if (looksLikeCypress(file, source) && (isTestFile || /\b(?:it|test|describe|context|specify)\s*\(/.test(source))) {
-      return 'cypress'
+      return { framework: 'cypress', source }
     }
     if (isTestFile) {
       const importsSupertest = SUPERTEST_IMPORT_RE.test(source)
       const importsVitestOrJest = VITEST_OR_JEST_IMPORT_RE.test(source)
-      if (importsSupertest) return 'vitest-api'
+      if (importsSupertest) return { framework: 'vitest-api', source }
       if (importsVitestOrJest) {
-        if (hasHttpApiCall(source)) return 'vitest-api'
-        return config?.scanUnitTests === true ? 'vitest-unit' : null
+        if (hasHttpApiCall(source)) return { framework: 'vitest-api', source }
+        return { framework: config?.scanUnitTests === true ? 'vitest-unit' : null, ...(config?.scanUnitTests === true ? { source } : {}) }
       }
-      if (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) return 'playwright'
-      if (config?.scanUnitTests === true && /\b(?:describe|it|test)\s*\(/.test(source)) return 'vitest-unit'
+      if (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) return { framework: 'playwright', source }
+      if (config?.scanUnitTests === true && /\b(?:describe|it|test)\s*\(/.test(source)) return { framework: 'vitest-unit', source }
     }
-    return null
+    return { framework: null }
   }
-  return null
+  return { framework: null }
 }
 
 function candidateTargetsForSpecifier(fromFile: string, specifier: string): string[] {
@@ -147,7 +172,20 @@ function candidateTargetsForSpecifier(fromFile: string, specifier: string): stri
   ]
 }
 
-async function resolveRelativeTsImports(seedFiles: string[], initialFiles: string[], maxFiles = MAX_TS_INDEX_FILES): Promise<string[]> {
+async function resolveRelativeTsImports(
+  seedFiles: string[],
+  initialFiles: string[],
+  boundaryDir: string,
+  fileCache: Map<string, string>,
+  maxFiles = MAX_TS_INDEX_FILES
+): Promise<string[]> {
+  let boundaryReal: string
+  try {
+    boundaryReal = await realpath(boundaryDir)
+  } catch {
+    return []
+  }
+
   const collected = new Set<string>(initialFiles.map(f => path.resolve(f)))
   const queue = seedFiles.map(f => path.resolve(f))
   const visited = new Set<string>()
@@ -157,14 +195,19 @@ async function resolveRelativeTsImports(seedFiles: string[], initialFiles: strin
     if (visited.has(cur)) continue
     visited.add(cur)
 
-    let source: string
-    try {
-      const st = await stat(cur)
-      if (!st.isFile() || st.size > MAX_FILE_BYTES) continue
-      source = await readFile(cur, 'utf-8')
-    } catch {
-      continue
+    let source: string | null = fileCache.get(cur) ?? null
+    if (source === null) {
+      try {
+        const st = await lstat(cur)
+        if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) continue
+        const curReal = await realpath(cur)
+        if (!isInsideBoundary(curReal, boundaryReal)) continue
+        source = await readFileWithinLimit(cur, st.size)
+      } catch {
+        continue
+      }
     }
+    if (source === null) continue
 
     RELATIVE_IMPORT_RE.lastIndex = 0
     let match: RegExpExecArray | null
@@ -175,14 +218,15 @@ async function resolveRelativeTsImports(seedFiles: string[], initialFiles: strin
       for (const candidate of candidateTargetsForSpecifier(cur, spec)) {
         if (/\.d\.[cm]?ts$/i.test(candidate) || hasSkippedSegment(candidate)) continue
         try {
-          const st = await stat(candidate)
-          if (st.isFile() && st.size <= MAX_FILE_BYTES) {
-            if (!collected.has(candidate)) {
-              collected.add(candidate)
-              queue.push(candidate)
-            }
-            break
+          const st = await lstat(candidate)
+          if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) continue
+          const candReal = await realpath(candidate)
+          if (!isInsideBoundary(candReal, boundaryReal)) continue
+          if (!collected.has(candidate)) {
+            collected.add(candidate)
+            queue.push(candidate)
           }
+          break
         } catch { /* try next extension */ }
       }
     }
@@ -297,6 +341,7 @@ function enrichAndFilter(
       // several rules quote the offending line, so every message is redacted here, whichever rule wrote it
       message: oneLine(redactSecrets(issue.message)),
       ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
+      ...(issue.scenarioName ? { scenarioName: oneLine(redactSecrets(issue.scenarioName)) } : {}),
       fingerprint: fp,
       severity: applySeverityOverride(issue.rule, issue.severity, resolved.config)
     }
@@ -324,20 +369,45 @@ function enrichAndFilter(
 }
 
 export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): Promise<AnalyzeOutcome> {
-  const targetStat = await stat(dir)
+  const targetStat = opts.rootBoundary ? await lstat(dir) : await stat(dir)
+  if (opts.rootBoundary && (targetStat.isSymbolicLink() || (await resolveRealIfInside(dir, opts.rootBoundary)) === null)) {
+    return {
+      results: [],
+      suppressed: 0,
+      inlineSuppressed: 0,
+      inlineSuppressedMissingReason: 0,
+      staleIgnoreFingerprints: [],
+      endpoints: [],
+      config: {
+        configDir: null,
+        config: null,
+        ignores: null,
+        ignoreSet: new Set<string>(),
+        fileGlobs: [],
+        baselinePath: null
+      }
+    }
+  }
+
   const isSingleFile = targetStat.isFile()
   const baseDir = isSingleFile ? path.dirname(dir) : dir
-  const resolved = await loadConfig(baseDir)
+  const resolved = await loadConfig(baseDir, { stopAt: opts.rootBoundary })
+  const boundaryDir = opts.rootBoundary ?? path.resolve(baseDir)
 
-  const candidates: { framework: Framework; absolutePath: string; relPath: string }[] = []
+  const candidates: { framework: Framework; absolutePath: string; relPath: string; size: number }[] = []
+  const oversizedResults: AnalysisResult[] = []
+  const fileCache = new Map<string, string>()
   let allJavaFiles: string[] = []
   const allTsJsFiles: string[] = []
 
   if (isSingleFile) {
     const fileName = path.basename(dir)
-    const framework = await pickFramework(fileName, dir, resolved.config)
-    if (framework) {
-      candidates.push({ framework, absolutePath: dir, relPath: fileName })
+    const { framework, source } = await pickFramework(fileName, dir, targetStat.size, resolved.config)
+    if (framework === 'oversized') {
+      oversizedResults.push({ file: dir, issues: [], parseError: 'skipped: larger than 2 MB' })
+    } else if (framework) {
+      if (source !== undefined) fileCache.set(dir, source)
+      candidates.push({ framework, absolutePath: dir, relPath: fileName, size: targetStat.size })
       if (framework === 'selenium-java' || framework === 'cucumber-java' || framework === 'rest-assured') allJavaFiles = [dir]
       if (looksLikeJsOrTs(fileName) && !/\.d\.[cm]?ts$/i.test(fileName)) allTsJsFiles.push(dir)
     }
@@ -345,26 +415,43 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
     for (const absFile of opts.onlyFiles) {
       const rel = path.relative(baseDir, absFile)
       if (inSkippedDir(rel)) continue
-      const framework = await pickFramework(rel, absFile, resolved.config)
-      if (!framework) continue
+      let st
+      try {
+        st = await lstat(absFile)
+      } catch {
+        continue
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue
+      if (opts.rootBoundary && (await resolveRealIfInside(absFile, opts.rootBoundary)) === null) continue
       const relPath = rel.replace(/\\/g, '/')
       if (isFileIgnored(relPath, resolved.fileGlobs)) continue
-      candidates.push({ framework, absolutePath: absFile, relPath })
+      const { framework, source } = await pickFramework(rel, absFile, st.size, resolved.config)
+      if (framework === 'oversized') {
+        oversizedResults.push({ file: absFile, issues: [], parseError: 'skipped: larger than 2 MB' })
+        continue
+      }
+      if (!framework) continue
+      if (source !== undefined) fileCache.set(absFile, source)
+      candidates.push({ framework, absolutePath: absFile, relPath, size: st.size })
       if (absFile.endsWith('.java')) allJavaFiles.push(absFile)
       if (looksLikeJsOrTs(rel) && !/\.d\.[cm]?ts$/i.test(rel)) allTsJsFiles.push(absFile)
     }
   } else {
-    const entries = (await readdir(baseDir, { recursive: true })).filter(e => !inSkippedDir(String(e)))
-    for (const rel of entries) {
-      if (typeof rel !== 'string') continue
-      const absolutePath = path.join(baseDir, rel)
-      if (rel.endsWith('.java')) allJavaFiles.push(absolutePath)
-      if (looksLikeJsOrTs(rel) && !/\.d\.[cm]?ts$/i.test(rel)) allTsJsFiles.push(absolutePath)
-      const framework = await pickFramework(rel, absolutePath, resolved.config)
-      if (!framework) continue
-      const relPath = path.relative(baseDir, absolutePath).replace(/\\/g, '/')
+    const walked = await walkFiles(baseDir, { rootBoundary: opts.rootBoundary })
+    for (const { absolutePath, relPath, size } of walked) {
+      if (size <= MAX_FILE_BYTES) {
+        if (relPath.endsWith('.java')) allJavaFiles.push(absolutePath)
+        if (looksLikeJsOrTs(relPath) && !/\.d\.[cm]?ts$/i.test(relPath)) allTsJsFiles.push(absolutePath)
+      }
       if (isFileIgnored(relPath, resolved.fileGlobs)) continue
-      candidates.push({ framework, absolutePath, relPath })
+      const { framework, source } = await pickFramework(relPath, absolutePath, size, resolved.config)
+      if (framework === 'oversized') {
+        oversizedResults.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' })
+        continue
+      }
+      if (!framework) continue
+      if (source !== undefined) fileCache.set(absolutePath, source)
+      candidates.push({ framework, absolutePath, relPath, size })
     }
   }
 
@@ -396,9 +483,9 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
           }
         } catch { /* ignore */ }
       }
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, seedExtra)
+      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, seedExtra, boundaryDir, fileCache)
     } else {
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, allTsJsFiles)
+      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, allTsJsFiles, boundaryDir, fileCache)
     }
     tsIndex = await buildTsProjectIndex(tsIndexFiles, { maxFiles: MAX_TS_INDEX_FILES })
   }
@@ -407,14 +494,15 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
   let totalSuppressed = 0
   let totalInlineSuppressed = 0
   let totalInlineMissingReason = 0
-  const results: AnalysisResult[] = []
+  const results: AnalysisResult[] = [...oversizedResults]
   const parserEndpoints: EndpointCoverage[] = []
 
-  for (const { framework, absolutePath } of candidates) {
+  for (const { framework, absolutePath, size } of candidates) {
     try {
       // Hostile or generated files (this also runs on cloned third-party repos): skip anything implausibly large.
-      if ((await stat(absolutePath)).size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
-      const source = await readFile(absolutePath, 'utf-8')
+      if (size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
+      const source = fileCache.get(absolutePath) ?? await readFile(absolutePath, 'utf-8')
+      fileCache.set(absolutePath, source)
       let parsed: Issue[] = []
       let testCount = 0
       let parseError: string | undefined
@@ -425,7 +513,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         if (out.endpoints.length > 0) parserEndpoints.push(...out.endpoints)
       } catch (err) {
         // the line-based checks below still apply to a file the parser rejects
-        parseError = oneLine(err instanceof Error ? err.message : String(err))
+        parseError = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
       }
       const credentialLines = new Set(
         parsed.filter(i => i.rule === 'karate-hardcoded-auth-token').map(i => i.line)
@@ -453,7 +541,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       totalInlineMissingReason += inlineMissingReasonCount
       results.push({ file: absolutePath, issues: kept, tests: testCount, ...(parseError ? { parseError } : {}) })
     } catch (err) {
-      results.push({ file: absolutePath, issues: [], parseError: oneLine(err instanceof Error ? err.message : String(err)) })
+      results.push({ file: absolutePath, issues: [], parseError: oneLine(redactSecrets(err instanceof Error ? err.message : String(err))) })
     }
   }
 

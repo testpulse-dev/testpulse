@@ -2,8 +2,15 @@ import path from 'path'
 import { scanCodebase, summarizeForPrompt } from '../codebase.js'
 import { findDocFiles, parseDocFile } from '../docs.js'
 import { parseOpenApiFile } from '../openapi.js'
-import { assertSafeUploadUrl, HTTP_TIMEOUT_MS } from '../pusher.js'
+import { assertSafeUploadUrl, HTTP_TIMEOUT_MS, MAX_RESPONSE_BYTES, readBoundedText } from '../pusher.js'
+import { redactSecrets } from '../utils/redact.js'
+import { oneLine } from '../utils/text.js'
 import { parseStrictArgs } from './shared.js'
+
+async function readErrorSnippet(res: Response, label: string): Promise<string> {
+  const body = await readBoundedText(res, MAX_RESPONSE_BYTES, label)
+  return oneLine(redactSecrets(body)).slice(0, 500)
+}
 
 const OPENAPI_USAGE = 'Usage: testpulse ingest-openapi <file> --push <api-url> --project <slug> [--token <token>]'
 const DOCS_USAGE = 'Usage: testpulse ingest-docs <path-or-glob> --push <api-url> --project <slug> [--token <token>]'
@@ -43,15 +50,24 @@ export async function runIngestOpenApi(argv: string[]): Promise<void> {
       ...(tok ? { authorization: `Bearer ${tok}` } : {})
     },
     body: JSON.stringify({ source: path.basename(file), targets }),
+    redirect: 'error',
     signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
   })
   if (!res.ok) {
-    const body = await res.text()
-    console.error(`Upload failed: ${res.status} ${res.statusText} — ${body}`)
+    const body = await readErrorSnippet(res, 'Upload response')
+    console.error(`Upload failed: ${res.status} ${oneLine(res.statusText)} — ${body}`)
     process.exit(2)
   }
-  const data = await res.json() as { inserted: number; total: number }
-  console.log(`Uploaded ${data.inserted} new targets (total now: ${data.total}) to ${endpoint}`)
+  const raw = await readBoundedText(res, MAX_RESPONSE_BYTES, 'Upload response')
+  let data: { inserted?: unknown; total?: unknown }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { inserted?: unknown; total?: unknown } : {}
+  } catch {
+    console.error('Upload failed: invalid JSON response from server')
+    process.exit(2)
+  }
+  console.log(`Uploaded ${String(data.inserted)} new targets (total now: ${String(data.total)}) to ${oneLine(redactSecrets(endpoint))}`)
 }
 
 export async function runIngestDocs(argv: string[]): Promise<void> {
@@ -101,13 +117,15 @@ export async function runIngestDocs(argv: string[]): Promise<void> {
         charCount: parsed.charCount,
         source: 'cli-ingest'
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
     })
     if (!res.ok) {
-      const body = await res.text()
+      const body = await readErrorSnippet(res, 'Upload response')
       console.error(`  ✗ upload failed: ${res.status} — ${body}`)
       continue
     }
+    await res.body?.cancel().catch(() => {})
     uploaded++
   }
   console.log(`\nUploaded ${uploaded}/${files.length} document(s)`)
@@ -163,15 +181,24 @@ export async function runScanCodebase(argv: string[]): Promise<void> {
       method: 'POST',
       headers,
       body: JSON.stringify({ codebaseSummary: summary, fileCount: files.length }),
+      redirect: 'error',
       signal: AbortSignal.timeout(120_000)
     })
     if (!res.ok) {
-      const body = await res.text()
+      const body = await readErrorSnippet(res, 'Extraction response')
       console.error(`Extraction failed: ${res.status} — ${body}`)
       process.exit(2)
     }
-    const data = await res.json() as { endpointsFound: number; docsStored: number }
-    console.log(`Extracted ${data.endpointsFound} endpoints, stored ${data.docsStored} doc chunks`)
+    const raw = await readBoundedText(res, MAX_RESPONSE_BYTES, 'Extraction response')
+    let data: { endpointsFound?: unknown; docsStored?: unknown }
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as { endpointsFound?: unknown; docsStored?: unknown } : {}
+    } catch {
+      console.error('Extraction failed: invalid JSON response from server')
+      process.exit(2)
+    }
+    console.log(`Extracted ${String(data.endpointsFound)} endpoints, stored ${String(data.docsStored)} doc chunks`)
   } else {
     console.log('Storing as project docs (raw mode)…')
     let uploaded = 0
@@ -191,13 +218,15 @@ export async function runScanCodebase(argv: string[]): Promise<void> {
           charCount: f.content.length,
           source: 'codebase-scan'
         }),
+        redirect: 'error',
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS)
       })
       if (!res.ok) {
-        const body = await res.text()
-        console.error(`  ✗ upload failed for ${f.relativePath}: ${res.status} — ${body}`)
+        const body = await readErrorSnippet(res, 'Upload response')
+        console.error(`  ✗ upload failed for ${oneLine(f.relativePath)}: ${res.status} — ${body}`)
         continue
       }
+      await res.body?.cancel().catch(() => {})
       uploaded++
     }
     console.log(`Uploaded ${uploaded}/${files.length} files as project docs`)
