@@ -5,7 +5,9 @@ import { classifyOutcome, normalizeHomogeneousStatusSet } from '../security/clas
 import { isJsxFile } from './jsx.js'
 import { getTestCallback } from './playwright-model.js'
 import {
+  type BoundCallVar,
   containsNode,
+  createVarScopeTracker,
   getStringProp,
   getTestTitle,
   isTestCall,
@@ -38,7 +40,7 @@ interface PendingCall {
   node: TSESTree.CallExpression
   verb: string
   url: string
-  varName: string | null
+  boundVar: BoundCallVar | null
   optionsText: string
   line: number
 }
@@ -70,7 +72,7 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
       const body = callback.body
       const testSource = sliceRange(source, body)
       const calls: PendingCall[] = []
-      const asserts: Array<{ subject: TSESTree.Node; matcher: string; args: TSESTree.Node[]; negated: boolean }> = []
+      const asserts: Array<{ node: TSESTree.CallExpression; subject: TSESTree.Node; matcher: string; args: TSESTree.Node[]; negated: boolean }> = []
 
       simpleTraverse(body as TSESTree.Node, {
         enter(inner) {
@@ -86,7 +88,7 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
                   node: inner,
                   verb,
                   url,
-                  varName: null,
+                  boundVar: null,
                   optionsText: sliceRange(source, inner.arguments[1] as TSESTree.Node | undefined),
                   line: inner.loc?.start.line ?? 0
                 })
@@ -95,22 +97,17 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
             // expect(<subject>).matcher(args) incl. .not parity / .resolves / expect.soft chains
             const chain = unwrapExpectChain(inner.callee.object as TSESTree.Node)
             if (chain) {
-              asserts.push({ subject: chain.subject, matcher: prop, args: inner.arguments as TSESTree.Node[], negated: chain.negated })
+              asserts.push({ node: inner, subject: chain.subject, matcher: prop, args: inner.arguments as TSESTree.Node[], negated: chain.negated })
             }
           }
         }
       })
 
-      // Resolve `const res = await request.get(...)` -> varName in a second pass (declarator precedes its init).
-      simpleTraverse(body as TSESTree.Node, {
-        enter(inner) {
-          if (inner.type === 'VariableDeclarator' && inner.id.type === 'Identifier' && inner.init) {
-            const init = unwrapTs(inner.init)
-            const match = calls.find(c => c.node === init)
-            if (match) match.varName = inner.id.name
-          }
-        }
-      })
+      // Resolve `const res = await request.get(...)` and `res = await request.get(...)` with lexical scope windows.
+      const tracker = createVarScopeTracker(body as TSESTree.Node)
+      for (const call of calls) {
+        call.boundVar = tracker.resolveBoundVar(call.node)
+      }
 
       for (const call of calls) {
         let status: number | null = null
@@ -118,10 +115,16 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
           if (a.negated) continue // `.not.toBe(401)` / `.not.toContain(...)` says what the status is NOT
           const subjectText = sliceRange(source, a.subject)
           const arg = a.args[0]
+          const inVarWindow = call.boundVar !== null && tracker.isAssertionInWindow(call.boundVar, a.node)
 
           if (SET_CONTAIN_MATCHERS.has(a.matcher)) {
             const argText = sliceRange(source, arg)
-            const argTied = Boolean(arg && (containsNode(arg, call.node) || (call.varName !== null && referencesIdentifier(arg, call.varName))))
+            const argTied = Boolean(
+              arg && (
+                containsNode(arg, call.node) ||
+                (inVarWindow && referencesIdentifier(arg, call.boundVar!.varName))
+              )
+            )
             if (argTied && /status/i.test(argText)) {
               const nums = numericArrayLiteral(a.subject)
               const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
@@ -129,7 +132,9 @@ export function extractPlaywrightEndpoints(source: string, filePath: string, pre
             }
           }
 
-          const tied = containsNode(a.subject, call.node) || (call.varName !== null && referencesIdentifier(a.subject, call.varName))
+          const tied =
+            containsNode(a.subject, call.node) ||
+            (inVarWindow && referencesIdentifier(a.subject, call.boundVar!.varName))
           if (!tied) continue
           if (STATUS_MATCHERS.has(a.matcher) && /status/i.test(subjectText) && arg?.type === 'Literal' && typeof arg.value === 'number') {
             status = arg.value

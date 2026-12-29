@@ -161,11 +161,23 @@ function analyzeMethodBody(
 
       if (root === 'assert') {
         directAssert = true
-        const argsText = node.arguments
-          .map(a => sliceRange(source, a))
-          .join(' ')
-        if (argsText && !isStatusOnlySubjectText(argsText)) {
-          directBodyAssert = true
+        const assertMethod =
+          node.callee.type === 'MemberExpression' && node.callee.property.type === 'Identifier'
+            ? node.callee.property.name
+            : null
+        if (assertMethod === 'equal' || assertMethod === 'strictEqual' || assertMethod === 'deepEqual' || assertMethod === 'deepStrictEqual') {
+          const subjectText = sliceRange(source, node.arguments[0] as TSESTree.Node | undefined)
+          const secondArg = node.arguments[1] as TSESTree.Node | undefined
+          if (subjectText && (!isStatusOnlySubjectText(subjectText) || isBodyStatusFieldCheck(subjectText, secondArg))) {
+            directBodyAssert = true
+          }
+        } else {
+          const argsText = node.arguments
+            .map(a => sliceRange(source, a))
+            .join(' ')
+          if (argsText && !isStatusOnlySubjectText(argsText)) {
+            directBodyAssert = true
+          }
         }
         return
       }
@@ -435,6 +447,25 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
 
     visited.add(def.id)
     let hitCycle = false
+    const evalAllTargets = (targets: DefEntry[] | undefined): number | null => {
+      if (!targets || targets.length === 0) return null
+      let allOk = true
+      let maxH = 0
+      for (const t of targets) {
+        const r = evalDef(t, checkBody, depth + 1, visited)
+        if (!r.ok) {
+          allOk = false
+          if (r.hitCycle) hitCycle = true
+          break
+        }
+        if (r.hops > maxH) maxH = r.hops
+      }
+      if (!allOk) return null
+      const h = maxH + 1
+      const prev = trueHops.get(key)
+      if (prev === undefined || h < prev) trueHops.set(key, h)
+      return h
+    }
     try {
       for (const call of def.internalCalls) {
         if (call.receiverType !== null) {
@@ -465,48 +496,12 @@ export async function buildTsProjectIndex(paths: string[], opts?: TsIndexOptions
               if (r.hitCycle) hitCycle = true
             }
           } else {
-            const anyTargets = byMethod.get(call.method)
-            if (anyTargets && anyTargets.length > 0) {
-              let allOk = true
-              let maxH = 0
-              for (const t of anyTargets) {
-                const r = evalDef(t, checkBody, depth + 1, visited)
-                if (!r.ok) {
-                  allOk = false
-                  if (r.hitCycle) hitCycle = true
-                  break
-                }
-                if (r.hops > maxH) maxH = r.hops
-              }
-              if (allOk) {
-                const h = maxH + 1
-                const prev = trueHops.get(key)
-                if (prev === undefined || h < prev) trueHops.set(key, h)
-                return { ok: true, hops: h, hitCycle: false }
-              }
-            }
+            const h = evalAllTargets(byMethod.get(call.method))
+            if (h !== null) return { ok: true, hops: h, hitCycle: false }
           }
         } else {
-          const anyTargets = byMethod.get(call.method)
-          if (anyTargets && anyTargets.length > 0) {
-            let allOk = true
-            let maxH = 0
-            for (const t of anyTargets) {
-              const r = evalDef(t, checkBody, depth + 1, visited)
-              if (!r.ok) {
-                allOk = false
-                if (r.hitCycle) hitCycle = true
-                break
-              }
-              if (r.hops > maxH) maxH = r.hops
-            }
-            if (allOk) {
-              const h = maxH + 1
-              const prev = trueHops.get(key)
-              if (prev === undefined || h < prev) trueHops.set(key, h)
-              return { ok: true, hops: h, hitCycle: false }
-            }
-          }
+          const h = evalAllTargets(byMethod.get(call.method))
+          if (h !== null) return { ok: true, hops: h, hitCycle: false }
         }
       }
       if (!hitCycle) {

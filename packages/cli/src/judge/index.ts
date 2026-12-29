@@ -1,6 +1,6 @@
 import { createHash } from 'crypto'
 import { existsSync } from 'fs'
-import { mkdir, readFile, realpath, writeFile } from 'fs/promises'
+import { mkdir, readFile, realpath, stat, writeFile } from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { parse } from '@typescript-eslint/typescript-estree'
@@ -39,6 +39,7 @@ export function defaultCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'testpulse', 'judge')
 }
 
+const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_IMPORTS = 3
 const IMPORT_CHARS = 8000
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
@@ -86,15 +87,15 @@ function listTests(source: string, filePath: string): Array<{ name: string; line
   if (filePath.endsWith('.feature')) {
     return parseFeature(source).scenarios.map(s => ({ name: s.name, line: s.line }))
   }
-  try {
-    const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
-    return extractTestCases(ast, source).map(t => ({ name: t.name, line: t.line }))
-  } catch {
-    return []
-  }
+  const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
+  return extractTestCases(ast, source).map(t => ({ name: t.name, line: t.line }))
 }
 
 export async function judgeFile(filePath: string, staticIssues: Issue[], opts: JudgeOptions): Promise<JudgedFile | null> {
+  const st = await stat(filePath)
+  if (st.size > MAX_FILE_BYTES) {
+    throw new Error(`File ${filePath} exceeds ${MAX_FILE_BYTES} byte limit`)
+  }
   const raw = await readFile(filePath, 'utf-8')
   const tests = listTests(raw, filePath)
   if (tests.length === 0) return null

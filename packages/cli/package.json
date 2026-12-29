@@ -1,6 +1,6 @@
 {
   "name": "testpulse",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Static analysis for test suites: finds tests that pass but verify nothing, plus security-test gaps (Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured, Selenium)",
   "license": "MIT",
   "keywords": [
@@ -33,30 +33,12 @@
   },
   "type": "module",
   "exports": {
-    ".": {
-      "types": "./dist/analyzer.d.ts",
-      "default": "./dist/analyzer.js"
-    },
-    "./analyzer": {
-      "types": "./dist/analyzer.d.ts",
-      "default": "./dist/analyzer.js"
-    },
-    "./codebase": {
-      "types": "./dist/codebase.d.ts",
-      "default": "./dist/codebase.js"
-    },
-    "./junit": {
-      "types": "./dist/junit.d.ts",
-      "default": "./dist/junit.js"
-    },
-    "./scoring": {
-      "types": "./dist/scoring.d.ts",
-      "default": "./dist/scoring.js"
-    },
-    "./utils/redact": {
-      "types": "./dist/utils/redact.d.ts",
-      "default": "./dist/utils/redact.js"
-    },
+    ".": "./dist/analyzer.js",
+    "./analyzer": "./dist/analyzer.js",
+    "./codebase": "./dist/codebase.js",
+    "./junit": "./dist/junit.js",
+    "./scoring": "./dist/scoring.js",
+    "./utils/redact": "./dist/utils/redact.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -70,6 +52,7 @@
     "!dist/**/*.map",
     "!dist/**/*.d.ts",
     "!dist/**/*.d.ts.map",
+    "!dist/playground-engine.js",
     "README.md",
     "LICENSE"
   ],

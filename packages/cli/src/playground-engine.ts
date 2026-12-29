@@ -115,7 +115,8 @@ export function analyzeSourceForPlayground(
     cleanFiles: issues.length === 0 && !parseError ? 1 : 0,
     critical,
     warning,
-    info
+    info,
+    parseErrors: parseError ? 1 : 0
   })
 
   return {

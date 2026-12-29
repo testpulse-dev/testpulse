@@ -3,6 +3,8 @@ import { realpathSync } from 'fs'
 import { lstat, readdir, readFile, realpath, stat } from 'fs/promises'
 import os from 'os'
 import path from 'path'
+import { parse } from '@typescript-eslint/typescript-estree'
+import { isJsxFile } from './parsers/jsx.js'
 import { parsePlaywrightDetailed } from './parsers/playwright.js'
 import { extractPlaywrightEndpoints } from './parsers/playwright-api.js'
 import { parseKarate } from './parsers/karate.js'
@@ -20,6 +22,7 @@ import { countTests } from './test-count.js'
 import { buildKarateContext, type KarateProjectContext } from './parsers/karate-project.js'
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
+import { isEntryInDirectoryScope } from './utils/baseline.js'
 import { fingerprintFor } from './utils/fingerprint.js'
 import { parseInlineDirectives, checkInlineSuppression } from './utils/inline-ignore.js'
 import { redactSecrets } from './utils/redact.js'
@@ -347,9 +350,12 @@ function runEndpointsOnly(
   source: string,
   filePath: string
 ): EndpointCoverage[] {
-  if (framework === 'playwright') return extractPlaywrightEndpoints(source, filePath)
-  if (framework === 'cypress') return extractCypressEndpoints(source, filePath)
-  if (framework === 'vitest-api') return extractVitestEndpoints(source, filePath)
+  if (framework === 'playwright' || framework === 'cypress' || framework === 'vitest-api') {
+    const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
+    if (framework === 'playwright') return extractPlaywrightEndpoints(source, filePath, ast)
+    if (framework === 'cypress') return extractCypressEndpoints(source, filePath, ast)
+    return extractVitestEndpoints(source, filePath, ast)
+  }
   if (framework === 'rest-assured') return extractRestAssuredEndpoints(source, filePath, parseJava(source))
   if (framework === 'cucumber-java' || framework === 'selenium-java') {
     return looksLikeRestAssured(source) ? extractRestAssuredEndpoints(source, filePath, parseJava(source)) : []
@@ -533,9 +539,14 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
     .map(c => c.absolutePath)
   let tsIndex: TsProjectIndex | undefined
   if (!endpointsOnly && tsCandidateFiles.length > 0) {
-    let tsIndexFiles = allTsJsFiles
-    if (isSingleFile || opts.onlyFiles !== undefined) {
-      const seedExtra: string[] = [...allTsJsFiles]
+    // Seed test files and their relative imports FIRST so large monorepos (>2,000 TS files) never evict them.
+    const priorityFiles = await resolveRelativeTsImports(tsCandidateFiles, tsCandidateFiles, boundaryDir, fileCache, MAX_TS_INDEX_FILES)
+    const merged = new Set<string>(priorityFiles.map(f => path.resolve(f)))
+    for (const f of allTsJsFiles) {
+      if (merged.size >= MAX_TS_INDEX_FILES) break
+      merged.add(path.resolve(f))
+    }
+    if (merged.size < MAX_TS_INDEX_FILES && (isSingleFile || opts.onlyFiles !== undefined)) {
       const resolvedBase = path.resolve(baseDir)
       const resolvedTmp = path.resolve(os.tmpdir())
       const isSafeProjectDir = resolvedBase !== resolvedTmp && path.dirname(resolvedBase) !== resolvedBase
@@ -543,17 +554,15 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         try {
           const dirEntries = await readdir(resolvedBase, { withFileTypes: true })
           for (const ent of dirEntries) {
-            if (seedExtra.length >= MAX_TS_INDEX_FILES) break
+            if (merged.size >= MAX_TS_INDEX_FILES) break
             if (ent.isFile() && looksLikeJsOrTs(ent.name) && !/\.d\.[cm]?ts$/i.test(ent.name)) {
-              seedExtra.push(path.join(resolvedBase, ent.name))
+              merged.add(path.resolve(resolvedBase, ent.name))
             }
           }
         } catch { /* ignore */ }
       }
-      tsIndexFiles = await resolveRelativeTsImports(tsCandidateFiles, seedExtra, boundaryDir, fileCache)
-    } else {
-      tsIndexFiles = await resolveRelativeTsImports(tsCandidateFiles, allTsJsFiles, boundaryDir, fileCache)
     }
+    const tsIndexFiles = [...merged]
     tsIndex = await buildTsProjectIndex(tsIndexFiles, {
       maxFiles: MAX_TS_INDEX_FILES,
       retainAstFor: new Set(tsCandidateFiles.map(f => path.resolve(f)))
@@ -633,11 +642,12 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
     isSingleFile ||
     opts.onlyFiles !== undefined ||
     opts.fileFilter !== undefined ||
-    opts.endpointsOnly === true ||
-    (resolved.configDir !== null && realOrResolved(baseDir) !== realOrResolved(path.dirname(resolved.configDir)))
+    opts.endpointsOnly === true
   const staleIgnoreFingerprints: string[] = []
   if (!isPartialScan && resolved.ignores) {
+    const ignoreRoot = resolved.configDir ? path.dirname(resolved.configDir) : fingerprintBase
     for (const entry of resolved.ignores.ignores) {
+      if (!isEntryInDirectoryScope(entry.file, baseDir, ignoreRoot)) continue
       if (!seenFingerprints.has(entry.fingerprint)) staleIgnoreFingerprints.push(entry.fingerprint)
     }
   }

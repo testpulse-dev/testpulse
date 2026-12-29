@@ -27,7 +27,8 @@ function isGuardClause(stmt: TSESTree.IfStatement): boolean {
   })
 }
 
-function collectTopLevelBranches(body: TSESTree.BlockStatement): Issue[] {
+function collectTopLevelBranches(body: TSESTree.BlockStatement | TSESTree.Expression): Issue[] {
+  if (body.type !== 'BlockStatement') return []
   const issues: Issue[] = []
   for (const stmt of body.body) {
     if (stmt.type === 'IfStatement') {

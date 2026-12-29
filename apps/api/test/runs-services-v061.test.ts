@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { SQL } from 'drizzle-orm'
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { buildApp } from '../src/app.js'
-import { DEMO_ALLOWED_GET_ROUTES, buildTokenTouchQuery } from '../src/gate.js'
+import Fastify from 'fastify'
+import { DEMO_ALLOWED_GET_ROUTES, buildTokenTouchQuery, registerAuthGate } from '../src/gate.js'
 import { buildPoolConfig } from '../src/db/index.js'
 import { MIGRATION_LOCK_KEY, runMigrationsWithLock } from '../src/db/migrate.js'
 import {
@@ -33,7 +34,8 @@ import {
   buildDigestFlakyTopQuery,
   buildDigestSlowestTopQuery
 } from '../src/services/digest.js'
-import { docsSchema, buildDocValues } from '../src/routes/docs.js'
+import { docsSchema, buildDocValues, docsRoutes } from '../src/routes/docs.js'
+import { ignoresRoutes } from '../src/routes/ignores.js'
 import { intakeSchema } from '../src/routes/runs.js'
 import { analyticsRoutes } from '../src/routes/analytics.js'
 import { sessions } from '../src/session.js'
@@ -423,11 +425,119 @@ test('runMigrationsWithLock disables statement_timeout, acquires advisory lock, 
 })
 
 test('GET /api/projects/:slug/health returns totalScenariosTracked and coverageTargets in basedOn', async () => {
-  const { readFileSync } = await import('node:fs')
-  const analyticsSrc = readFileSync(new URL('../src/routes/analytics.ts', import.meta.url), 'utf8')
-  assert.equal(typeof analyticsRoutes, 'function')
-  assert.match(analyticsSrc, /totalScenariosTracked/)
-  assert.match(analyticsSrc, /coverageTargets/)
+  const app = Fastify()
+  app.addHook('onRequest', async req => { req.auth = { kind: 'admin' } })
+  const createdAt = new Date('2026-12-20T10:00:00.000Z')
+  await app.register(analyticsRoutes, {
+    findProject: async slug => (slug === 'demo' ? { id: PROJECT_ID, slug: 'demo', name: 'Demo', slackWebhookUrl: null } as never : null),
+    getLatestRun: async () => ({ id: RUN_ID, createdAt, score: 82, criticalIssues: 1 }),
+    computeHealth: async () => ({
+      score: 88,
+      components: [{ name: 'Static quality', raw: '82/100', score: 82, weight: 30 }],
+      totalScenariosTracked: 42,
+      coverageTargets: 12
+    })
+  })
+  try {
+    const res = await app.inject({ method: 'GET', url: '/api/projects/demo/health' })
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(res.json(), {
+      score: 88,
+      components: [{ name: 'Static quality', raw: '82/100', score: 82, weight: 30 }],
+      basedOn: {
+        runId: RUN_ID,
+        createdAt: createdAt.toISOString(),
+        totalScenariosTracked: 42,
+        coverageTargets: 12
+      }
+    })
+  } finally {
+    await app.close()
+  }
+})
+
+test('P1 AppSec #2: project token permissions, private /api/admin/mfa/status, and Cache-Control: no-store', async () => {
+  const savedPw = process.env.ADMIN_PASSWORD
+  const savedDemo = process.env.DEMO_READ_ONLY
+  process.env.ADMIN_PASSWORD = 'appsec-p1-test-password'
+  delete process.env.DEMO_READ_ONLY
+
+  const gateApp = Fastify()
+  registerAuthGate(gateApp, {
+    insecureNoAuth: false,
+    tokenSlug: async raw => (raw === 'tp_demo_token' ? 'demo' : null),
+    runSlug: async () => null
+  })
+  const ok = async () => ({ ok: true })
+  gateApp.get('/api/projects/:slug/ignores', ok)
+  gateApp.post('/api/projects/:slug/ignores', ok)
+  gateApp.delete('/api/projects/:slug/ignores/:fingerprint', ok)
+  gateApp.get('/api/projects/:slug/docs', ok)
+  gateApp.post('/api/projects/:slug/docs', ok)
+  gateApp.delete('/api/projects/:slug/docs/:docId', ok)
+  gateApp.get('/api/admin/mfa/status', ok)
+
+  const routeApp = Fastify()
+  routeApp.addHook('onRequest', async req => { req.auth = { kind: 'token', slug: 'demo' } })
+  await routeApp.register(docsRoutes)
+  await routeApp.register(ignoresRoutes)
+
+  const fullApp = await buildApp({ logger: false })
+  const tokenAuth = { authorization: 'Bearer tp_demo_token' }
+  const docPayload = {
+    filename: '[codebase] src/app.ts',
+    contentText: 'export const x = 1',
+    chunks: [{ index: 0, heading: null, text: 'export const x = 1' }],
+    source: 'codebase-scan'
+  }
+
+  try {
+    // Gate blocks mutating ignores, deleting docs, and anonymous /api/admin/mfa/status
+    assert.equal((await gateApp.inject({ method: 'POST', url: '/api/projects/demo/ignores', headers: tokenAuth, payload: {} })).statusCode, 403)
+    assert.equal((await gateApp.inject({ method: 'DELETE', url: '/api/projects/demo/ignores/abc123', headers: tokenAuth })).statusCode, 403)
+    assert.equal((await gateApp.inject({ method: 'DELETE', url: '/api/projects/demo/docs/00000000-0000-0000-0000-000000000000', headers: tokenAuth })).statusCode, 403)
+    assert.equal((await gateApp.inject({ method: 'GET', url: '/api/admin/mfa/status' })).statusCode, 401)
+    assert.equal((await gateApp.inject({ method: 'GET', url: '/api/admin/mfa/status', headers: tokenAuth })).statusCode, 403)
+
+    // Gate still allows GET ignores/docs and POST codebase-scan docs for project tokens
+    assert.equal((await gateApp.inject({ method: 'GET', url: '/api/projects/demo/ignores', headers: tokenAuth })).statusCode, 200)
+    assert.equal((await gateApp.inject({ method: 'GET', url: '/api/projects/demo/docs', headers: tokenAuth })).statusCode, 200)
+    assert.equal((await gateApp.inject({ method: 'POST', url: '/api/projects/demo/docs', headers: tokenAuth, payload: docPayload })).statusCode, 200)
+
+    // Route-level double guard blocks tokens even if gate were bypassed
+    assert.equal((await routeApp.inject({ method: 'POST', url: '/api/projects/demo/ignores', payload: { fingerprint: 'abcdef123456' } })).statusCode, 403)
+    assert.equal((await routeApp.inject({ method: 'DELETE', url: '/api/projects/demo/ignores/abc123' })).statusCode, 403)
+    assert.equal((await routeApp.inject({ method: 'DELETE', url: '/api/projects/demo/docs/00000000-0000-0000-0000-000000000000' })).statusCode, 403)
+
+    // Reserved codebase extraction docs rejected for tokens
+    for (const reserved of [
+      { ...docPayload, filename: '[codebase-rules]', source: 'upload' },
+      { ...docPayload, filename: ' [CODEBASE-RULES] ', source: 'upload' },
+      { ...docPayload, filename: 'rules.md', source: 'codebase-scan-extract' },
+      { ...docPayload, filename: 'rules.md', source: ' CODEBASE-SCAN-EXTRACT ' }
+    ]) {
+      const res = await routeApp.inject({ method: 'POST', url: '/api/projects/demo/docs', payload: reserved })
+      assert.equal(res.statusCode, 403)
+      assert.deepEqual(res.json(), { error: 'This document is reserved for admin codebase extraction' })
+    }
+
+    // Full app enforces 401 on /api/admin/mfa/status and sets Cache-Control: no-store on /api/*
+    const mfaRes = await fullApp.inject({ method: 'GET', url: '/api/admin/mfa/status' })
+    assert.equal(mfaRes.statusCode, 401)
+    assert.equal(mfaRes.headers['cache-control'], 'no-store')
+
+    const sessionRes = await fullApp.inject({ method: 'GET', url: '/api/admin/session' })
+    assert.equal(sessionRes.statusCode, 200)
+    assert.equal(sessionRes.headers['cache-control'], 'no-store')
+  } finally {
+    await gateApp.close()
+    await routeApp.close()
+    await fullApp.close()
+    if (savedPw === undefined) delete process.env.ADMIN_PASSWORD
+    else process.env.ADMIN_PASSWORD = savedPw
+    if (savedDemo === undefined) delete process.env.DEMO_READ_ONLY
+    else process.env.DEMO_READ_ONLY = savedDemo
+  }
 })
 
 test('all split route plugins register every DEMO_ALLOWED_GET_ROUTES and write endpoint', async () => {

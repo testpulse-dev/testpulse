@@ -49,6 +49,20 @@ export async function buildApp(opts: { logger?: boolean; staticDir?: string | fa
 
   app.get('/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }))
 
+  app.addHook('onSend', async (req, reply, payload) => {
+    const route = req.routeOptions.url
+    const isApi =
+      route === '/api' ||
+      route?.startsWith('/api/') ||
+      req.url === '/api' ||
+      req.url.startsWith('/api/') ||
+      req.url.startsWith('/api?')
+    if (isApi && !reply.hasHeader('cache-control')) {
+      reply.header('cache-control', 'no-store')
+    }
+    return payload
+  })
+
   // Never leak internals (SQL, stack traces, file paths) to clients.
   app.setErrorHandler((error, req, reply) => {
     const err = error as { statusCode?: number; message?: string }

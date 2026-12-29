@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -146,8 +146,14 @@ function cacheControlFor(decodedPath: string, filePath: string): string {
 export function registerStaticFrontend(app: FastifyInstance, staticDir: string): void {
   const rootRealPath = realpathSync(staticDir)
   const indexFilePath = path.join(rootRealPath, 'index.html')
+  let cachedIndexHtml: Buffer | null = null
+  try {
+    cachedIndexHtml = readFileSync(indexFilePath)
+  } catch {
+    cachedIndexHtml = null
+  }
 
-  app.setNotFoundHandler(async (req, reply) => {
+  const handler = async (req: FastifyRequest, reply: FastifyReply) => {
     const decodedPath = decodeRequestPathname(req.url)
     if (decodedPath === null) {
       return reply.code(400).send({ error: 'Bad request' })
@@ -164,7 +170,9 @@ export function registerStaticFrontend(app: FastifyInstance, staticDir: string):
 
     const filePath = await resolveSafeFile(rootRealPath, decodedPath)
     if (filePath) {
-      const buf = await readFile(filePath)
+      const buf = filePath === indexFilePath && cachedIndexHtml !== null
+        ? cachedIndexHtml
+        : await readFile(filePath)
       const ext = path.extname(filePath).toLowerCase()
       const contentType = MIME_TYPES[ext] ?? 'application/octet-stream'
       reply
@@ -181,13 +189,21 @@ export function registerStaticFrontend(app: FastifyInstance, staticDir: string):
       return reply.code(404).send({ error: 'Not found' })
     }
 
-    const html = await readFile(indexFilePath)
+    if (cachedIndexHtml === null) {
+      return reply.code(404).send({ error: 'Not found' })
+    }
     reply
       .code(200)
       .header('content-type', 'text/html; charset=utf-8')
       .header('cache-control', 'no-cache')
       .header('content-security-policy', DASHBOARD_CSP)
-      .header('content-length', String(html.length))
-    return req.method === 'HEAD' ? reply.send() : reply.send(html)
-  })
+      .header('content-length', String(cachedIndexHtml.length))
+    return req.method === 'HEAD' ? reply.send() : reply.send(cachedIndexHtml)
+  }
+
+  if (typeof app.rateLimit === 'function') {
+    app.setNotFoundHandler({ preHandler: app.rateLimit() }, handler)
+  } else {
+    app.setNotFoundHandler(handler)
+  }
 }

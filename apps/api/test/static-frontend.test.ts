@@ -214,3 +214,42 @@ test('static frontend in standard auth mode serves UI while /api/* remains stric
     else process.env.ADMIN_PASSWORD = savedPw
   }
 })
+
+test('static SPA routes served via setNotFoundHandler are rate limited (429) and cache index.html', async () => {
+  const { base, webDist } = makeFixtureStaticDir()
+  const savedDemo = process.env.DEMO_READ_ONLY
+  const savedPw = process.env.ADMIN_PASSWORD
+  process.env.DEMO_READ_ONLY = 'true'
+  delete process.env.ADMIN_PASSWORD
+
+  const { buildApp } = await import('../src/app.js')
+  const app = await buildApp({ logger: false, staticDir: webDist })
+
+  try {
+    // Delete index.html after registration to verify SPA fallback serves the cached copy.
+    rmSync(path.join(webDist, 'index.html'))
+
+    let okCount = 0
+    let limitedCount = 0
+    for (let i = 0; i < 210; i++) {
+      const res = await app.inject({ method: 'GET', url: '/dashboard', remoteAddress: '198.51.100.42' })
+      if (res.statusCode === 200) {
+        okCount++
+        assert.ok(res.body.includes('<div id="root"></div>'))
+      } else if (res.statusCode === 429) {
+        limitedCount++
+      } else {
+        assert.fail(`unexpected status ${res.statusCode} on SPA route`)
+      }
+    }
+    assert.equal(okCount, 200)
+    assert.equal(limitedCount, 10)
+  } finally {
+    await app.close()
+    rmSync(base, { recursive: true, force: true })
+    if (savedDemo === undefined) delete process.env.DEMO_READ_ONLY
+    else process.env.DEMO_READ_ONLY = savedDemo
+    if (savedPw === undefined) delete process.env.ADMIN_PASSWORD
+    else process.env.ADMIN_PASSWORD = savedPw
+  }
+})

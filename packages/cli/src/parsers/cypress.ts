@@ -1,7 +1,7 @@
 import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage, Issue } from '../types.js'
-import { classifyOutcome } from '../security/classify.js'
+import { classifyOutcome, normalizeHomogeneousStatusSet } from '../security/classify.js'
 import { noHardWait } from '../rules/no-hard-wait.js'
 import { tautologicalAssertion } from '../rules/tautological-assertion.js'
 import { swallowedError } from '../rules/swallowed-error.js'
@@ -181,11 +181,11 @@ function extractStatusFromExpectBlock(body: TSESTree.Node, source: string): {
                 if (arg0.value >= 400 && arg0.value < 600) hasErrorStatus = true
               } else if (matcher === 'oneOf') {
                 const nums = numericArrayLiteral(arg0)
-                if (nums) {
-                  const all2xx = nums.every(n => n >= 200 && n < 300)
-                  const allErr = nums.every(n => n >= 400 && n < 600)
-                  if (all2xx) { status = status ?? nums[0]; hasSuccessStatus = true }
-                  else if (allErr) { status = status ?? nums[0]; hasErrorStatus = true }
+                const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
+                if (rep !== null) {
+                  status = status ?? rep
+                  if (rep >= 200 && rep < 300) hasSuccessStatus = true
+                  if (rep >= 400 && rep < 600) hasErrorStatus = true
                 }
               }
             }
@@ -263,14 +263,11 @@ function analyzeCyRequestChain(req: CyRequestCall, source: string): {
             if (a1.value >= 400 && a1.value < 600) hasErrorStatus = true
           } else if (!isNegated && chainer === 'be.oneOf') {
             const nums = numericArrayLiteral(a1)
-            if (nums) {
-              if (nums.every(n => n >= 200 && n < 300)) {
-                if (status === null) status = nums[0]
-                hasSuccessStatus = true
-              } else if (nums.every(n => n >= 400 && n < 600)) {
-                if (status === null) status = nums[0]
-                hasErrorStatus = true
-              }
+            const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
+            if (rep !== null) {
+              if (status === null) status = rep
+              if (rep >= 200 && rep < 300) hasSuccessStatus = true
+              if (rep >= 400 && rep < 600) hasErrorStatus = true
             }
           }
         } else {
@@ -382,7 +379,7 @@ function isOnCyRequestChain(node: TSESTree.CallExpression): boolean {
 function inspectCypressTest(
   testNode: TSESTree.CallExpression,
   testName: string,
-  callbackBody: TSESTree.BlockStatement,
+  callbackBody: TSESTree.BlockStatement | TSESTree.Expression,
   source: string,
   tsIndex?: TsProjectIndex,
   fileReceiverTypes?: Map<string, string>

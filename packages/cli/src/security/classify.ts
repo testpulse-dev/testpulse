@@ -218,7 +218,7 @@ export function classifyCall(ctx: CallContext): { kinds: TestKind[]; status: num
   return { kinds, status }
 }
 
-const KARATE_ACTIVE_BG_RE = /^\s*(?:\*\s*)?(?:headers?|configure\s+headers|call\b)/i
+const KARATE_ACTIVE_BG_RE = /^\s*(?:\*\s*)?(?:headers?|configure\s+headers|call(?:once)?\b)/i
 
 /** Shared by Karate and Playwright: turn an observed expected status + hints into test kinds. */
 export function classifyOutcome(

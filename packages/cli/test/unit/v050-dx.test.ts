@@ -182,11 +182,12 @@ test('testpulse init detects Playwright + OpenAPI, creates config & optional bas
     )
     await writeFile(path.join(dir, 'openapi.yaml'), 'openapi: 3.0.3\npaths: {}\n')
 
+    const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf-8')) as { version: string }
     const res = run(['init', '--baseline'], dir)
     assert.equal(res.code, 0, res.err)
     assert.match(res.out, /playwright/)
     assert.match(res.out, /openapi\.yaml/)
-    assert.match(res.out, /testpulse-dev\/testpulse@v0\.6\.0/)
+    assert.ok(res.out.includes(`testpulse-dev/testpulse@v${pkg.version}`), `expected @v${pkg.version} in:\n${res.out}`)
     assert.match(res.out, /path: tests/)
     assert.match(res.out, /openapi: openapi\.yaml/)
 

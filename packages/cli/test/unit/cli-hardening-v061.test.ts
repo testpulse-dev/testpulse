@@ -451,15 +451,15 @@ test('init detects Cypress, Vitest, REST Assured, emits persist-credentials: fal
 
 // ── 8. Packaging manifest contract ─────────────────────────────────────────
 
-test('packages/cli/package.json ships typescript in dependencies, mammoth in optionalDependencies, and typed exports map', () => {
+test('packages/cli/package.json ships typescript in dependencies, mammoth in optionalDependencies, and clean string exports map', () => {
   assert.ok(pkg.dependencies?.typescript, 'typescript must be in dependencies')
   assert.equal(pkg.devDependencies?.typescript, undefined, 'typescript should not stay duplicated in devDependencies')
   assert.ok(pkg.optionalDependencies?.mammoth, 'mammoth must be in optionalDependencies')
   assert.equal(pkg.dependencies?.mammoth, undefined, 'mammoth should move out of dependencies')
 
   for (const key of ['.', './analyzer', './codebase', './junit', './scoring', './utils/redact']) {
-    const entry = pkg.exports?.[key] as { types?: string; default?: string } | undefined
-    assert.ok(entry?.types && entry?.default, `exports[${key}] must specify types and default`)
+    const entry = pkg.exports?.[key]
+    assert.equal(typeof entry, 'string', `exports[${key}] must be a clean string target without dangling types`)
   }
   assert.ok(pkg.files?.includes('!dist/**/*.d.ts'), 'files must keep excluding !dist/**/*.d.ts')
   assert.ok(pkg.files?.includes('!dist/**/*.map'), 'files must keep excluding !dist/**/*.map')

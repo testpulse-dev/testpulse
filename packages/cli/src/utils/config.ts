@@ -42,9 +42,19 @@ export interface ResolvedConfig {
   configWarnings: string[]
 }
 
+const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const VALID_SEVERITIES = new Set<IssueSeverity>(['critical', 'warning', 'info'])
 
 async function readJson<T>(filePath: string): Promise<T> {
+  let st
+  try {
+    st = await stat(filePath)
+  } catch (err) {
+    throw new Error(`Failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (!st.isFile() || st.size > MAX_CONFIG_BYTES) {
+    throw new Error(`Failed to read ${filePath}: exceeds ${MAX_CONFIG_BYTES} byte limit or is not a regular file`)
+  }
   let raw: string
   try {
     raw = await readFile(filePath, 'utf-8')

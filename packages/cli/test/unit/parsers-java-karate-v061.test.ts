@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { analyzeDirectory } from '../../src/analyzer.js'
@@ -493,6 +493,133 @@ Feature: B
       out.endpoints.map(e => e.path),
       ['/alpha'],
       `expected only /alpha from fileFilter, got ${JSON.stringify(out.endpoints)}`
+    )
+  })
+})
+
+// ── Wave B (v0.6.1 hardening): P0 #3, P0 #4 (REST Assured), P1 Karate/Cucumber ─
+
+test('Wave B P0 #3: Karate @ignore above Examples does not leak onto next Scenario', () => {
+  const feat = parseFeature(`
+Feature: Outline tags
+  Scenario Outline: outline case
+    Given url 'https://api.example.com'
+    And path 'items', '<id>'
+    When method get
+    Then status 200
+
+    @ignore
+    Examples:
+      | id |
+      | 1  |
+
+  Scenario: active check
+    Given url 'https://api.example.com'
+    And path 'active'
+    When method get
+    Then status 200
+`)
+  assert.equal(feat.scenarios.length, 2)
+  assert.deepEqual(feat.scenarios[1].name, 'active check')
+  assert.deepEqual(feat.scenarios[1].tags, [], '@ignore above Examples must not leak onto next Scenario')
+})
+
+test('Wave B P0 #4: REST Assured ignores negated statusCode(not(...)) and uses normalizeHomogeneousStatusSet', () => {
+  const src = `
+import org.junit.jupiter.api.Test;
+import static io.restassured.RestAssured.given;
+import static org.hamcrest.Matchers.*;
+
+public class StatusMatchersTest {
+  @Test
+  void negatedStatusIgnored() {
+    given().when().get("/negated").then().statusCode(not(401));
+    given().when().get("/is-not").then().statusCode(is(not(401)));
+  }
+
+  @Test
+  void mixedAndHomogeneousSets() {
+    given().when().get("/mixed").then().statusCode(anyOf(is(401), is(500)));
+    given().when().get("/bola").then().statusCode(anyOf(is(404), is(403)));
+    given().when().get("/single-422").then().statusCode(422);
+    given().when().get("/single-500").then().statusCode(500);
+  }
+}`
+  const eps = extractRestAssuredEndpoints(src, 'StatusMatchersTest.java')
+  assert.deepEqual(
+    eps.map(e => [e.path, e.status, e.kinds]),
+    [
+      ['/negated', null, ['happy']],
+      ['/is-not', null, ['happy']],
+      ['/mixed', null, ['happy']],
+      ['/bola', 403, ['cross-user']],
+      ['/single-422', 422, ['invalid-input']],
+      ['/single-500', 500, []],
+    ]
+  )
+})
+
+test('Wave B P1: Karate callonce resolves helpers and activates Background directives; REST Assured matches @And/@But steps', async () => {
+  await withTempProject({
+    'auth.feature': `
+Feature: Auth helper
+  Scenario: login
+    * def token = 'tok'
+    * header Authorization = 'Bearer tok'
+`,
+    'helper.feature': `
+Feature: Shared helper
+  Scenario: shared get
+    Given url 'https://api.example.com'
+    And path 'shared'
+    When method get
+    Then status 200
+`,
+    'main.feature': `
+Feature: Main callonce
+  Background:
+    * url 'https://api.example.com'
+    * callonce read('classpath:auth.feature')
+
+  Scenario: calls once
+    * callonce read('helper.feature')
+`,
+    'StepDefs.java': `
+import io.cucumber.java.en.And;
+import io.cucumber.java.en.But;
+import static io.restassured.RestAssured.given;
+
+public class StepDefs {
+  @And("I fetch profile")
+  public void fetchProfile() {
+    given().when().get("/profile").then().statusCode(200);
+  }
+
+  @But("I cannot delete admin")
+  public void cannotDeleteAdmin() {
+    given().when().delete("/admin").then().statusCode(403);
+  }
+}`
+  }, async (dir) => {
+    const ctx = await buildKarateContext([
+      path.join(dir, 'auth.feature'),
+      path.join(dir, 'helper.feature'),
+      path.join(dir, 'main.feature'),
+    ])
+    const eps = ctx.collectAllEndpoints()
+    assert.deepEqual(
+      eps.filter(e => e.scenarioName === 'calls once').map(e => `${e.verb} ${e.endpoint}`),
+      ['GET /shared']
+    )
+
+    const javaSrc = await readFile(path.join(dir, 'StepDefs.java'), 'utf-8')
+    const raEps = extractRestAssuredEndpoints(javaSrc, 'StepDefs.java')
+    assert.deepEqual(
+      raEps.map(e => [e.verb, e.path, e.status]),
+      [
+        ['GET', '/profile', 200],
+        ['DELETE', '/admin', 403],
+      ]
     )
   })
 })

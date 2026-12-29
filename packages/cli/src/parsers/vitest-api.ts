@@ -16,8 +16,10 @@ import { extractReceiverTypes, extractTestCases, getTestCallback, type Playwrigh
 import { isJsxFile } from './jsx.js'
 import type { TsProjectIndex } from './ts-project.js'
 import {
+  type BoundCallVar,
   buildParentMap,
   containsNode,
+  createVarScopeTracker,
   getPropertyNode,
   getStringProp,
   getTestTitle,
@@ -292,7 +294,7 @@ interface PendingCall {
   topNode: TSESTree.CallExpression
   verb: string
   url: string
-  varName: string | null
+  boundVar: BoundCallVar | null
   catchScope: CatchScope | null
   optionsText: string
   chainedStatus: number | null
@@ -334,7 +336,7 @@ function joinBasePath(basePath: string | undefined, url: string): string {
 }
 
 function extractEndpointsFromTestBody(
-  body: TSESTree.BlockStatement,
+  body: TSESTree.BlockStatement | TSESTree.Expression,
   testName: string,
   source: string,
   filePath: string,
@@ -344,7 +346,7 @@ function extractEndpointsFromTestBody(
   const testSource = sliceRange(source, body)
   const calls: PendingCall[] = []
   const supertestExpects: SupertestExpectInfo[] = []
-  const asserts: Array<{ subject: TSESTree.Node; matcher: string; args: TSESTree.Node[]; negated: boolean }> = []
+  const asserts: Array<{ node: TSESTree.CallExpression; subject: TSESTree.Node; matcher: string; args: TSESTree.Node[]; negated: boolean }> = []
 
   simpleTraverse(body as TSESTree.Node, {
     enter(inner) {
@@ -355,7 +357,7 @@ function extractEndpointsFromTestBody(
         const matcher = inner.callee.property.name
         const chain = unwrapExpectChain(inner.callee.object as TSESTree.Node)
         if (chain) {
-          asserts.push({ subject: chain.subject, matcher, args: inner.arguments as TSESTree.Node[], negated: chain.negated })
+          asserts.push({ node: inner, subject: chain.subject, matcher, args: inner.arguments as TSESTree.Node[], negated: chain.negated })
         }
       }
 
@@ -397,7 +399,7 @@ function extractEndpointsFromTestBody(
               topNode: cur,
               verb: prop.toUpperCase(),
               url,
-              varName: null,
+              boundVar: null,
               catchScope: null,
               optionsText: metaChunks.join('\n'),
               chainedStatus,
@@ -424,7 +426,7 @@ function extractEndpointsFromTestBody(
             topNode: inner,
             verb,
             url,
-            varName: null,
+            boundVar: null,
             catchScope: null,
             optionsText: sliceRange(source, initArg),
             chainedStatus: null,
@@ -453,7 +455,7 @@ function extractEndpointsFromTestBody(
                   topNode: inner,
                   verb: prop.toUpperCase(),
                   url: joinBasePath(basePath, rawUrl),
-                  varName: null,
+                  boundVar: null,
                   catchScope: null,
                   optionsText: restArgs,
                   chainedStatus: null,
@@ -473,7 +475,7 @@ function extractEndpointsFromTestBody(
                     topNode: inner,
                     verb: (m ?? 'GET').toUpperCase(),
                     url: joinBasePath(basePath, rawUrl),
-                    varName: null,
+                    boundVar: null,
                     catchScope: null,
                     optionsText: sliceRange(source, cfg),
                     chainedStatus: null,
@@ -506,7 +508,7 @@ function extractEndpointsFromTestBody(
                 topNode: inner,
                 verb: (m ?? 'GET').toUpperCase(),
                 url: joinBasePath(basePath, rawUrl),
-                varName: null,
+                boundVar: null,
                 catchScope: null,
                 optionsText: sliceRange(source, arg0),
                 chainedStatus: null,
@@ -525,7 +527,7 @@ function extractEndpointsFromTestBody(
                 topNode: inner,
                 verb: (m ?? 'GET').toUpperCase(),
                 url: joinBasePath(basePath, rawUrl),
-                varName: null,
+                boundVar: null,
                 catchScope: null,
                 optionsText: sliceRange(source, arg1),
                 chainedStatus: null,
@@ -547,7 +549,7 @@ function extractEndpointsFromTestBody(
               topNode: inner,
               verb: (m ?? 'GET').toUpperCase(),
               url: joinBasePath(basePath, rawUrl),
-              varName: null,
+              boundVar: null,
               catchScope: null,
               optionsText: sliceRange(source, arg1),
               chainedStatus: null,
@@ -559,23 +561,16 @@ function extractEndpointsFromTestBody(
     }
   })
 
-  // Link variable bindings (`const res = await ...`, `let res; res = await ...`) and isolated `try/catch (err)` scopes
+  // Link variable bindings (`const res = await ...`, `let res; res = await ...`) with lexical scope windows
+  // and isolated `try/catch (err)` scopes
+  const tracker = createVarScopeTracker(body as TSESTree.Node)
+  for (const c of calls) {
+    c.boundVar = tracker.resolveBoundVar(c.topNode, c.node)
+  }
   const tryStmts: TSESTree.TryStatement[] = []
   simpleTraverse(body as TSESTree.Node, {
     enter(inner) {
-      if (inner.type === 'VariableDeclarator' && inner.id.type === 'Identifier' && inner.init) {
-        const init = unwrapTs(inner.init)
-        const match = calls.find(c => c.topNode === init || c.node === init)
-        if (match) match.varName = inner.id.name
-      } else if (
-        inner.type === 'AssignmentExpression' &&
-        inner.operator === '=' &&
-        inner.left.type === 'Identifier'
-      ) {
-        const right = unwrapTs(inner.right)
-        const match = calls.find(c => c.topNode === right || c.node === right)
-        if (match) match.varName = inner.left.name
-      } else if (inner.type === 'TryStatement' && inner.handler?.param?.type === 'Identifier' && inner.handler.body) {
+      if (inner.type === 'TryStatement' && inner.handler?.param?.type === 'Identifier' && inner.handler.body) {
         tryStmts.push(inner)
       }
     }
@@ -606,10 +601,16 @@ function extractEndpointsFromTestBody(
     let status: number | null = call.chainedStatus
 
     if (status === null) {
-      const isTied = (node: TSESTree.Node | undefined): boolean => {
+      const isTied = (node: TSESTree.Node | undefined, assertNode: TSESTree.CallExpression): boolean => {
         if (!node) return false
         if (containsNode(node, call.topNode) || containsNode(node, call.node)) return true
-        if (call.varName !== null && referencesIdentifier(node, call.varName)) return true
+        if (
+          call.boundVar !== null &&
+          tracker.isAssertionInWindow(call.boundVar, assertNode) &&
+          referencesIdentifier(node, call.boundVar.varName)
+        ) {
+          return true
+        }
         if (
           call.catchScope !== null &&
           containsNode(call.catchScope.handlerBody, node) &&
@@ -627,14 +628,14 @@ function extractEndpointsFromTestBody(
 
         if (SET_CONTAIN_MATCHERS.has(a.matcher)) {
           const argText = sliceRange(source, arg0)
-          if (isTied(arg0) && /status/i.test(argText)) {
+          if (isTied(arg0, a.node) && /status/i.test(argText)) {
             const nums = numericArrayLiteral(a.subject)
             const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
             if (rep !== null) { status = rep; break }
           }
         }
 
-        if (!isTied(a.subject)) continue
+        if (!isTied(a.subject, a.node)) continue
 
         if (STATUS_MATCHERS.has(a.matcher) && /status/i.test(subjectText) && arg0?.type === 'Literal' && typeof arg0.value === 'number') {
           status = arg0.value
@@ -716,7 +717,7 @@ export function extractVitestEndpoints(source: string, filePath: string, prePars
 
 function augmentTestCaseForVitest(
   tc: PlaywrightTestCase,
-  callbackBody: TSESTree.BlockStatement,
+  callbackBody: TSESTree.BlockStatement | TSESTree.Expression,
   supertestExpects: SupertestExpectInfo[],
   source: string
 ): void {
@@ -789,8 +790,8 @@ export function parseVitestApi(
   const fileReceiverTypes = tsIndex ? extractReceiverTypes(ast) : undefined
 
   const bindings = collectHttpBindings(ast)
-  const testDataByNode = new Map<TSESTree.CallExpression, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement }>()
-  const testDataByRange = new Map<string, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement }>()
+  const testDataByNode = new Map<TSESTree.CallExpression, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }>()
+  const testDataByRange = new Map<string, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }>()
   const endpoints: EndpointCoverage[] = []
 
   // Precompute per-test HTTP endpoints and Supertest .expect() chains keyed by AST node & range

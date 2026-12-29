@@ -28,9 +28,9 @@ const NAMED_ASSERTERS = new Set(['toPass'])
 const BUILTIN_ROOTS = new Set(['page', 'request', 'context', 'browser', 'test', 'expect', 'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'])
 
 /** True when the body calls into project code (page objects, helpers) that could assert on its own. */
-function callsProjectCode(body: TSESTree.BlockStatement): boolean {
+function callsProjectCode(body: TSESTree.Node): boolean {
   let found = false
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
       if (found || node.type !== 'CallExpression') return
       const root = rootIdentifierName(node)
@@ -40,9 +40,9 @@ function callsProjectCode(body: TSESTree.BlockStatement): boolean {
   return found
 }
 
-function hasAssertionCall(body: TSESTree.BlockStatement): boolean {
+function hasAssertionCall(body: TSESTree.Node): boolean {
   let found = false
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
       if (found) return
       if (node.type === 'MemberExpression') {
@@ -65,7 +65,7 @@ function hasAssertionCall(body: TSESTree.BlockStatement): boolean {
 
 function evaluateWithIndex(
   callback: TSESTree.Node,
-  body: TSESTree.BlockStatement,
+  body: TSESTree.Node,
   tsIndex: TsProjectIndex,
   fileReceiverTypes?: Map<string, string>
 ): { asserting: boolean; resolvedNone: string[] } {
@@ -75,7 +75,7 @@ function evaluateWithIndex(
   let asserting = false
   const resolvedNone: string[] = []
 
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
       if (asserting) return
       if (node.type === 'MemberExpression') {

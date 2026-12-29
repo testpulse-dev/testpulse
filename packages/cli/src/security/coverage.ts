@@ -1,5 +1,6 @@
 import type { EndpointCoverage } from '../types.js'
 import type { OpenApiTarget } from '../openapi.js'
+import { redactSecrets } from '../utils/redact.js'
 import type { TestKind } from './classify.js'
 
 export type GapSeverity = 'critical' | 'warning' | 'info'
@@ -36,7 +37,8 @@ export interface SecurityCoverageReport {
   coveragePct: number
 }
 
-const WRITE_VERBS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const WRITE_VERBS = new Set(['POST', 'PUT', 'PATCH'])
+const MUTATING_VERBS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const SEVERITY_RANK: Record<GapSeverity, number> = { critical: 0, warning: 1, info: 2 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -72,7 +74,10 @@ interface CompiledTarget {
 function compileTarget(target: OpenApiTarget): CompiledTarget {
   const cleanSpec = target.path.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
   const prefixes = [target.basePath ? esc(target.basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
-  return { target, cleanSpec, prefixRe: new RegExp(`^(?:${prefixes.join('|')})${esc(cleanSpec)}$`) }
+  const prefixRe = cleanSpec === '/'
+    ? new RegExp(`^(?:${prefixes.join('|')})/?$`)
+    : new RegExp(`^(?:${prefixes.join('|')})${esc(cleanSpec)}$`)
+  return { target, cleanSpec, prefixRe }
 }
 
 export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: EndpointCoverage[]): SecurityCoverageReport {
@@ -118,6 +123,7 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
 
     const secured = Boolean(t.secured)
     const isWrite = WRITE_VERBS.has(t.verb)
+    const isMutating = MUTATING_VERBS.has(t.verb)
     const applicable = {
       unauth: secured,
       forbidden: secured && (t.responseCodes ?? []).includes('403'),
@@ -128,17 +134,18 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
         : (t.constrainedInputs ?? []).some(i => i.startsWith('query:')),
     }
 
-    const label = `${t.verb} ${t.path}`
+    const safePath = redactSecrets(t.path)
+    const label = `${t.verb} ${safePath}`
     const check = (kind: keyof typeof applicable, gap: Omit<SecurityGap, 'verb' | 'path' | 'line' | 'rawPath'>) => {
       if (!applicable[kind]) return
       applicableChecks++
       if (covered[kind]) satisfiedChecks++
-      else gaps.push({ ...gap, verb: t.verb, path: t.path, ...(t.line ? { line: t.line } : {}), ...(t.rawPath ? { rawPath: t.rawPath } : {}) })
+      else gaps.push({ ...gap, verb: t.verb, path: safePath, ...(t.line ? { line: t.line } : {}), ...(t.rawPath ? { rawPath: redactSecrets(t.rawPath) } : {}) })
     }
 
     check('unauth', {
       check: 'missing-unauthenticated-test',
-      severity: isWrite ? 'critical' : 'warning',
+      severity: isMutating ? 'critical' : 'warning',
       detail: `${label} requires auth but no test calls it without a valid token and asserts 401`
     })
     check('forbidden', {
@@ -148,7 +155,7 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     })
     check('cross-user', {
       check: 'missing-object-level-authz-test',
-      severity: isWrite ? 'critical' : 'warning',
+      severity: isMutating ? 'critical' : 'warning',
       detail: `${label} takes an object ID but no test accesses another user's resource and asserts 403/404 (BOLA/IDOR)`
     })
     check('invalid-input', {
@@ -159,11 +166,11 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
 
     rows.push({
       verb: t.verb,
-      path: t.path,
+      path: safePath,
       secured,
       covered,
       applicable,
-      testedAt: calls.map(c => ({ file: c.file, line: c.line, scenarioName: c.scenarioName }))
+      testedAt: calls.map(c => ({ file: c.file, line: c.line, scenarioName: redactSecrets(c.scenarioName) }))
     })
   }
 
@@ -173,12 +180,13 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     const key = `${c.verb} ${c.norm}`
     if (seenUndocumented.has(key)) continue
     seenUndocumented.add(key)
+    const safeNorm = redactSecrets(c.norm)
     gaps.push({
       check: 'undocumented-endpoint-tested',
       severity: 'info',
       verb: c.verb,
-      path: c.norm,
-      detail: `${key} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`,
+      path: safeNorm,
+      detail: `${c.verb} ${safeNorm} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`,
       ...(c.file ? { testFile: c.file } : {}),
       ...(c.line ? { testLine: c.line } : {})
     })

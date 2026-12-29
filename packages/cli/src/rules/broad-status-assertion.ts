@@ -1,17 +1,23 @@
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
+import { unwrapExpectChain, unwrapTs } from '../parsers/ts-ast-utils.js'
 
 const STATUS_NAME = /^(?:http_?|response_?)?status(?:_?code)?$/i
 const STATUS_PROP = /^(?:status|statusCode)$/i
 const BOOLEAN_TRUE_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual'])
 
-function unwrapAwait(node: TSESTree.Node): TSESTree.Node {
-  return node.type === 'AwaitExpression' ? node.argument : node
-}
-
 function isStatusSubject(raw: TSESTree.Node | undefined): boolean {
   if (!raw) return false
-  const node = unwrapAwait(raw)
+  const node = unwrapTs(raw)
+  if (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression') {
+    if (node.body.type === 'BlockStatement') {
+      if (node.body.body.length === 1 && node.body.body[0].type === 'ReturnStatement') {
+        return isStatusSubject(node.body.body[0].argument ?? undefined)
+      }
+      return false
+    }
+    return isStatusSubject(node.body)
+  }
   if (node.type === 'Identifier') return STATUS_NAME.test(node.name)
   if (node.type === 'MemberExpression' && node.property.type === 'Identifier') {
     return STATUS_PROP.test(node.property.name)
@@ -64,40 +70,6 @@ function hasMixedStatusCodes(codes: number[]): boolean {
   const has2xx = codes.some(c => c >= 200 && c < 300)
   const has4xxOr5xx = codes.some(c => c >= 400 && c < 600)
   return has2xx && has4xxOr5xx
-}
-
-/** Walk up .not / .resolves / .to.be / .to.not.be chain from expect(...). */
-function expectChain(node: TSESTree.Node): { subject: TSESTree.Node; negated: boolean } | null {
-  let cur: TSESTree.Node = node
-  let negated = false
-  for (let i = 0; i < 20; i++) {
-    if (cur.type === 'CallExpression' && cur.callee.type === 'Identifier' && cur.callee.name === 'expect') {
-      const subject = cur.arguments[0] as TSESTree.Node | undefined
-      return subject ? { subject, negated } : null
-    }
-    if (
-      cur.type === 'CallExpression' &&
-      cur.callee.type === 'MemberExpression' &&
-      cur.callee.object.type === 'Identifier' &&
-      cur.callee.object.name === 'expect' &&
-      cur.callee.property.type === 'Identifier' &&
-      cur.callee.property.name === 'soft'
-    ) {
-      const subject = cur.arguments[0] as TSESTree.Node | undefined
-      return subject ? { subject, negated } : null
-    }
-    if (cur.type === 'MemberExpression') {
-      if (cur.property.type === 'Identifier' && cur.property.name === 'not') negated = !negated
-      cur = cur.object as TSESTree.Node
-      continue
-    }
-    if (cur.type === 'CallExpression' && cur.callee.type === 'MemberExpression') {
-      cur = cur.callee.object as TSESTree.Node
-      continue
-    }
-    return null
-  }
-  return null
 }
 
 function isItsStatusChain(node: TSESTree.Node): boolean {
@@ -213,7 +185,7 @@ export function broadStatusAssertion(node: TSESTree.Node): Issue[] {
     node.property.type === 'Identifier' &&
     node.property.name === 'true'
   ) {
-    const chain = expectChain(node.object as TSESTree.Node)
+    const chain = unwrapExpectChain(node.object as TSESTree.Node)
     if (!chain || chain.negated) return []
     const rangeDetail = checkBroadRangeExpr(chain.subject)
     if (rangeDetail) return [makeIssue(rangeDetail, line)]
@@ -235,8 +207,8 @@ export function broadStatusAssertion(node: TSESTree.Node): Issue[] {
   const matcher = node.callee.property.name
   const args = node.arguments as TSESTree.Node[]
 
-  // Cypress: .its('status').should('be.lt' | 'be.below' | 'be.lessThan' | 'be.lte' | 'be.most' | 'be.oneOf', ...)
-  if (matcher === 'should' && isItsStatusChain(node.callee.object as TSESTree.Node)) {
+  // Cypress: .its('status').should(...) or .and('be.lt' | 'be.below' | 'be.lessThan' | 'be.lte' | 'be.most' | 'be.oneOf', ...)
+  if ((matcher === 'should' || matcher === 'and') && isItsStatusChain(node.callee.object as TSESTree.Node)) {
     const chainer = args[0]?.type === 'Literal' && typeof args[0].value === 'string' ? args[0].value : null
     if (!chainer || chainer.startsWith('not.')) return []
     if (chainer === 'be.lt' || chainer === 'be.below' || chainer === 'be.lessThan') {
@@ -252,7 +224,7 @@ export function broadStatusAssertion(node: TSESTree.Node): Issue[] {
     return []
   }
 
-  const chain = expectChain(node.callee.object as TSESTree.Node)
+  const chain = unwrapExpectChain(node.callee.object as TSESTree.Node)
   if (!chain || chain.negated) return []
   const { subject } = chain
 

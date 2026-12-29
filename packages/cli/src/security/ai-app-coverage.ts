@@ -106,32 +106,70 @@ function stripMarkedBlocks(text: string, markerRe: RegExp, openCh: string, close
   return out
 }
 
+function findJavaBodyOpenBrace(text: string, from: number): { openIdx: number; nextIdx: number } {
+  let i = from
+  while (i < text.length) {
+    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: false })
+    if (litEnd !== null) { i = litEnd; continue }
+    const ch = text[i]
+    if (ch === '(') { i = skipBalancedBlock(text, i, '(', ')', false); continue }
+    if (ch === '{') return { openIdx: i, nextIdx: i }
+    if (ch === ';') return { openIdx: -1, nextIdx: i + 1 }
+    i++
+  }
+  return { openIdx: -1, nextIdx: text.length }
+}
+
+function stripJavaSkippedBlocks(text: string): string {
+  const markerRe = /@(?:Disabled|Ignore)\b/y
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: false })
+    if (litEnd !== null) {
+      out += text.slice(i, litEnd)
+      i = litEnd
+      continue
+    }
+    markerRe.lastIndex = i
+    const m = markerRe.exec(text)
+    if (m) {
+      const { openIdx, nextIdx } = findJavaBodyOpenBrace(text, m.index + m[0].length)
+      out += '\n'
+      i = openIdx === -1 ? nextIdx : skipBalancedBlock(text, openIdx, '{', '}', false)
+      continue
+    }
+    out += text[i]
+    i++
+  }
+  return out
+}
+
 function stripSkippedTests(text: string, filePath: string): string {
   if (/\.feature$/i.test(filePath)) {
     const lines = text.split(/\r?\n/)
     const out: string[] = []
     let pendingIgnore = false
     let skippingScenario = false
+    let skippingExamples = false
     for (const line of lines) {
       const trimmed = line.trim()
       if (trimmed.startsWith('@')) {
         const hasIgnore = trimmed.split(/\s+/).some(t => t.toLowerCase() === '@ignore')
-        if (skippingScenario) {
-          skippingScenario = false
-          pendingIgnore = hasIgnore
-        } else {
-          pendingIgnore = pendingIgnore || hasIgnore
-        }
-        if (!pendingIgnore) out.push(line)
+        skippingExamples = false
+        pendingIgnore = pendingIgnore || hasIgnore
+        if (!pendingIgnore && !skippingScenario) out.push(line)
         continue
       }
       if (/^Feature:/i.test(trimmed)) {
         if (pendingIgnore) return ''
         skippingScenario = false
+        skippingExamples = false
         out.push(line)
         continue
       }
       if (/^Scenario(?: Outline)?:/i.test(trimmed)) {
+        skippingExamples = false
         if (pendingIgnore) {
           skippingScenario = true
           pendingIgnore = false
@@ -141,10 +179,26 @@ function stripSkippedTests(text: string, filePath: string): string {
         out.push(line)
         continue
       }
-      if (/^Background:/i.test(trimmed)) {
-        skippingScenario = false
+      if (/^Examples:/i.test(trimmed)) {
+        if (pendingIgnore || skippingScenario) {
+          skippingExamples = true
+          pendingIgnore = false
+          continue
+        }
+        skippingExamples = false
         out.push(line)
         continue
+      }
+      if (/^Background:/i.test(trimmed)) {
+        pendingIgnore = false
+        skippingScenario = false
+        skippingExamples = false
+        out.push(line)
+        continue
+      }
+      if (skippingExamples) {
+        if (trimmed === '' || trimmed.startsWith('|')) continue
+        skippingExamples = false
       }
       if (!skippingScenario) out.push(line)
     }
@@ -152,7 +206,7 @@ function stripSkippedTests(text: string, filePath: string): string {
   }
 
   if (/\.java$/i.test(filePath)) {
-    return stripMarkedBlocks(text, /@(?:Disabled|Ignore)\b/y, '{', '}', false)
+    return stripJavaSkippedBlocks(text)
   }
 
   if (/\.py$/i.test(filePath)) {
@@ -178,7 +232,13 @@ function stripSkippedTests(text: string, filePath: string): string {
     return out.join('\n')
   }
 
-  return stripMarkedBlocks(text, /(?<![.\w$])(?:(?:test|it|describe)\.(?:skip|fixme)|xit|xtest)\s*\(/y, '(', ')', true)
+  return stripMarkedBlocks(
+    text,
+    /(?<![.\w$])(?:(?:(?:test|it)\.)?describe\.(?:skip|fixme)|(?:test|it)\.(?:skip|fixme|todo)|xit|xtest|xdescribe)\s*\(/y,
+    '(',
+    ')',
+    true
+  )
 }
 
 export function analyseAiAppCoverage(files: Array<{ file: string; text: string }>): AiAppReport {

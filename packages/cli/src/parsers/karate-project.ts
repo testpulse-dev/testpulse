@@ -6,12 +6,12 @@ import { isIgnored, parseFeature, type KarateScenario, type KarateFeature, type 
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
 export const ASSERTION_TOKENS = /\b(match|status|assert|responseStatus)\b|\bretry\s+until\b/
-const CLASSPATH_CALL = /call\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
-const READ_FEATURE_CALL = /call\s+(?:read\s*\(\s*)?['"](?:classpath:([^'"]+?)|([^'":]+?\.feature))['"]/g
+const CLASSPATH_CALL = /\bcall(?:once)?\s+(?:read\s*\(\s*)?['"]classpath:([^'"]+?)['"]/g
+const READ_FEATURE_CALL = /\bcall(?:once)?\s+(?:read\s*\(\s*)?['"](?:classpath:([^'"]+?)|([^'":]+?\.feature))['"]/g
 const HELPER_ASSIGNMENT = /^\*\s*(?:set|def)\s+([\w.]+)\s*=\s*read\s*\(\s*['"]classpath:([^'"]+?)['"]\s*\)/
 const HELPER_ALIAS = /^\*\s*def\s+([\w$]+)\s*=\s*([\w.$]+)\s*$/
-const HELPER_CALL = /\bcall\s+([a-zA-Z_$][\w.$]*)(?=\s|\{|$)/g
-const HAS_CALL_STEP = /\bcall\s+(?:read\s*\(|[a-zA-Z_$][\w.$]*)/
+const HELPER_CALL = /\bcall(?:once)?\s+([a-zA-Z_$][\w.$]*)(?=\s|\{|$)/g
+const HAS_CALL_STEP = /\bcall(?:once)?\s+(?:read\s*\(|[a-zA-Z_$][\w.$]*)/
 
 const URL_STEP = /^url\s+(.+)$/i
 const ONLY_PATH_STEP = /^path\s+(.+)$/i
@@ -294,9 +294,9 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
             else if (m[2]) relativeRefs.push(m[2])
           }
 
-          if (!/call\s+read\s*\(/.test(step.text)) {
-            const helpRe = /\bcall\s+([a-zA-Z_$][\w.$]*)(?=\s|\{|$)/g
-            while ((m = helpRe.exec(step.text)) !== null) {
+          if (!/\bcall(?:once)?\s+read\s*\(/.test(step.text)) {
+            HELPER_CALL.lastIndex = 0
+            while ((m = HELPER_CALL.exec(step.text)) !== null) {
               if (m[1].includes('.')) helperRefs.push(m[1])
             }
           }
@@ -402,7 +402,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
   const extractHelperCalls = (scenario: KarateScenario): string[] => {
     const ids: string[] = []
     for (const step of scenario.steps) {
-      if (/call\s+read\s*\(/.test(step.text)) continue
+      if (/\bcall(?:once)?\s+read\s*\(/.test(step.text)) continue
       HELPER_CALL.lastIndex = 0
       let m: RegExpExecArray | null
       while ((m = HELPER_CALL.exec(step.text)) !== null) {

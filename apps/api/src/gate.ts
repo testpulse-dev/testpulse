@@ -18,7 +18,7 @@ declare module 'fastify' {
 }
 
 /** Routes reachable without credentials. Login itself is protected by the failure limiter. */
-const PUBLIC = new Set(['/api/admin/session', '/api/admin/login', '/api/admin/mfa/status'])
+const PUBLIC = new Set(['/api/admin/session', '/api/admin/login'])
 
 /** Explicit fail-closed GET/HEAD allowlist when DEMO_READ_ONLY=true (plus /api/admin/session). */
 export const DEMO_ALLOWED_GET_ROUTES = new Set([
@@ -73,6 +73,12 @@ function adminOnly(method: string, route: string): boolean {
   if (route === '/api/projects/:slug/codebase-scan') return true // LLM extraction over source code
   if (route === '/api/projects/:slug/gap-analyze') return true // burns LLM credits
   if (route === '/api/projects/:slug/digest/send') return true // outbound Slack message
+  if (
+    (route === '/api/projects/:slug/ignores' || route === '/api/projects/:slug/ignores/:fingerprint') &&
+    method !== 'GET' &&
+    method !== 'HEAD'
+  ) return true // mutating ignore rules requires admin session
+  if (route === '/api/projects/:slug/docs/:docId' && method === 'DELETE') return true // deleting docs requires admin session
   return false
 }
 

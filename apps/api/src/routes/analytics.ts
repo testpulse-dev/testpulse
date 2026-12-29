@@ -33,8 +33,46 @@ const RETRY_RULES = [
   'karate-explicit-sleep'
 ]
 
-export async function analyticsRoutes(app: FastifyInstance) {
+export interface AnalyticsDeps {
+  findProject?: typeof findProjectBySlug
+  getLatestRun?: (projectId: string) => Promise<{
+    id: string
+    createdAt: Date | string
+    score: number
+    criticalIssues: number
+  } | undefined>
+  computeHealth?: typeof computeHealthForRun
+}
+
+export function formatHealthResponse(
+  latestRun: { id: string; createdAt: Date | string },
+  health: Awaited<ReturnType<typeof computeHealthForRun>>
+) {
+  return {
+    score: health.score,
+    components: health.components,
+    basedOn: {
+      runId: latestRun.id,
+      createdAt: latestRun.createdAt,
+      totalScenariosTracked: health.totalScenariosTracked,
+      coverageTargets: health.coverageTargets
+    }
+  }
+}
+
+export async function analyticsRoutes(app: FastifyInstance, opts: AnalyticsDeps = {}) {
   app.addHook('preHandler', requireAuth)
+  const lookupProject = opts.findProject ?? findProjectBySlug
+  const computeHealth = opts.computeHealth ?? computeHealthForRun
+  const lookupLatestRun = opts.getLatestRun ?? (async (projectId: string) => {
+    const [latest] = await db
+      .select()
+      .from(runs)
+      .where(eq(runs.projectId, projectId))
+      .orderBy(desc(runs.createdAt), desc(runs.id))
+      .limit(1)
+    return latest
+  })
 
   app.get('/api/projects/:slug/slowest', async (req, reply) => {
     const { slug } = req.params as { slug: string }
@@ -118,33 +156,18 @@ export async function analyticsRoutes(app: FastifyInstance) {
 
   app.get('/api/projects/:slug/health', async (req, reply) => {
     const { slug } = req.params as { slug: string }
-    const project = await findProjectBySlug(slug)
+    const project = await lookupProject(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
 
-    const [latestRun] = await db
-      .select()
-      .from(runs)
-      .where(eq(runs.projectId, project.id))
-      .orderBy(desc(runs.createdAt), desc(runs.id))
-      .limit(1)
-
+    const latestRun = await lookupLatestRun(project.id)
     if (!latestRun) return { score: null, note: 'no runs yet', components: [] }
 
     const runCreatedAt = latestRun.createdAt instanceof Date ? latestRun.createdAt : new Date(latestRun.createdAt)
-    const { score, components, totalScenariosTracked, coverageTargets } = await computeHealthForRun(
+    const health = await computeHealth(
       project.id, latestRun.id, runCreatedAt, latestRun.score, latestRun.criticalIssues
     )
 
-    return {
-      score,
-      components,
-      basedOn: {
-        runId: latestRun.id,
-        createdAt: latestRun.createdAt,
-        totalScenariosTracked,
-        coverageTargets
-      }
-    }
+    return formatHealthResponse(latestRun, health)
   })
 
   app.get('/api/projects/:slug/health-trend', async (req, reply) => {

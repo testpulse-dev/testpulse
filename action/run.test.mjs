@@ -62,7 +62,7 @@ test('inputs are validated: option injection, bad numbers, bad refs, bad version
   for (const bad of ['1.0.0; rm -rf /', '$(x)', 'a b']) assert.throws(() => parseInputs({ TP_VERSION: bad }), /testpulse-version/, bad)
   assert.throws(() => parseInputs({ TP_API_URL: 'https://x.example' }), /together/)
   assert.throws(() => parseInputs({ TP_API_URL: 'http://x.example', TP_PROJECT: 'p' }), /https/)
-  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.6.0'])
+  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.6.1'])
   assert.equal(parseInputs({ TP_VERSION: 'latest' }).version, 'latest')
   assert.equal(parseInputs({ TP_FAIL_ON_SECURITY_GAP: 'critical', TP_MIN_SECURITY_COVERAGE: '75' }).minSecurityCoverage, 75)
 })

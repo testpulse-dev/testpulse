@@ -3,7 +3,7 @@ import { and, desc, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { ignores } from '../db/schema.js'
-import { requireAuth } from '../gate.js'
+import { requireAdmin, requireAuth } from '../gate.js'
 import { findProjectBySlug } from '../services/projects.js'
 
 const addIgnoreSchema = z.object({
@@ -31,6 +31,7 @@ export async function ignoresRoutes(app: FastifyInstance) {
   })
 
   app.post('/api/projects/:slug/ignores', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug } = req.params as { slug: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }
@@ -64,6 +65,7 @@ export async function ignoresRoutes(app: FastifyInstance) {
   })
 
   app.delete('/api/projects/:slug/ignores/:fingerprint', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug, fingerprint } = req.params as { slug: string; fingerprint: string }
     const project = await findProjectBySlug(slug)
     if (!project) { reply.code(404); return { error: 'project not found' } }

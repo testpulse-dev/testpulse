@@ -1,6 +1,8 @@
-import { readFile } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import yaml from 'js-yaml'
 
+const MAX_OPENAPI_BYTES = 10 * 1024 * 1024
+const MAX_SCHEMA_VISITS = 5_000
 const VERBS = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'trace']
 
 export interface OpenApiTarget {
@@ -70,31 +72,46 @@ function deref(root: Json, node: Json | undefined, depth = 0, seen = new Set<str
 
 const CONSTRAINT_KEYS = ['format', 'maxLength', 'minLength', 'enum', 'minimum', 'maximum', 'pattern', 'maxItems', 'minItems']
 
-function schemaConstraints(root: Json, schema: Json | undefined, name: string, out: string[], depth = 0, seen = new Set<object>()): void {
+function schemaConstraints(
+  root: Json,
+  schema: Json | undefined,
+  name: string,
+  out: string[],
+  depth = 0,
+  visited = new Map<object, Set<string>>(),
+  budget = { visits: 0 }
+): void {
+  if (budget.visits >= MAX_SCHEMA_VISITS) return
   const sc = deref(root, schema)
-  if (!sc || typeof sc !== 'object' || depth > 6 || seen.has(sc)) return
-  seen.add(sc)
-  try {
-    if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
-    for (const comb of ['allOf', 'oneOf', 'anyOf'] as const) {
-      if (Array.isArray(sc[comb])) {
-        for (const sub of sc[comb]) {
-          schemaConstraints(root, sub, name, out, depth + 1, seen)
-        }
-      }
-    }
-    if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
-      const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
-      for (const [prop, child] of Object.entries<Json>(sc.properties)) {
-        const before = out.length
-        schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1, seen)
-        if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
-      }
-    }
-    if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1, seen)
-  } finally {
-    seen.delete(sc)
+  if (!sc || typeof sc !== 'object' || depth > 6) return
+  let seenNames = visited.get(sc)
+  if (seenNames?.has(name)) return
+  if (!seenNames) {
+    seenNames = new Set<string>()
+    visited.set(sc, seenNames)
   }
+  seenNames.add(name)
+  budget.visits++
+
+  if (CONSTRAINT_KEYS.some(k => sc[k] !== undefined)) out.push(name)
+  for (const comb of ['allOf', 'oneOf', 'anyOf'] as const) {
+    if (Array.isArray(sc[comb])) {
+      for (const sub of sc[comb]) {
+        if (budget.visits >= MAX_SCHEMA_VISITS) return
+        schemaConstraints(root, sub, name, out, depth + 1, visited, budget)
+      }
+    }
+  }
+  if (sc.properties && typeof sc.properties === 'object' && !Array.isArray(sc.properties)) {
+    const required = new Set<string>(Array.isArray(sc.required) ? sc.required : [])
+    for (const [prop, child] of Object.entries<Json>(sc.properties)) {
+      if (budget.visits >= MAX_SCHEMA_VISITS) return
+      const before = out.length
+      schemaConstraints(root, child, `${name}.${prop}`, out, depth + 1, visited, budget)
+      if (out.length === before && required.has(prop)) out.push(`${name}.${prop}`)
+    }
+  }
+  if (sc.items && typeof sc.items === 'object') schemaConstraints(root, sc.items, `${name}[]`, out, depth + 1, visited, budget)
 }
 
 function constrainedInputsOf(root: Json, pathItem: Json, op: Json): string[] {
@@ -300,6 +317,10 @@ export function parseOpenApiContent(raw: string, isJson: boolean): OpenApiTarget
 }
 
 export async function parseOpenApiFile(filePath: string): Promise<OpenApiTarget[]> {
+  const st = await stat(filePath)
+  if (st.size > MAX_OPENAPI_BYTES) {
+    throw new Error(`OpenAPI spec ${filePath} exceeds ${MAX_OPENAPI_BYTES} byte limit`)
+  }
   const raw = await readFile(filePath, 'utf-8')
   return parseOpenApiContent(raw, filePath.endsWith('.json'))
 }

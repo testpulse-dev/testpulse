@@ -43,8 +43,10 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
-    with: { fetch-depth: 0 }
-  - uses: testpulse-dev/testpulse@v0.6.0
+    with:
+      fetch-depth: 0
+      persist-credentials: false
+  - uses: testpulse-dev/testpulse@v0.6.1
     with:
       path: ./e2e
       min-score: 60
@@ -57,7 +59,7 @@ Suppress findings inline (`// testpulse-disable-next-line <rule> -- <reason>` or
 
 ## Privacy
 
-Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to your own Testpulse server. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
+Analysis runs locally and nothing is uploaded unless you pass `--push <url>` to your own Testpulse server. Uploads require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`) even without an authentication token, and reject HTTP redirects.
 `judge` sends test code (credentials redacted, wrapped in per-call random prompt isolation boundaries) to Anthropic or any OpenAI-compatible endpoint (OpenAI, Gemini, local Ollama), and only when you run that command.
 `mcp` runs locally over stdio with workspace path confinement and secret redaction.
 `audit-mcp --stdio` starts the command you give it on your machine.

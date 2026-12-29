@@ -1,8 +1,10 @@
+import { execFileSync } from 'child_process'
 import { existsSync, readFileSync } from 'fs'
-import { mkdir, readdir, readFile, writeFile } from 'fs/promises'
+import { mkdir, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { createBaselineFile, writeBaselineFile } from '../utils/baseline.js'
+import { DEFAULT_SKIPPED_DIRS, walkFiles } from '../utils/walk.js'
 import { canonical, parseStrictArgs, reportRoot } from './shared.js'
 
 const CLI_VERSION: string = (() => {
@@ -24,7 +26,8 @@ Options:
   --baseline   also generate an initial .testpulse/baseline.json for existing findings
   --force      overwrite an existing .testpulse/config.json`
 
-const SKIPPED = new Set(['node_modules', '.git', 'dist', 'build', 'target', 'playwright-report', 'test-results', '.testpulse'])
+const SKIPPED = new Set([...DEFAULT_SKIPPED_DIRS, '.testpulse'])
+const MAX_DETECT_FILE_BYTES = 2 * 1024 * 1024
 const OPENAPI_RE = /^(?:openapi|swagger)\.(?:ya?ml|json)$/i
 
 export interface DetectedProject {
@@ -44,16 +47,14 @@ function topBucket(relPath: string): string {
 }
 
 export async function detectProjectLayout(rootDir: string): Promise<DetectedProject> {
-  const entries = await readdir(rootDir, { recursive: true })
+  const walked = await walkFiles(rootDir, { skipDirs: SKIPPED, maxBytes: MAX_DETECT_FILE_BYTES })
   const frameworks = new Set<string>()
   const dirCounts = new Map<string, number>()
   const openapiCandidates: string[] = []
 
-  for (const raw of entries) {
-    if (typeof raw !== 'string') continue
-    const norm = raw.replace(/\\/g, '/')
+  for (const { absolutePath, relPath } of walked) {
+    const norm = relPath.replace(/\\/g, '/')
     const parts = norm.split('/')
-    if (parts.some(p => SKIPPED.has(p))) continue
 
     const base = parts[parts.length - 1]
     if (OPENAPI_RE.test(base)) {
@@ -66,7 +67,7 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
       matchedFrameworks.push('cypress')
     } else if (norm.endsWith('.spec.ts') || norm.endsWith('.spec.tsx')) {
       try {
-        const text = await readFile(path.join(rootDir, raw), 'utf-8')
+        const text = await readFile(absolutePath, 'utf-8')
         if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
         else matchedFrameworks.push('playwright')
       } catch {
@@ -76,7 +77,7 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
       matchedFrameworks.push('karate/cucumber')
     } else if (/\.(?:e2e|pw|test|api|int)\.[cm]?[jt]sx?$/.test(norm)) {
       try {
-        const text = await readFile(path.join(rootDir, raw), 'utf-8')
+        const text = await readFile(absolutePath, 'utf-8')
         if (/@playwright\/test/.test(text)) matchedFrameworks.push('playwright')
         else if (/@cucumber\/cucumber/.test(text)) matchedFrameworks.push('cucumber')
         else if (/\bcy\.(?:visit|get|request|intercept|contains)\s*\(|from\s+['"]cypress['"]/.test(text)) matchedFrameworks.push('cypress')
@@ -86,7 +87,7 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
       } catch { /* ignore unreadable */ }
     } else if (norm.endsWith('.java')) {
       try {
-        const text = await readFile(path.join(rootDir, raw), 'utf-8')
+        const text = await readFile(absolutePath, 'utf-8')
         if (/io\.cucumber\.java/.test(text)) matchedFrameworks.push('cucumber-java')
         if (/org\.openqa\.selenium/.test(text)) matchedFrameworks.push('selenium-java')
         if (/io\.restassured/.test(text)) matchedFrameworks.push('rest-assured')
@@ -115,7 +116,29 @@ export async function detectProjectLayout(rootDir: string): Promise<DetectedProj
   }
 }
 
-export function renderWorkflowYaml(testDir: string, openapiFile: string | null): string {
+export function detectDefaultBranch(rootDir: string): string {
+  try {
+    const sym = execFileSync('git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], {
+      cwd: rootDir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (sym) return sym.replace(/^origin\//, '')
+  } catch { /* fall through */ }
+  for (const candidate of ['main', 'master']) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', candidate], {
+        cwd: rootDir,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      })
+      return candidate
+    } catch { /* try next */ }
+  }
+  return 'main'
+}
+
+export function renderWorkflowYaml(testDir: string, openapiFile: string | null, defaultBranch = 'main'): string {
   const lines = [
     'name: Testpulse',
     'on: [pull_request]',
@@ -136,7 +159,7 @@ export function renderWorkflowYaml(testDir: string, openapiFile: string | null):
     `      - uses: testpulse-dev/testpulse@v${CLI_VERSION}`,
     '        with:',
     `          path: ${testDir}`,
-    '          changed-since: origin/main',
+    `          changed-since: origin/${defaultBranch}`,
     '          upload-sarif: true'
   ]
   if (openapiFile) {
@@ -198,6 +221,6 @@ export async function runInit(argv: string[]): Promise<void> {
   }
 
   console.log('\nAdd this workflow to .github/workflows/testpulse.yml:\n')
-  console.log(renderWorkflowYaml(detected.primaryTestDir, detected.openapiFile))
+  console.log(renderWorkflowYaml(detected.primaryTestDir, detected.openapiFile, detectDefaultBranch(rootDir)))
   console.log()
 }

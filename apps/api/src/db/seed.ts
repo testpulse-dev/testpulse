@@ -8,6 +8,7 @@ import {
   coverageTargets,
   gapSuggestions
 } from './schema.js'
+import { scoreHealthComponents } from '../services/health.js'
 
 const PROJECT_SLUG = 'demo-acme-bank'
 const PROJECT_NAME = 'Acme demo data'
@@ -186,7 +187,19 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
     console.log(`✓ ${targetRows.length} coverage targets`)
 
     console.log('⏳ seeding runs + endpoints + issues…')
+    const coveredKeys = new Set<string>()
     for (const r of RUNS) {
+      for (const e of r.endpointsCovered) coveredKeys.add(`${e.verb} ${e.path}`)
+      const coveragePercent = DEMO_TARGETS.length > 0
+        ? Math.round((coveredKeys.size / DEMO_TARGETS.length) * 100)
+        : null
+      const { score: healthScore } = scoreHealthComponents({
+        staticScore: r.score,
+        coveragePercent,
+        flakyCount: 0,
+        regressionCount: 0,
+        criticals: r.critical
+      })
       const createdAt = new Date(Date.now() - r.daysAgo * 24 * 60 * 60 * 1000)
       const totalIssues = r.critical + r.warning + r.info
       const [run] = await tx
@@ -196,6 +209,7 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
           commitSha: r.commitSha,
           branch: r.branch,
           score: r.score,
+          healthScore,
           totalIssues,
           criticalIssues: r.critical,
           filesScanned: r.filesScanned,

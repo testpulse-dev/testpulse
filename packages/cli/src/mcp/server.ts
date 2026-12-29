@@ -9,7 +9,7 @@ import { diffOpenApiTargets, parseOpenApiContent, parseOpenApiFile } from '../op
 import { RULE_REGISTRY } from '../rule-registry.js'
 import { computeScore } from '../scoring.js'
 import { computeSecurityCoverage } from '../security/coverage.js'
-import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { isEntryInDirectoryScope, partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
 import { redactSecrets } from '../utils/redact.js'
 import { isInsideBoundary } from '../utils/walk.js'
 
@@ -232,8 +232,13 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   if (!skipBaseline && outcome.config.baselinePath) {
     const baseline = await readBaselineFile(outcome.config.baselinePath)
     if (baseline) {
-      const partialScan = Boolean(onlyFiles && onlyFiles.length > 0) || targetDir !== realRoot
-      const part = partitionWithBaseline(outcome.results, baseline, { partialScan })
+      const baselineRoot = path.dirname(path.dirname(outcome.config.baselinePath))
+      const targetIsFile = await stat(targetDir).then(st => st.isFile()).catch(() => false)
+      const partialScan = Boolean(onlyFiles && onlyFiles.length > 0) || targetIsFile || !isInsideBoundary(targetDir, baselineRoot)
+      const part = partitionWithBaseline(outcome.results, baseline, {
+        partialScan,
+        inScope: entry => isEntryInDirectoryScope(entry.file, targetDir, baselineRoot)
+      })
       activeResults = part.newResults
       baselineSummary = {
         existing: part.existingCount,
@@ -259,6 +264,9 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   const critical = allIssues.filter(i => i.severity === 'critical').length
   const warning = allIssues.filter(i => i.severity === 'warning').length
   const info = allIssues.filter(i => i.severity === 'info').length
+  const parseErrors = activeResults
+    .filter(r => Boolean(r.parseError))
+    .map(r => ({ file: path.relative(realRoot, r.file).replace(/\\/g, '/'), error: r.parseError! }))
   const clean = activeResults.filter(r => r.issues.length === 0 && !r.parseError).length
   const details = computeScore({
     tests: activeResults.reduce((n, r) => n + (r.tests ?? 0), 0),
@@ -266,7 +274,8 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
     cleanFiles: clean,
     critical,
     warning,
-    info
+    info,
+    parseErrors: parseErrors.length
   })
 
   const sevRank = { critical: 0, warning: 1, info: 2 } as const
@@ -286,6 +295,7 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
     suppressed: outcome.suppressed,
     inlineSuppressed: outcome.inlineSuppressed,
     ...(baselineSummary ? { baseline: baselineSummary } : {}),
+    ...(parseErrors.length > 0 ? { parseErrors } : {}),
     truncated,
     findings
   })

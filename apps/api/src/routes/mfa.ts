@@ -178,7 +178,8 @@ export async function mfaRoutes(app: FastifyInstance, opts: MfaDeps = {}) {
   const store = opts.store ?? defaultMfaStore
   const now = opts.now ?? Date.now
 
-  app.get('/api/admin/mfa/status', async () => {
+  app.get('/api/admin/mfa/status', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const settings = await store.getSettings()
     return { enabled: Boolean(settings?.mfaEnabled) }
   })

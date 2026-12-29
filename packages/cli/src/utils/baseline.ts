@@ -1,6 +1,31 @@
-import { mkdir, readFile, writeFile } from 'fs/promises'
+import { realpathSync } from 'fs'
+import { lstat, mkdir, readFile, writeFile } from 'fs/promises'
 import path from 'path'
 import type { AnalysisResult, Issue } from '../types.js'
+import { isInsideBoundary } from './walk.js'
+
+const MAX_BASELINE_BYTES = 2 * 1024 * 1024
+
+function canonicalPath(target: string): string {
+  try {
+    return realpathSync.native(target)
+  } catch {
+    return path.resolve(target)
+  }
+}
+
+/**
+ * Returns true when a baseline or ignore entry belongs to `scanDir` relative to `rootDir`.
+ * Legacy entries without a `file` field are only in scope on full root scans.
+ */
+export function isEntryInDirectoryScope(entryFile: string | undefined, scanDir: string, rootDir: string): boolean {
+  const canonScan = canonicalPath(scanDir)
+  const canonRoot = canonicalPath(rootDir)
+  if (canonScan === canonRoot) return true
+  if (!entryFile) return false
+  const resolvedEntry = canonicalPath(path.resolve(canonRoot, entryFile.replace(/\\/g, '/')))
+  return isInsideBoundary(resolvedEntry, canonScan)
+}
 
 export interface BaselineEntry {
   fingerprint: string
@@ -55,43 +80,70 @@ export function createBaselineFile(results: AnalysisResult[], rootDir: string, n
 }
 
 export async function readBaselineFile(filePath: string): Promise<BaselineFile | null> {
+  let st
   try {
-    const raw = await readFile(filePath, 'utf-8')
-    const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    const obj = parsed as Record<string, unknown>
-    const rawEntries = Array.isArray(obj.entries)
-      ? obj.entries
-      : Array.isArray(obj.fingerprints)
-        ? obj.fingerprints
-        : null
-    if (!rawEntries) return null
-    const entries: BaselineEntry[] = []
-    for (const item of rawEntries) {
-      if (typeof item === 'string' && item.length > 0) {
-        entries.push({ fingerprint: item })
-      } else if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).fingerprint === 'string') {
-        const rec = item as Record<string, unknown>
-        const fp = rec.fingerprint as string
-        if (!fp) continue
-        entries.push({
-          fingerprint: fp,
-          ...(typeof rec.rule === 'string' ? { rule: rec.rule } : {}),
-          ...(typeof rec.file === 'string' ? { file: rec.file } : {})
-        })
-      }
+    st = await lstat(filePath)
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
+      return null
     }
-    const createdAt = typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString()
-    const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : createdAt
-    return {
-      version: 1,
-      createdAt,
-      updatedAt,
-      count: entries.length,
-      entries
+    throw new Error(`Invalid baseline file at ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Invalid baseline file at ${filePath}: not a regular file`)
+  }
+  if (st.size > MAX_BASELINE_BYTES) {
+    throw new Error(`Invalid baseline file at ${filePath}: exceeds ${MAX_BASELINE_BYTES} byte limit`)
+  }
+
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf-8')
+  } catch (err) {
+    throw new Error(`Invalid baseline file at ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw) as unknown
+  } catch (err) {
+    throw new Error(`Invalid baseline file at ${filePath}: invalid JSON (${err instanceof Error ? err.message : String(err)})`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid baseline file at ${filePath}: expected a JSON object`)
+  }
+  const obj = parsed as Record<string, unknown>
+  const rawEntries = Array.isArray(obj.entries)
+    ? obj.entries
+    : Array.isArray(obj.fingerprints)
+      ? obj.fingerprints
+      : null
+  if (!rawEntries) {
+    throw new Error(`Invalid baseline file at ${filePath}: missing "entries" or "fingerprints" array`)
+  }
+  const entries: BaselineEntry[] = []
+  for (const item of rawEntries) {
+    if (typeof item === 'string' && item.length > 0) {
+      entries.push({ fingerprint: item })
+    } else if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).fingerprint === 'string') {
+      const rec = item as Record<string, unknown>
+      const fp = rec.fingerprint as string
+      if (!fp) continue
+      entries.push({
+        fingerprint: fp,
+        ...(typeof rec.rule === 'string' ? { rule: rec.rule } : {}),
+        ...(typeof rec.file === 'string' ? { file: rec.file } : {})
+      })
     }
-  } catch {
-    return null
+  }
+  const createdAt = typeof obj.createdAt === 'string' ? obj.createdAt : new Date().toISOString()
+  const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : createdAt
+  return {
+    version: 1,
+    createdAt,
+    updatedAt,
+    count: entries.length,
+    entries
   }
 }
 
@@ -119,7 +171,7 @@ function countFingerprints(fingerprints: Iterable<string>): Map<string, number> 
 export function partitionWithBaseline(
   results: AnalysisResult[],
   baseline: BaselineFile,
-  opts: { partialScan?: boolean } = {}
+  opts: { partialScan?: boolean; inScope?: (entry: BaselineEntry) => boolean } = {}
 ): BaselinePartition {
   const remainingBase = countFingerprints(baseline.entries.map(e => e.fingerprint))
   const currentCounts = new Map<string, number>()
@@ -145,7 +197,9 @@ export function partitionWithBaseline(
 
   const resolvedFingerprints: string[] = []
   if (!opts.partialScan) {
+    const inScope = opts.inScope ?? (() => true)
     for (const entry of baseline.entries) {
+      if (!inScope(entry)) continue
       const avail = currentCounts.get(entry.fingerprint) ?? 0
       if (avail > 0) {
         currentCounts.set(entry.fingerprint, avail - 1)
@@ -166,7 +220,8 @@ export function partitionWithBaseline(
 export function pruneBaseline(
   baseline: BaselineFile,
   currentResults: AnalysisResult[],
-  now = new Date().toISOString()
+  now = new Date().toISOString(),
+  opts: { inScope?: (entry: BaselineEntry) => boolean } = {}
 ): { updated: BaselineFile; prunedCount: number } {
   const currentCounts = new Map<string, number>()
   for (const r of currentResults) {
@@ -176,8 +231,13 @@ export function pruneBaseline(
       }
     }
   }
+  const inScope = opts.inScope ?? (() => true)
   const kept: BaselineEntry[] = []
   for (const entry of baseline.entries) {
+    if (!inScope(entry)) {
+      kept.push(entry)
+      continue
+    }
     const avail = currentCounts.get(entry.fingerprint) ?? 0
     if (avail > 0) {
       currentCounts.set(entry.fingerprint, avail - 1)

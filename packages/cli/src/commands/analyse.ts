@@ -7,7 +7,10 @@ import { reporter, type BaselineSummary } from '../reporter/index.js'
 import { toHtml } from '../reporter/html.js'
 import { toMarkdown } from '../reporter/markdown.js'
 import { toJson, toSarif } from '../reporter/sarif.js'
-import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { isEntryInDirectoryScope, partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
+import { redactSecrets } from '../utils/redact.js'
+import { oneLine } from '../utils/text.js'
+import { isInsideBoundary } from '../utils/walk.js'
 import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse <path> [options]
@@ -157,18 +160,29 @@ export async function runAnalyse(argv: string[]): Promise<void> {
           ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
 
       if (baselinePath) {
-        const baseline = await readBaselineFile(baselinePath)
+        let baseline
+        try {
+          baseline = await readBaselineFile(baselinePath)
+        } catch (err) {
+          console.error(oneLine(redactSecrets(err instanceof Error ? err.message : String(err))))
+          process.exit(2)
+        }
         if (!baseline) {
           if (explicitBaselineFile || explicitBaselineFlag) {
             console.error(`Could not read baseline file at ${baselinePath}`)
             process.exit(2)
           }
         } else {
-          const partialScan =
-            Boolean(changedSince) ||
-            targetIsFile ||
-            canonical(absolutePath) !== canonical(path.dirname(path.dirname(baselinePath)))
-          const part = partitionWithBaseline(outcome.results, baseline, { partialScan })
+          const baselineRoot = canonical(
+            path.basename(path.dirname(baselinePath)) === '.testpulse'
+              ? path.dirname(path.dirname(baselinePath))
+              : (outcome.config.configDir ? path.dirname(outcome.config.configDir) : (gitRoot(absolutePath) ?? reportRoot(absolutePath)))
+          )
+          const partialScan = Boolean(changedSince) || targetIsFile || !isInsideBoundary(absolutePath, baselineRoot)
+          const part = partitionWithBaseline(outcome.results, baseline, {
+            partialScan,
+            inScope: entry => isEntryInDirectoryScope(entry.file, absolutePath, baselineRoot)
+          })
           activeResults = part.newResults
           baselineSummary = {
             existingCount: part.existingCount,

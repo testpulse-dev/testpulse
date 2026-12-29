@@ -771,3 +771,262 @@ test('Review R2: Chai property assertions satisfy no-assertion, cypress, and ts-
   assert.equal(vNoAssert.length, 1, vNoAssert.map(i => i.message).join(' | '))
   assert.match(vNoAssert[0].message, /incomplete expect\.to/)
 })
+
+// ── Wave B (v0.6.1 hardening): P0 #1, P0 #2, P0 #4 (Cypress), P1 TS/Cypress ─
+
+test('Wave B P0 #1: reused res variable does not steal status across reassignments or test.step blocks; Playwright supports AssignmentExpression', () => {
+  const pwReassign = `
+    import { test, expect } from '@playwright/test'
+    test('reused res sequential', async ({ request }) => {
+      let res = await request.get('/orders')
+      expect(res.status()).toBe(401)
+      res = await request.delete('/orders/1')
+      expect(res.status()).toBe(200)
+    })
+  `
+  const pwReassignEps = extractPlaywrightEndpoints(pwReassign, 'pw-reuse.spec.ts')
+  assert.deepEqual(
+    pwReassignEps.map(e => [e.verb, e.path, e.status, e.kinds]),
+    [
+      ['GET', '/orders', 401, ['unauth']],
+      ['DELETE', '/orders/1', 200, ['happy']],
+    ]
+  )
+
+  const pwSteps = `
+    import { test, expect } from '@playwright/test'
+    test('two steps declaring const res', async ({ request }) => {
+      await test.step('unauth read', async () => {
+        const res = await request.get('/orders')
+        expect(res.status()).toBe(401)
+      })
+      await test.step('ok delete', async () => {
+        const res = await request.delete('/orders/1')
+        expect(res.status()).toBe(200)
+      })
+    })
+  `
+  const pwStepEps = extractPlaywrightEndpoints(pwSteps, 'pw-steps.spec.ts')
+  assert.deepEqual(
+    pwStepEps.map(e => [e.verb, e.path, e.status, e.kinds]),
+    [
+      ['GET', '/orders', 401, ['unauth']],
+      ['DELETE', '/orders/1', 200, ['happy']],
+    ]
+  )
+
+  const pwStepAssign = `
+    import { test, expect } from '@playwright/test'
+    test('let res assigned in test.step', async ({ request }) => {
+      let res
+      await test.step('call orders', async () => {
+        res = await request.get('/orders')
+      })
+      expect(res.status()).toBe(401)
+    })
+  `
+  const pwStepAssignEps = extractPlaywrightEndpoints(pwStepAssign, 'pw-step-assign.spec.ts')
+  assert.deepEqual(
+    pwStepAssignEps.map(e => [e.verb, e.path, e.status, e.kinds]),
+    [['GET', '/orders', 401, ['unauth']]]
+  )
+
+  const pwShadow = `
+    import { test, expect } from '@playwright/test'
+    test('inner const res shadows outer without cutting off outer later assert', async ({ request }) => {
+      const res = await request.get('/outer')
+      await test.step('inner', async () => {
+        const res = await request.post('/inner')
+        expect(res.status()).toBe(201)
+      })
+      expect(res.status()).toBe(401)
+    })
+  `
+  const pwShadowEps = extractPlaywrightEndpoints(pwShadow, 'pw-shadow.spec.ts')
+  assert.deepEqual(
+    pwShadowEps.map(e => [e.verb, e.path, e.status]),
+    [
+      ['GET', '/outer', 401],
+      ['POST', '/inner', 201],
+    ]
+  )
+
+  const vReassign = `
+    import { it, expect } from 'vitest'
+    it('reused res sequential', async () => {
+      let res = await fetch('/orders')
+      expect(res.status).toBe(401)
+      res = await fetch('/orders/1', { method: 'DELETE' })
+      expect(res.status).toBe(200)
+    })
+    it('two block scopes declaring const res', async () => {
+      {
+        const res = await fetch('/alpha')
+        expect(res.status).toBe(401)
+      }
+      {
+        const res = await fetch('/beta', { method: 'DELETE' })
+        expect(res.status).toBe(200)
+      }
+    })
+  `
+  const vEps = extractVitestEndpoints(vReassign, 'v-reuse.api.test.ts')
+  assert.deepEqual(
+    vEps.map(e => [e.verb, e.path, e.status, e.kinds]),
+    [
+      ['GET', '/orders', 401, ['unauth']],
+      ['DELETE', '/orders/1', 200, ['happy']],
+      ['GET', '/alpha', 401, ['unauth']],
+      ['DELETE', '/beta', 200, ['happy']],
+    ]
+  )
+
+  const pwDestructureWrite = `
+    import { test, expect } from '@playwright/test'
+    test('destructured reassignment ends previous res window', async ({ request }) => {
+      let res = await request.get('/first')
+      ;({ res } = { res: await request.get('/second') })
+      expect(res.status()).toBe(401)
+    })
+  `
+  const pwDestructureEps = extractPlaywrightEndpoints(pwDestructureWrite, 'pw-destruct.spec.ts')
+  assert.deepEqual(
+    pwDestructureEps.map(e => [e.path, e.status]),
+    [
+      ['/first', null],
+      ['/second', null],
+    ]
+  )
+})
+
+test('Wave B P0 #2: concise arrow-function tests () => expr work across Playwright, Vitest/Supertest, and Cypress', () => {
+  const pwSrc = `
+    import { test } from '@playwright/test'
+    test('no assert', ({ page }) => page.goto('/'))
+  `
+  const pwOut = parsePlaywrightDetailed(pwSrc, 'concise.spec.ts')
+  assert.equal(pwOut.issues.filter(i => i.rule === 'no-assertion').length, 1)
+
+  const vSrc = `
+    import request from 'supertest'
+    import { it } from 'vitest'
+    it('lists users', () => request(app).get('/users').expect(200))
+  `
+  const vOut = parseVitestApi(vSrc, 'concise.api.test.ts', 'api')
+  assert.deepEqual(
+    vOut.endpoints.map(e => [e.verb, e.path, e.status]),
+    [['GET', '/users', 200]]
+  )
+  assert.equal(vOut.issues.filter(i => i.rule === 'no-assertion').length, 0)
+
+  const cySrc = `
+    describe('concise cy', () => {
+      it('visits', () => cy.visit('/'))
+    })
+  `
+  const cyOut = parseCypressDetailed(cySrc, 'concise.cy.ts')
+  assert.equal(cyOut.issues.filter(i => i.rule === 'no-assertion').length, 1)
+})
+
+test('Wave B P0 #4: Cypress oneOf uses normalizeHomogeneousStatusSet for mixed and [404, 403] sets', () => {
+  const src = `
+    describe('cy oneOf', () => {
+      it('mixed 401 and 500 ignored', () => {
+        cy.request({ method: 'GET', url: '/mixed', failOnStatusCode: false }).then((res) => {
+          expect(res.status).to.be.oneOf([401, 500])
+        })
+      })
+      it('chained mixed 401 and 500 ignored', () => {
+        cy.request({ method: 'GET', url: '/mixed-chain', failOnStatusCode: false })
+          .its('status')
+          .should('be.oneOf', [401, 500])
+      })
+      it('404 and 403 normalize to 403', () => {
+        cy.request({ method: 'GET', url: '/bola', failOnStatusCode: false }).then((res) => {
+          expect(res.status).to.be.oneOf([404, 403])
+        })
+      })
+      it('chained 404 and 403 normalize to 403', () => {
+        cy.request({ method: 'GET', url: '/bola-chain', failOnStatusCode: false })
+          .its('status')
+          .should('be.oneOf', [404, 403])
+      })
+    })
+  `
+  const eps = parseCypressDetailed(src, 'oneof.cy.ts').endpoints
+  assert.deepEqual(
+    eps.map(e => [e.path, e.status]),
+    [
+      ['/mixed', null],
+      ['/mixed-chain', null],
+      ['/bola', 403],
+      ['/bola-chain', 403],
+    ]
+  )
+})
+
+test('Wave B P1: bestEffortCode unwraps TS/optional/await wrappers; broad-status catches expect.poll and Cypress .and(); ts-project assert.equal checks first arg only', async () => {
+  const pwSrc = `
+    import { test, expect } from '@playwright/test'
+    test('optional and awaited status', async ({ request }) => {
+      const res = await request.get('/items')
+      expect(res?.status()).toBe(200)
+    })
+    test('awaited call status', async ({ request }) => {
+      const res = await request.get('/orders')
+      expect(await res.status()).toBe(200)
+    })
+    test('non-null and as status', async ({ request }) => {
+      const res = await request.get('/users')
+      expect((res as any)!.status()).toBe(200)
+    })
+    test('poll broad status', async ({ request }) => {
+      const res = await request.get('/poll')
+      await expect.poll(() => res.status()).toBeLessThan(500)
+    })
+  `
+  const pwOut = parsePlaywrightDetailed(pwSrc, 'p1.spec.ts')
+  const statusOnly = pwOut.issues.filter(i => i.rule === 'status-only-success')
+  assert.equal(statusOnly.length, 3, `expected 3 status-only-success hits, got: ${statusOnly.map(i => i.message).join(' | ')}`)
+  const broad = pwOut.issues.filter(i => i.rule === 'broad-status-assertion')
+  assert.equal(broad.length, 1, `expected broad-status-assertion on expect.poll, got: ${broad.map(i => i.message).join(' | ')}`)
+
+  const cySrc = `
+    describe('cy and broad status', () => {
+      it('catches .and be.lt / be.below / be.lessThan', () => {
+        cy.request('/a').its('status').should('be.a', 'number').and('be.lt', 500)
+        cy.request('/b').its('status').should('be.a', 'number').and('be.below', 500)
+        cy.request('/c').its('status').should('be.a', 'number').and('be.lessThan', 500)
+      })
+    })
+  `
+  const cyBroad = parseCypressDetailed(cySrc, 'and-broad.cy.ts').issues.filter(i => i.rule === 'broad-status-assertion')
+  assert.deepEqual(cyBroad.map(i => i.line), [4, 5, 6])
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-assert-eq-'))
+  try {
+    const helperPath = path.join(dir, 'assert-helper.ts')
+    await writeFile(helperPath, `
+      import assert from 'node:assert/strict'
+      export function checkStatusEqual(res: { status: number }) {
+        assert.equal(res.status, 200)
+      }
+      export function checkStatusStrictEqual(res: { status: number }) {
+        assert.strictEqual(res.status, 200)
+      }
+      export function checkStatusDeepEqual(res: { status: number }) {
+        assert.deepEqual(res.status, 200)
+      }
+      export function checkBodyEqual(res: { body: { id: number } }) {
+        assert.strictEqual(res.body.id, 1)
+      }
+    `)
+    const idx = await buildTsProjectIndex([helperPath])
+    assert.equal(idx.assertsBody(null, 'checkStatusEqual'), 'no')
+    assert.equal(idx.assertsBody(null, 'checkStatusStrictEqual'), 'no')
+    assert.equal(idx.assertsBody(null, 'checkStatusDeepEqual'), 'no')
+    assert.equal(idx.assertsBody(null, 'checkBodyEqual'), 'yes')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

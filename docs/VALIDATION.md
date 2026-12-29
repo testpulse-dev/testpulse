@@ -83,10 +83,10 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
 
 | Project | Framework | Security coverage |
 | --- | --- | --- |
-| bookings | Playwright | 45% (5/11) |
-| bookstore | Karate | 59% (10/17) |
+| bookings | Playwright | 50% (5/10) |
+| bookstore | Karate | 63% (10/16) |
 | users ("quick" prompt) | Playwright | 25% (3/12) |
-| holdout/inventory | Playwright | 77% (10/13) |
+| holdout/inventory | Playwright | 83% (10/12) |
 | holdout/tickets | Karate | 67% (10/15) |
 
 The generators wrote correct happy-path tests and a fair number of 401/403 tests, but most BOLA/IDOR ("another user's resource") and
@@ -98,7 +98,7 @@ variables (`path 'tickets', ticketId, 'comments'`) were not extracted, producing
 Fixed; also path-parameter-only constraints no longer count as "input validation" for GET/DELETE. Later, supporting template-literal
 test titles in Playwright (`test(\`returns 400 for ${label}\`, ...)`) recovered two previously dropped invalid-input suites in
 `holdout/inventory` (`POST /items` and `POST /movements`), moving it from 62% (8/13) to 77% (10/13). Only three original claims were
-spot-checked, so the matrix is not verified beyond that.
+spot-checked, so the matrix is not verified beyond that. In `v0.6.1`, excluding `DELETE` from `WRITE_VERBS` input-validation checks removed inapplicable `DELETE` input checks, moving `bookings` from 45% (5/11) to 50% (5/10), `bookstore` from 59% (10/17) to 63% (10/16), and `holdout/inventory` from 77% (10/13) to 83% (10/12).
 
 ## Selenium (Java): early, thin evidence
 
@@ -163,5 +163,5 @@ The `v0.6.0` additions expand framework coverage and precision on TypeScript/Jav
 - **`broad-status-assertion` (`warning`, enabled by default):** Flags ranges like `< 500` or `<= 400` and mixed 2xx/4xx/5xx sets (`[200, 404]`), while excluding homogeneous 2xx sets (`[200, 201]`), homogeneous 4xx sets (`[400, 422]`), strict `< 300` / `< 400` bounds, non-status subjects (`duration`), and negated `.not` assertions.
 - **`overmocked-e2e` (`warning`, enabled by default):** Scoped strictly to Playwright tests with a single static 2xx `page.route()` / `context.route()` `fulfill()` and zero request verification (`route.request()`, `waitForRequest()`), zero error simulation (`>= 400`, `route.abort()`), zero interactive UI actions beyond `goto()`, and zero Page Object / real API calls.
 
-These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `precision-2026-11.test.ts` (120 labelled AI-generated tests) and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
+These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `regression.test.ts` (120 labelled AI-generated tests), `precision-2026-11.test.ts`, and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
 

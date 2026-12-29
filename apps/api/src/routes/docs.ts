@@ -3,7 +3,7 @@ import { and, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projectDocs } from '../db/schema.js'
-import { requireAuth } from '../gate.js'
+import { requireAdmin, requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { findProjectBySlug, isValidSlug, upsertProjectBySlug } from '../services/projects.js'
 
@@ -40,6 +40,16 @@ export async function docsRoutes(app: FastifyInstance) {
 
     const body = docsSchema.safeParse(req.body)
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
+
+    const normFilename = body.data.filename.trim().toLowerCase()
+    const normSource = body.data.source.trim().toLowerCase()
+    if (
+      req.auth?.kind !== 'admin' &&
+      (normFilename === '[codebase-rules]' || normSource === 'codebase-scan-extract')
+    ) {
+      reply.code(403)
+      return { error: 'This document is reserved for admin codebase extraction' }
+    }
 
     const project = await upsertProjectBySlug(slug)
     const values = buildDocValues(project.id, body.data)
@@ -86,6 +96,7 @@ export async function docsRoutes(app: FastifyInstance) {
   })
 
   app.delete('/api/projects/:slug/docs/:docId', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return
     const { slug, docId } = req.params as { slug: string; docId: string }
     const project = await findProjectBySlug(slug)
     if (!project || !isUuid(docId)) { reply.code(404); return { error: 'not found' } }

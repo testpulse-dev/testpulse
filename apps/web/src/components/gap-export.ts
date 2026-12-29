@@ -22,6 +22,14 @@ function singleLine(value: string): string {
   return value.replace(/[\r\n\u2028\u2029]+/g, ' ')
 }
 
+function escapeMdInline(value: string): string {
+  return singleLine(value)
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/([\\[\]])/g, '\\$1')
+    .replace(/`/g, '&#96;')
+}
+
 function codeFenceFor(lines: string[]): string {
   let maxRun = 2
   for (const line of lines) {
@@ -45,7 +53,7 @@ export function formatSuggestionsAsMarkdown(
   }
 
   const lines: string[] = []
-  lines.push(`# Testpulse — gap analysis for \`${singleLine(projectSlug)}\``)
+  lines.push(`# Testpulse — gap analysis for \`${escapeMdInline(projectSlug)}\``)
   lines.push('')
   lines.push(`Generated on ${new Date().toISOString().slice(0, 10)}. ${suggestions.length} suggested missing tests across ${byEndpoint.size} endpoints.`)
   lines.push('')
@@ -63,18 +71,18 @@ export function formatSuggestionsAsMarkdown(
 
   for (const [endpoint, items] of byEndpoint) {
     const first = items[0]
-    lines.push(`## \`${endpoint}\``)
-    if (first.targetSummary) lines.push(`_${singleLine(first.targetSummary)}_`)
-    if (first.targetDomain) lines.push(`Domain: \`${singleLine(first.targetDomain)}\``)
+    lines.push(`## \`${escapeMdInline(endpoint)}\``)
+    if (first.targetSummary) lines.push(`_${escapeMdInline(first.targetSummary)}_`)
+    if (first.targetDomain) lines.push(`Domain: \`${escapeMdInline(first.targetDomain)}\``)
     lines.push('')
 
     for (const s of items) {
       const cleanSteps = s.steps.map(singleLine)
       const fence = codeFenceFor(cleanSteps)
-      lines.push(`### ${severityEmoji(s.severity)} ${singleLine(s.title)}`)
+      lines.push(`### ${severityEmoji(s.severity)} ${escapeMdInline(s.title)}`)
       lines.push('')
       if (s.rationale) {
-        lines.push(`**Why it matters:** ${singleLine(s.rationale)}`)
+        lines.push(`**Why it matters:** ${escapeMdInline(s.rationale)}`)
         lines.push('')
       }
       lines.push(`${fence}gherkin`)
@@ -98,13 +106,14 @@ export function formatSuggestionAsFeature(s: GapSuggestion): { filename: string;
   const endpointLabel = `${singleLine(s.targetVerb)} ${singleLine(s.targetPath)}`
   const title = singleLine(s.title)
   const severity = singleLine(String(s.severity))
+  const safeSeverityTag = severity.replace(/[^a-z0-9_-]/gi, '') || 'info'
   const lines: string[] = []
   lines.push('# Auto-scaffolded by Testpulse gap analysis (Claude Haiku suggestion).')
   lines.push('# REVIEW BEFORE RUNNING: heuristic LLM output — verify steps, URLs, and assertions manually.')
   lines.push(`# Severity: ${severity}`)
   if (s.rationale) lines.push(`# Rationale: ${singleLine(s.rationale)}`)
   lines.push('')
-  lines.push(`@testpulse-suggestion @${severity}`)
+  lines.push(`@testpulse-suggestion @${safeSeverityTag}`)
   lines.push(`Feature: ${title}`)
   lines.push('')
   lines.push(`  # Endpoint: ${endpointLabel}`)

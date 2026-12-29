@@ -45,6 +45,10 @@ try {
       const normalized = entry.replace(/^\.\//, '')
       check(files.includes(normalized), `exports[${subpath}] target ${normalized} is packed`)
     }
+    if (target && typeof target === 'object' && typeof target.types === 'string') {
+      const typesTarget = target.types.replace(/^\.\//, '')
+      check(files.includes(typesTarget), `exports[${subpath}].types target ${typesTarget} is packed`)
+    }
   }
   const stray = files.filter(f => /\.map$|\.d\.ts$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)/.test(f))
   check(stray.length === 0, `no maps, declarations, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)

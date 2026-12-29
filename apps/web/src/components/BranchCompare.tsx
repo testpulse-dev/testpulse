@@ -30,6 +30,7 @@ export function BranchCompare({ project }: { project: string }) {
 
   useEffect(() => {
     if (!open || !project) return
+    setError(null)
     fetchBranches(project).then(bs => {
       setBranches(bs)
       if (bs.length >= 2) {
@@ -60,8 +61,9 @@ export function BranchCompare({ project }: { project: string }) {
       </div>
       {open && (
         <div className="gap-advanced">
+          {error && <div className="error">{error}</div>}
           {branches.length < 2 ? (
-            <div className="muted small">At least 2 branches with runs are required to compare. Found: {branches.length}.</div>
+            !error && <div className="muted small">At least 2 branches with runs are required to compare. Found: {branches.length}.</div>
           ) : (
             <>
               <div className="branch-selectors">
@@ -80,7 +82,6 @@ export function BranchCompare({ project }: { project: string }) {
               </div>
 
               {loading && <div className="empty">Loading comparison…</div>}
-              {error && <div className="error">{error}</div>}
               {report && !report.error && <ComparisonView report={report} />}
               {report && report.error && <div className="muted">{report.error}</div>}
             </>

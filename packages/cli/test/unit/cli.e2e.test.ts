@@ -59,8 +59,8 @@ test('--changed-since rejects anything that is not a plain git ref', () => {
 
 test('security-coverage: matrix, json, and the CI gates', () => {
   const text = run(bookings)
-  assert.equal(text.code, 0); assert.match(text.out, /Security coverage: 45%/); assert.match(text.out, /BOLA/)
-  assert.equal(JSON.parse(run([...bookings, '--format', 'json']).out).coveragePct, 45)
+  assert.equal(text.code, 0); assert.match(text.out, /Security coverage: 50%/); assert.match(text.out, /BOLA/)
+  assert.equal(JSON.parse(run([...bookings, '--format', 'json']).out).coveragePct, 50)
   assert.equal(run([...bookings, '--fail-on', 'critical']).code, 1, 'a critical gap fails the gate')
   assert.equal(run([...bookings, '--min-coverage', '60']).code, 1)
   assert.equal(run([...bookings, '--min-coverage', '40']).code, 0)

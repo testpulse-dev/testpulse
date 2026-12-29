@@ -109,7 +109,12 @@ export async function pushRun(
       fingerprint: i.fingerprint,
       scenarioName: i.scenarioName != null ? redactSecrets(i.scenarioName) : i.scenarioName
     }))),
-    endpoints: (opts.endpoints ?? []).map(e => (e.file ? { ...e, file: relative(e.file) } : e)),
+    endpoints: (opts.endpoints ?? []).map(e => ({
+      ...e,
+      ...(e.file ? { file: relative(e.file) } : {}),
+      path: redactSecrets(e.path),
+      scenarioName: redactSecrets(e.scenarioName)
+    })),
     scenarioResults: (opts.scenarioResults ?? []).map(s => ({
       ...s,
       failureMessage: s.failureMessage != null ? redactSecrets(s.failureMessage) : s.failureMessage,

@@ -99,6 +99,7 @@ export function parseFeature(source: string): KarateFeature {
     }
 
     if (/^Examples:/.test(trimmed)) {
+      pendingTags = []
       inExamples = true
       inBackground = false
       continue

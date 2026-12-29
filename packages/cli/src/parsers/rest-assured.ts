@@ -1,10 +1,10 @@
 import type { EndpointCoverage } from '../types.js'
-import { classifyOutcome } from '../security/classify.js'
+import { classifyOutcome, normalizeHomogeneousStatusSet } from '../security/classify.js'
 import { lineIndex, parseJava, stripComments, type JavaFile } from './java-model.js'
 
 const TEST_OR_STEP_ANNOTATIONS = new Set([
   'Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory',
-  'When', 'Then', 'Given'
+  'When', 'Then', 'Given', 'And', 'But'
 ])
 const SKIPPED = /@(?:Disabled|Ignore)\b|enabled\s*=\s*false/
 
@@ -317,13 +317,11 @@ function parseStatusCodesFromExpr(expr: string): number[] {
   return codes
 }
 
-function pickStatusFromCodes(codes: number[]): number | null {
-  if (codes.length === 0) return null
+function extractStatusFromMatcherExpr(expr: string): number | null {
+  if (/\bnot\s*\(/i.test(expr)) return null
+  const codes = parseStatusCodesFromExpr(expr)
   if (codes.length === 1) return codes[0]
-  const all2xx = codes.every(c => c >= 200 && c < 300)
-  const allErr = codes.every(c => c >= 400 && c < 600)
-  if (all2xx || allErr) return codes[0]
-  return null
+  return normalizeHomogeneousStatusSet(codes)
 }
 
 function extractStatusFromStatement(stmt: string): number | null {
@@ -332,7 +330,7 @@ function extractStatusFromStatement(stmt: string): number | null {
     const openIdx = (m.index ?? 0) + m[0].length - 1
     const extracted = extractCallArgs(stmt, openIdx)
     if (extracted && extracted.args.length > 0) {
-      const s = pickStatusFromCodes(parseStatusCodesFromExpr(extracted.args.join(',')))
+      const s = extractStatusFromMatcherExpr(extracted.args.join(','))
       if (s !== null) return s
     }
   }
@@ -354,17 +352,17 @@ function extractVarStatusFromMethod(stmts: JavaStatement[], startIdx: number, va
     }
     const eqM = assertEqualsRe.exec(s)
     if (eqM) {
-      const code = pickStatusFromCodes(parseStatusCodesFromExpr(eqM[1]))
+      const code = extractStatusFromMatcherExpr(eqM[1])
       if (code !== null) return code
     }
     const hamM = assertThatHamcrestRe.exec(s)
     if (hamM) {
-      const code = pickStatusFromCodes(parseStatusCodesFromExpr(hamM[1]))
+      const code = extractStatusFromMatcherExpr(hamM[1])
       if (code !== null) return code
     }
     const ajM = assertJRe.exec(s)
     if (ajM) {
-      const code = pickStatusFromCodes(parseStatusCodesFromExpr(ajM[1]))
+      const code = extractStatusFromMatcherExpr(ajM[1])
       if (code !== null) return code
     }
   }

@@ -172,13 +172,27 @@ export function App() {
   }, [project, canEnter, clearDashboardState])
 
   useEffect(() => {
-    if (!selectedId) { setDetail(null); return }
+    if (!selectedId) { setDetail(null); setDetailLoading(false); return }
     const controller = new AbortController()
+    setDetail(null)
     setDetailLoading(true)
     fetchRunDetail(selectedId, controller.signal)
-      .then(d => { if (!controller.signal.aborted) setDetail(d) })
-      .catch(e => { if (!controller.signal.aborted) setRunsError(String(e)) })
-      .finally(() => { if (!controller.signal.aborted) setDetailLoading(false) })
+      .then(d => {
+        if (!controller.signal.aborted && activeSelectedIdRef.current === selectedId) {
+          setDetail(d)
+        }
+      })
+      .catch(e => {
+        if (!controller.signal.aborted && activeSelectedIdRef.current === selectedId) {
+          setDetail(null)
+          setRunsError(String(e))
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && activeSelectedIdRef.current === selectedId) {
+          setDetailLoading(false)
+        }
+      })
     return () => controller.abort()
   }, [selectedId])
 

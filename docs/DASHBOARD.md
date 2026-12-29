@@ -19,7 +19,7 @@
 | `HISTORY_RUN_LIMIT` | | Latest runs that flaky, slowest, health and coverage history are computed from (default `200`) |
 | `WEBHOOK_ALLOWED_HOSTS` | | Extra hosts allowed for outbound webhooks (`hooks.slack.com` always allowed) |
 | `ANTHROPIC_API_KEY` | | Required for LLM gap analysis |
-| `ENCRYPTION_KEY` | ✓ (prod) | 64 hex chars for AES-256-GCM column encryption. Generate: `openssl rand -hex 32`. Startup fails in production without it |
+| `ENCRYPTION_KEY` | ✓ (prod / auth) | 64 hex chars for AES-256-GCM column encryption. Generate: `openssl rand -hex 32`. Required in production and in any non-test deployment where `ADMIN_PASSWORD` is set (unless `TESTPULSE_ALLOW_PLAINTEXT_SECRETS=true`) |
 | `ENCRYPTION_KEY_PREVIOUS` | | Optional decrypt-only 64-hex rotation key tried when decrypting existing secrets encrypted under an older `ENCRYPTION_KEY` |
 | `DB_POOL_MAX` | | Postgres connection pool cap (default `20`, clamped to `1–200`) |
 | `AUTO_SEED` | | Set `true` to auto-seed `demo-acme-bank` demo project on first start |

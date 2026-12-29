@@ -54,9 +54,9 @@ That is real output on one of the AI-written fixtures in this repo (long lines w
   GET /bookings          🔒   ✓   ·    ·     ·
   POST /bookings         🔒   ✓   ✗    ·     ✓
   GET /bookings/:id      🔒   ✓   ✗   ✗     ·
-  DELETE /bookings/:id   🔒   ✓   ✗   ✗    ✗
+  DELETE /bookings/:id   🔒   ✓   ✗   ✗     ·
 
-  Security coverage: 45% (5/11 applicable checks)
+  Security coverage: 50% (5/10 applicable checks)
   ```
 
   Works for Karate, Playwright API, Cypress (`cy.request`), Vitest/Jest API (`supertest`, `fetch`, `axios`, `ky`), and REST Assured (Java) tests.
@@ -81,7 +81,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: testpulse-dev/testpulse@v0.6.0
+  - uses: testpulse-dev/testpulse@v0.6.1
     with:
       path: ./e2e
       min-score: 60
@@ -102,7 +102,7 @@ See a live PR comment and SARIF code-scanning annotations on [testpulse-dev/test
 | --- | --- |
 | Rules run on 602 test files from Rocket.Chat, Grafana, Superset, Supabase and Karate | the first version of several rules produced mostly false positives; each was narrowed, before/after recorded |
 | 120 AI-written API tests, labelled by an independent reviewer | only 7 were slop, almost all "asserts status 200, never checks the data" |
-| Security coverage of five AI-written suites against their specs | 25–67%: happy paths and many 401s covered, most "another user's resource" and invalid-input cases missing |
+| Security coverage of five AI-written suites against their specs | 25–83%: happy paths and many 401s covered, most "another user's resource" and invalid-input cases missing |
 
 These are small samples. Rules were tuned on the same files they were measured on, the labels come from an AI reviewer rather than a person, and the
 specs for the security exercise were written for it. Treat the numbers as a regression check, not a benchmark. The full history, including a first run
@@ -114,7 +114,7 @@ Rules are heuristics: expect false positives. You can suppress a finding by fing
 
 ## Privacy
 
-- Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself. Uploads carrying an authentication token require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`).
+- Analysis runs **locally**. Nothing is uploaded unless you pass `--push` with the address of a server you run yourself. Uploads require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`) even without an authentication token, and reject HTTP redirects.
 - `testpulse judge` is opt-in, supports **Anthropic** (`ANTHROPIC_API_KEY`, default model `claude-haiku-4-5-20251001`) and any **OpenAI-compatible** endpoint (`TESTPULSE_JUDGE_PROVIDER=openai` with OpenAI, Gemini OpenAI-compat, or local Ollama via `TESTPULSE_JUDGE_BASE_URL`), and sends test code only when you run that command — with credentials redacted and untrusted code wrapped in per-call random boundary markers.
 - `audit-mcp --stdio` starts the command you give it on your machine, so only audit servers you would run anyway.
 

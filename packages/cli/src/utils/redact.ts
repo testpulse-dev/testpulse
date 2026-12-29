@@ -23,11 +23,15 @@ export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: 'GitLab token', re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
   { name: 'npm token', re: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
   { name: 'HuggingFace token', re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
+  { name: 'Testpulse project token', re: /(?<![A-Za-z0-9_-])tp_[a-z0-9_-]{1,64}_[0-9a-f]{16,}(?![A-Za-z0-9_-])/i },
+  { name: 'Testpulse session token', re: /(?<![A-Za-z0-9_-])tps_[0-9a-f]{32,}(?![A-Za-z0-9_-])/i },
+  { name: 'Slack webhook URL', re: /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_/-]{16,}/ },
+  { name: 'Discord webhook URL', re: /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[0-9]{10,25}\/[A-Za-z0-9_-]{20,}/ },
   { name: 'JWT', re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/ }
 ]
 
 /** Precompiled global copies of provider patterns for repeated `redactSecrets` calls. */
-const PROVIDER_SECRET_GLOBAL_PATTERNS: RegExp[] = PROVIDER_SECRET_PATTERNS.map(({ re }) => new RegExp(re.source, 'g'))
+const PROVIDER_SECRET_GLOBAL_PATTERNS: RegExp[] = PROVIDER_SECRET_PATTERNS.map(({ re }) => new RegExp(re.source, re.flags.includes('i') ? 'gi' : 'g'))
 
 const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 -]{0,40}PRIVATE KEY-----/g
 // a header without a footer (truncated file): take the base64 lines that follow it

@@ -83,6 +83,11 @@ export async function runJudge(argv: string[]): Promise<void> {
   const judged: JudgedFile[] = []
   let judgeFailures = 0
   for (const c of candidates) {
+    if (c.parseError) {
+      judgeFailures++
+      console.error(`  ✗ ${oneLine(path.relative(dir, c.file))}: ${oneLine(c.parseError)}`)
+      continue
+    }
     try {
       const j = await judgeFile(c.file, c.issues, { ...cfg, cacheDir, rootDir })
       if (j) {

@@ -29,6 +29,7 @@ export interface ScoreInput {
   critical: number
   warning: number
   info: number
+  parseErrors?: number
 }
 
 export interface ScoreResult {
@@ -43,8 +44,12 @@ export interface ScoreResult {
 }
 
 export function computeScore(i: ScoreInput): ScoreResult {
-  // When files were scanned and zero parsed cleanly or yielded tests/findings, the suite failed to parse.
-  if (i.files > 0 && i.cleanFiles === 0 && i.tests === 0 && i.critical === 0 && i.warning === 0 && i.info === 0) {
+  // When every scanned file failed to parse (or yielded zero clean files, tests, and findings), score 0/F.
+  if (
+    i.files > 0 &&
+    ((i.parseErrors !== undefined && i.parseErrors >= i.files) ||
+      (i.cleanFiles === 0 && i.tests === 0 && i.critical === 0 && i.warning === 0 && i.info === 0))
+  ) {
     return {
       score: 0,
       grade: 'F',

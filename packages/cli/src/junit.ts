@@ -109,19 +109,23 @@ function parseStatus(tc: RawTestCase): 'pass' | 'fail' | 'skip' | 'error' {
   return 'pass'
 }
 
+function buildScenarioResult(suiteName: string, tc: RawTestCase): ScenarioResult {
+  const failure = failureBlock(tc)
+  return {
+    suite: redactSecrets(suiteName),
+    name: redactSecrets(tc['@_name'] ?? '(unnamed)'),
+    classname: tc['@_classname'] !== undefined ? redactSecrets(String(tc['@_classname'])) : null,
+    status: parseStatus(tc),
+    durationMs: parseDuration(tc['@_time']),
+    failureMessage: failure.message,
+    failureDetail: failure.detail
+  }
+}
+
 function collectFromSuite(suite: RawTestSuite, parentName: string | undefined, out: ScenarioResult[]): void {
   const suiteName = suite['@_name'] ?? parentName ?? 'unknown'
   for (const tc of asArray(suite.testcase)) {
-    const failure = failureBlock(tc)
-    out.push({
-      suite: suiteName,
-      name: tc['@_name'] ?? '(unnamed)',
-      classname: tc['@_classname'] ?? null,
-      status: parseStatus(tc),
-      durationMs: parseDuration(tc['@_time']),
-      failureMessage: failure.message,
-      failureDetail: failure.detail
-    })
+    out.push(buildScenarioResult(suiteName, tc))
   }
   for (const nested of asArray(suite.testsuite)) {
     collectFromSuite(nested, suiteName, out)
@@ -142,16 +146,7 @@ export async function parseJunitFile(filePath: string): Promise<ScenarioResult[]
     for (const wrapper of asArray(parsed.testsuites as RawTestSuite | RawTestSuite[])) {
       if (!wrapper || typeof wrapper !== 'object') continue
       for (const tc of asArray(wrapper.testcase)) {
-        const failure = failureBlock(tc)
-        out.push({
-          suite: wrapper['@_name'] ?? 'unknown',
-          name: tc['@_name'] ?? '(unnamed)',
-          classname: tc['@_classname'] ?? null,
-          status: parseStatus(tc),
-          durationMs: parseDuration(tc['@_time']),
-          failureMessage: failure.message,
-          failureDetail: failure.detail
-        })
+        out.push(buildScenarioResult(wrapper['@_name'] ?? 'unknown', tc))
       }
       for (const s of asArray(wrapper.testsuite)) {
         collectFromSuite(s, wrapper['@_name'], out)

@@ -189,35 +189,33 @@ export const ERROR_MATCHERS = new Set([
 ])
 
 function bestEffortCode(node: TSESTree.Node): string {
-  if (node.type === 'Literal') return String(node.value)
-  if (node.type === 'Identifier') return node.name
-  if (node.type === 'MemberExpression') {
-    const obj = bestEffortCode(node.object as TSESTree.Node)
-    const prop = node.property.type === 'Identifier' ? node.property.name : '?'
+  const u = unwrapTs(node)
+  if (u.type === 'Literal') return String(u.value)
+  if (u.type === 'Identifier') return u.name
+  if (u.type === 'MemberExpression') {
+    const obj = bestEffortCode(u.object as TSESTree.Node)
+    const prop = u.property.type === 'Identifier' ? u.property.name : '?'
     return `${obj}.${prop}`
   }
-  if (node.type === 'CallExpression') {
-    return `${bestEffortCode(node.callee as TSESTree.Node)}(...)`
+  if (u.type === 'CallExpression') {
+    return `${bestEffortCode(u.callee as TSESTree.Node)}(...)`
   }
   return '…'
 }
 
 export type TestCallbackNode = (TSESTree.ArrowFunctionExpression | TSESTree.FunctionExpression) & {
-  body: TSESTree.BlockStatement
+  body: TSESTree.BlockStatement | TSESTree.Expression
 }
 
 /**
  * Extract the test body callback from a Playwright/Jest `test(...)` or `it(...)` call,
- * supporting both the 2-arg `test(title, fn)` and Playwright 3-arg `test(title, details, fn)` overloads.
+ * supporting both the 2-arg `test(title, fn)` and Playwright 3-arg `test(title, details, fn)` overloads,
+ * as well as concise arrow-function bodies `() => expr`.
  */
 export function getTestCallback(call: TSESTree.CallExpression): TestCallbackNode | null {
   for (const idx of [1, 2]) {
     const arg = call.arguments[idx]
-    if (
-      arg &&
-      (arg.type === 'ArrowFunctionExpression' || arg.type === 'FunctionExpression') &&
-      arg.body.type === 'BlockStatement'
-    ) {
+    if (arg && (arg.type === 'ArrowFunctionExpression' || arg.type === 'FunctionExpression')) {
       return arg as TestCallbackNode
     }
   }

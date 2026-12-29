@@ -115,3 +115,29 @@ test('gap exports neutralize Unicode line separators U+2028 and U+2029 including
   const md = formatSuggestionsAsMarkdown('proj\u2028slug', [suggestion])
   assert.ok(!md.includes('\u2028') && !md.includes('\u2029'), 'markdown must not contain U+2028/U+2029')
 })
+
+test('formatSuggestionsAsMarkdown escapes Markdown/HTML control chars in inline fields while keeping fenced code blocks intact', () => {
+  const suggestion = makeSuggestion({
+    title: 'Alert ![tracker](https://evil.example/pixel) <img src=x onerror=alert(1)> `code`',
+    rationale: 'See <script>alert(1)</script> and [click](https://evil.example) plus `inline`',
+    targetVerb: 'GET`![v](https://evil.example)`',
+    targetPath: '/orders/<id>[0]',
+    targetSummary: 'Summary <svg onload=1> [link](https://evil.example) `x`',
+    targetDomain: 'billing<script>`x`',
+    steps: ['Given body contains <xml>[1]</xml> and `tick`']
+  })
+
+  const md = formatSuggestionsAsMarkdown('proj<tag>`x`[1]', [suggestion])
+  assert.ok(!md.includes('![tracker](https://evil.example/pixel)'), 'must neutralize markdown image injection')
+  assert.ok(!md.includes('![v](https://evil.example)'), 'must neutralize markdown image in verb')
+  assert.ok(!md.includes('[click](https://evil.example)'), 'must neutralize markdown link in rationale')
+  assert.ok(!md.includes('[link](https://evil.example)'), 'must neutralize markdown link in summary')
+  assert.ok(!md.includes('<img src=x onerror=alert(1)>'), 'must escape raw img HTML')
+  assert.ok(!md.includes('<script>alert(1)</script>'), 'must escape raw script HTML')
+  assert.ok(!md.includes('<svg onload=1>'), 'must escape raw svg HTML')
+  assert.ok(!md.includes('<id>'), 'must escape angle brackets in path')
+  assert.ok(!md.includes('<tag>'), 'must escape angle brackets in project slug')
+  assert.ok(!md.includes('`code`'), 'must escape backticks in title')
+  assert.ok(!md.includes('`inline`'), 'must escape backticks in rationale')
+  assert.ok(md.includes('```gherkin\nGiven body contains <xml>[1]</xml> and `tick`\n```'), 'fenced code block content must stay intact')
+})

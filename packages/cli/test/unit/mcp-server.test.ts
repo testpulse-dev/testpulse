@@ -151,7 +151,7 @@ test('MCP handleRpcMessage: testpulse_security_coverage returns sorted gaps', as
 
   assert.ok(res && !res.error)
   const payload = (res.result as any).content[0].text as string
-  assert.match(payload, /Security coverage: 45%/)
+  assert.match(payload, /Security coverage: 50%/)
   assert.match(payload, /missing-object-level-authz-test/)
 })
 

@@ -136,7 +136,10 @@ function classifyLayer(filePath: string, content: string): CodebaseFile['layer']
   return 'other'
 }
 
-async function* walkCodebase(dir: string): AsyncGenerator<string> {
+const DEFAULT_MAX_FILES = 400
+const DEFAULT_MAX_TOTAL_BYTES = 15 * 1024 * 1024
+
+async function* walkCodebase(dir: string): AsyncGenerator<{ filePath: string; size: number }> {
   let entries: string[]
   try { entries = await readdir(dir) } catch { return }
   for (const entry of entries) {
@@ -153,14 +156,22 @@ async function* walkCodebase(dir: string): AsyncGenerator<string> {
       const ext = path.extname(entry).toLowerCase()
       if (SKIP_EXTENSIONS.has(ext)) continue
       if (!CODE_EXTENSIONS.has(ext)) continue
-      yield full
+      yield { filePath: full, size: s.size }
     }
   }
 }
 
-export async function scanCodebase(rootDir: string): Promise<CodebaseFile[]> {
+export async function scanCodebase(
+  rootDir: string,
+  opts?: { maxFiles?: number; maxTotalBytes?: number }
+): Promise<CodebaseFile[]> {
+  const maxFiles = opts?.maxFiles ?? DEFAULT_MAX_FILES
+  const maxTotalBytes = opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
   const results: CodebaseFile[] = []
-  for await (const filePath of walkCodebase(rootDir)) {
+  let totalBytes = 0
+  for await (const { filePath, size } of walkCodebase(rootDir)) {
+    if (results.length >= maxFiles || totalBytes >= maxTotalBytes) break
+    if (totalBytes + size > maxTotalBytes) continue
     const content = await readFile(filePath, 'utf-8')
     const lineCount = content.split('\n').length
     if (lineCount > 2000) continue
@@ -168,6 +179,7 @@ export async function scanCodebase(rootDir: string): Promise<CodebaseFile[]> {
     const layer = classifyLayer(relPath, content)
     if (layer === 'other') continue
 
+    totalBytes += size
     results.push({
       relativePath: relPath,
       absolutePath: filePath,

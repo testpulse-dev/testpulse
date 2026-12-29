@@ -9,7 +9,7 @@ export interface CliEngine {
   }>
   scanCodebase: (dir: string) => Promise<Array<{ relativePath: string; layer: string; content: string }>>
   redactSecrets: (text: string) => string
-  computeScore: (input: { tests: number; files: number; cleanFiles: number; critical: number; warning: number; info: number }) => { score: number }
+  computeScore: (input: { tests: number; files: number; cleanFiles: number; critical: number; warning: number; info: number; parseErrors?: number }) => { score: number }
   loadJunitResults: (root: string, glob: string) => Promise<{
     files: string[]
     results: Array<{ suite: string; name: string; classname: string | null; status: string; durationMs: number | null; failureMessage: string | null; failureDetail: string | null }>

@@ -59,9 +59,9 @@ inputs:
     required: false
     default: ''
   testpulse-version:
-    description: 'npm version range or dist-tag of the testpulse CLI to run (pin an exact version such as 0.6.0 for strict reproducibility)'
+    description: 'npm version range or dist-tag of the testpulse CLI to run (pin an exact version such as 0.6.1 for strict reproducibility)'
     required: false
-    default: '~0.6.0'
+    default: '~0.6.1'
 
 outputs:
   score:
@@ -103,6 +103,7 @@ runs:
         TP_PROJECT: ${{ inputs.project }}
         TP_TOKEN: ${{ inputs.token }}
         TP_VERSION: ${{ inputs.testpulse-version }}
+        TP_LOCAL_CLI: ''
         GITHUB_TOKEN: ${{ github.token }}
       run: node "$GITHUB_ACTION_PATH/action/run.mjs"
 
