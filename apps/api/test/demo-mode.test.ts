@@ -112,7 +112,7 @@ test('DEMO_READ_ONLY allows safe dashboard GET and HEAD routes and sets demo aut
       const getRes = await app.inject({ method: 'GET', url })
       assert.equal(getRes.statusCode, 200, `GET ${url} should return 200 even without ADMIN_PASSWORD`)
       if (url.startsWith('/api/') && url !== '/api/admin/session') {
-        assert.deepEqual(getRes.json().auth, { kind: 'demo' })
+        assert.deepEqual(getRes.json().auth, { kind: 'demo', slug: 'demo-acme-bank' })
       }
       const headRes = await app.inject({ method: 'HEAD', url })
       assert.equal(headRes.statusCode, 200, `HEAD ${url} should return 200`)

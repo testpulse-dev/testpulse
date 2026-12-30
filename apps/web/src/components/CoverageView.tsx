@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
 import {
   fetchCoverage,
@@ -36,12 +36,13 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
   const [blockedPaths, setBlockedPaths] = useBlockedPaths(project)
   const [trend, setTrend] = useState<CoverageTrendPoint[]>([])
   const [history, setHistory] = useState<CoverageHistoryEntry[]>([])
+  const analyzeAbortRef = useRef<AbortController | null>(null)
 
-  const reloadSuggestions = useCallback(async () => {
+  const reloadSuggestions = useCallback(async (signal?: AbortSignal) => {
     if (!project) return
     try {
-      const list = await fetchGapSuggestions(project)
-      setSuggestions(list)
+      const list = await fetchGapSuggestions(project, signal)
+      if (!signal?.aborted) setSuggestions(list)
     } catch { /* non-fatal */ }
   }, [project])
 
@@ -50,6 +51,9 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
     let cancelled = false
     setLoading(true)
     setError(null)
+    setAnalysisRunning(false)
+    setAnalysisError(null)
+    setLastResult(null)
     Promise.all([
       fetchCoverage(project),
       fetchGapSuggestions(project).catch(() => [] as GapSuggestion[]),
@@ -65,11 +69,18 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
       })
       .catch(e => { if (!cancelled) setError(String(e)) })
       .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      analyzeAbortRef.current?.abort()
+      analyzeAbortRef.current = null
+    }
   }, [project])
 
   async function onAnalyze(opts: { forceRefresh?: boolean; dryRun?: boolean }) {
     if (!project || analysisRunning) return
+    analyzeAbortRef.current?.abort()
+    const controller = new AbortController()
+    analyzeAbortRef.current = controller
     setAnalysisRunning(true)
     setAnalysisError(null)
     try {
@@ -77,14 +88,19 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
         forceRefresh: opts.forceRefresh,
         dryRun: opts.dryRun,
         blockedPaths: blockedPaths.length > 0 ? blockedPaths : undefined
-      })
+      }, controller.signal)
+      if (controller.signal.aborted) return
       setLastResult(result)
       if (result.error) setAnalysisError(result.error)
-      if (!opts.dryRun) await reloadSuggestions()
+      if (!opts.dryRun) await reloadSuggestions(controller.signal)
     } catch (e) {
+      if (controller.signal.aborted) return
       setAnalysisError(String(e))
     } finally {
-      setAnalysisRunning(false)
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null
+        setAnalysisRunning(false)
+      }
     }
   }
 

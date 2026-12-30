@@ -1,11 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchDigest, sendDigestToSlack, type DigestReport } from '../api.js'
-
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`
-}
+import { formatMs } from '../format.js'
 
 export function DigestPanel({ project, readOnly = false }: { project: string; readOnly?: boolean }) {
   const [open, setOpen] = useState(false)
@@ -104,7 +99,7 @@ export function DigestPanel({ project, readOnly = false }: { project: string; re
                       <div className="muted small" style={{ marginBottom: 4 }}><strong>Slowest</strong></div>
                       <ul className="digest-list">
                         {digest.slowestTop.map((s, i) => (
-                          <li key={i}>{s.name} — <span className="muted small">{formatDuration(s.avgMs)} avg</span></li>
+                          <li key={i}>{s.name} — <span className="muted small">{formatMs(s.avgMs)} avg</span></li>
                         ))}
                       </ul>
                     </div>

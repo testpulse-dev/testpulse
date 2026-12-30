@@ -10,18 +10,20 @@ Node 20+ and pnpm 10.
 
 ```bash
 pnpm install
-pnpm run typecheck                     # all workspaces
-pnpm --filter testpulse run test       # builds the CLI, then 47+ unit, end-to-end and corpus-regression tests
+pnpm run lint                          # Biome lint (must report 0 errors)
+pnpm run typecheck                     # builds CLI, then typechecks all workspaces
+pnpm --filter testpulse run test       # builds the CLI, then 300+ unit, end-to-end and corpus-regression tests (440+ across all workspaces)
 pnpm --filter @testpulse/api run test  # API tests; set TEST_DATABASE_URL to also run the Postgres integration tests
-pnpm run check                         # typecheck + tests + npm package gate + regenerate docs/RULES.md
+pnpm run check                         # lint + typecheck + tests + Action tests + npm package gate + regenerate docs/RULES.md & playground
 ```
 
 The integration tests need a **throwaway** Postgres database (they create projects and reset MFA settings), for example:
 `docker run -d -p 5432:5432 -e POSTGRES_USER=testpulse -e POSTGRES_PASSWORD=testpulse -e POSTGRES_DB=testpulse_test postgres:16-alpine`
 and `export TEST_DATABASE_URL=postgres://testpulse:testpulse@127.0.0.1:5432/testpulse_test`.
 
-CI runs the same things on every push and pull request (`.github/workflows/ci.yml`): CLI on Node 20 and 22, API with a Postgres service,
-dashboard build, an npm package gate (pack, install into an empty project, run), a check that `docs/RULES.md` is current, and workflow linting.
+CI runs the same things on every push and pull request (`.github/workflows/ci.yml`): CLI on Node 20, 22, 24 and Windows, Biome lint,
+API with a Postgres service, dashboard typecheck/tests/build, an npm package gate (pack, install into an empty project, run), checks that
+`docs/RULES.md` and `site/playground/engine.js` are current, Action script tests, and workflow linting.
 `security.yml` adds a dependency audit and CodeQL. The corpus regression test (`test/unit/regression.test.ts`) fails if recall drops or false positives grow
 against the labelled AI-written tests; if a change legitimately moves those numbers, update the baseline together with `docs/VALIDATION.md`.
 

@@ -15,7 +15,7 @@ const exclude = (process.env.EXCLUDE ?? '').split(',').filter(Boolean)
 const QUALITY = (r) => !['no-css-selector', 'no-generic-name', 'karate-print-in-test', ...exclude].includes(r)
 
 const projects = [...new Set(labels.map(l => l.file.split('/tests/')[0]))]
-const flaggedBy = new Map() // `${file}#${name}` -> Set(rules)
+const flaggedBy = new Map() // `${file}#${name}#${line}` -> Set(rules)
 
 for (const proj of projects) {
   const dir = path.join(here, proj)
@@ -28,7 +28,7 @@ for (const proj of projects) {
       let owner = null
       for (const t of tests) if (t.line <= issue.line) owner = t
       if (!owner) continue
-      const key = `${owner.file}#${owner.name}`
+      const key = `${owner.file}#${owner.name}#${owner.line}`
       if (!flaggedBy.has(key)) flaggedBy.set(key, new Set())
       flaggedBy.get(key).add(issue.rule)
     }
@@ -39,7 +39,7 @@ let tp = 0, fp = 0, fn = 0, tn = 0
 const misses = [], falseAlarms = []
 const perProblem = {}
 for (const l of labels) {
-  const rules = flaggedBy.get(`${l.file}#${l.name}`)
+  const rules = flaggedBy.get(`${l.file}#${l.name}#${l.line}`)
   const flagged = Boolean(rules)
   if (l.slop && flagged) tp++
   else if (l.slop && !flagged) { fn++; misses.push(l) }

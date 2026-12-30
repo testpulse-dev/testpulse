@@ -37,7 +37,10 @@ export function reporter(results: AnalysisResult[], opts: ReportOptions = {}): S
     tests: results.reduce((n, r) => n + (r.tests ?? 0), 0),
     files: results.length,
     cleanFiles: clean,
-    critical, warning, info
+    critical,
+    warning,
+    info,
+    parseErrors: failed.length
   })
   const score = details.score
 

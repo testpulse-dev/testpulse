@@ -1,6 +1,6 @@
 {
   "name": "testpulse",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Static analysis for test suites: finds tests that pass but verify nothing, plus security-test gaps (Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured, Selenium)",
   "license": "MIT",
   "keywords": [
@@ -32,6 +32,33 @@
     "directory": "packages/cli"
   },
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./analyzer": {
+      "types": "./dist/analyzer.d.ts",
+      "default": "./dist/analyzer.js"
+    },
+    "./codebase": {
+      "types": "./dist/codebase.d.ts",
+      "default": "./dist/codebase.js"
+    },
+    "./junit": {
+      "types": "./dist/junit.d.ts",
+      "default": "./dist/junit.js"
+    },
+    "./scoring": {
+      "types": "./dist/scoring.d.ts",
+      "default": "./dist/scoring.js"
+    },
+    "./utils/redact": {
+      "types": "./dist/utils/redact.d.ts",
+      "default": "./dist/utils/redact.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "testpulse": "dist/index.js"
   },
@@ -43,6 +70,15 @@
     "!dist/**/*.map",
     "!dist/**/*.d.ts",
     "!dist/**/*.d.ts.map",
+    "!dist/playground-engine.js",
+    "dist/analyzer.d.ts",
+    "dist/codebase.d.ts",
+    "dist/junit.d.ts",
+    "dist/scoring.d.ts",
+    "dist/types.d.ts",
+    "dist/utils/config.d.ts",
+    "dist/utils/glob.d.ts",
+    "dist/utils/redact.d.ts",
     "README.md",
     "LICENSE"
   ],
@@ -60,12 +96,14 @@
     "@typescript-eslint/typescript-estree": "^8.74.0",
     "fast-xml-parser": "^5.12.1",
     "js-yaml": "^4.3.2",
+    "typescript": "^5.9.3"
+  },
+  "optionalDependencies": {
     "mammoth": "^1.13.0"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^25.9.12",
-    "tsx": "^4.23.15",
-    "typescript": "^5.9.3"
+    "tsx": "^4.23.15"
   }
 }

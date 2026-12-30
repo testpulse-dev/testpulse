@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.6.1] — 2026-12-29
+
+Comprehensive security hardening, parser and OpenAPI accuracy fixes, dashboard scalability refactors, packaging cleanup, and CI/docs alignment across all workspaces.
+
+### Breaking / Behavioral Security Changes
+- **HTTPS-only & no-redirect uploads (`pusher.ts`, `judge/client.ts`)**: `--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`, and `judge` now require `https://` outside loopback (`localhost` / `127.0.0.1` / `::1`) even without an auth token, and reject HTTP redirects (`redirect: 'error'`).
+- **Minimal stdio env allowlist (`mcp/audit.ts`)**: `audit-mcp --stdio` now passes only a minimal safe environment allowlist (`STDIO_ENV_ALLOWLIST`) by default; pass extra variables explicitly with repeatable `--env KEY=VAL`.
+- **Fail-closed demo scope (`apps/api/src/gate.ts`)**: `DEMO_READ_ONLY=true` now defaults to `DEMO_PROJECT_SLUG=demo-acme-bank` when unset/blank. Opt into serving all projects explicitly with `DEMO_ALLOW_ALL_PROJECTS=true`.
+- **Encryption key required with `ADMIN_PASSWORD` (`apps/api/src/crypto.ts`)**: `ENCRYPTION_KEY` is now required at API startup whenever `ADMIN_PASSWORD` is set in non-test environments (explicit opt-out: `TESTPULSE_ALLOW_PLAINTEXT_SECRETS=true`). Decrypt-only key rotation is supported via `ENCRYPTION_KEY_PREVIOUS`.
+- **Stricter admin-only API routes (`apps/api/src/gate.ts`, `routes/mfa.ts`, `routes/docs.ts`, `routes/ignores.ts`)**: `POST /api/admin/mfa/setup` now requires `{ password }` in the request body; `GET /api/admin/mfa/status` now requires an admin session; mutating `/ignores` (`POST`/`DELETE`), `DELETE /docs/:docId`, `POST /gap-analyze`, and writing `[codebase-rules]` / `codebase-scan-extract` documents are restricted to admin sessions (blocked for CI project tokens).
+- **Server-side repo scans (`apps/api/src/scan-safety.ts`)**: `POST /scan` now enforces `git >= 2.37` at runtime so `http.curloptResolve` DNS pinning is guaranteed active.
+- **Corrupt baseline fails closed (`packages/cli/src/utils/baseline.ts`)**: A corrupt auto-detected `.testpulse/baseline.json` now exits with code `2` (matching `config.json` and `ignores.json`).
+- **Scoring caps & parse-error floor (`packages/cli/src/scoring.ts`)**: Stylistic `info` findings now cap at `0.3` weighted density (10-point max penalty) so an info flood never produces score `0` beside grade `A`, and runs where 100% of scanned files fail to parse (`parseError`) score `0/F`.
+
+### Security
+- **API auth, MFA & static serving (`apps/api`)**: Non-blocking constant-time HMAC `safeEqual`; atomic Postgres `last_totp_step` replay protection and `mfa_enabled` boolean (`drizzle/0013_v061_mfa_auth.sql`); rate-limited static SPA fallback with cached `index.html` and rate-limited API-only 404 handler (`STATIC_DIR=false`); invisible-Unicode normalization and admin-owned document overwrite protection in `POST /docs`; `Cache-Control: no-store` on `/api/*`; `Dockerfile` ships `git` and `ca-certificates`.
+- **CLI confinement, ReDoS & bounds (`packages/cli`)**: `walkFiles` symlink and boundary confinement (`rootBoundary` vs repo-root `fingerprintBase`); fixed ReDoS in `rules/ai-app.ts` (`1,683 ms → 0.26 ms`) and related rule/redaction patterns; added spec-wide OpenAPI `$ref`/DAG visit budgets and file-size caps; bounded `scanCodebase`; expanded secret redaction (`junit.ts`, `pusher.ts`, `coverage.ts`, `tp_`/`tps_` tokens, Slack/Discord webhooks, YAML/query/auth calls).
+- **Judge, Gap Analysis & MCP**: Wrapped untrusted inputs in per-call random nonce delimiters with fail-closed `--min-score`; hardened `mcp/server.ts` with byte-counted framing, backpressure, async `merge-base`, and `skipBaseline`/`parseErrors` support.
+- **Workflows & Action**: Added `persist-credentials: false` to all `actions/checkout` steps across `ci.yml`, `security.yml`, and `release.yml`; explicitly cleared `TP_LOCAL_CLI: ''` in root `action.yml` so ambient runner environment variables cannot hijack the CLI entrypoint.
+
+### Fixed
+- **Rule false-positive reductions (`packages/cli`)**: Fixed `critical` false positives in `missing-await` (`arr.fill(0)`, non-Playwright `this.*`), `karate-hardcoded-auth-token` (placeholder/Basic credentials), `security-hygiene` (comments, `staging.*` subdomain matching, plain-string logs), and `audit-mcp` (`tool-poisoning`, read-only `query_*`).
+- **Parsers, OpenAPI & Core (`packages/cli`)**: 100% Playwright & Karate `security-coverage --scaffold` round-trip; lexical scope/order tracking stopping reused-`res` status-stealing in Playwright and Vitest API tests; concise arrow test callbacks `() => expr`; Karate `Background:` + `callonce` + `Examples:` `@ignore` isolation; REST Assured negated Hamcrest `not(...)`, homogeneous status sets (shared with Cypress), and `@And`/`@But`; `ai-app-coverage` skipped-test detection (`test.describe.skip`, `xdescribe`, `test.todo`, Java `@Disabled @ValueSource`); excluded `DELETE` from `WRITE_VERBS` input-validation checks and fixed root `/` `basePath` matching; tightened `karate-excessive-retry-window` `>60s` boundary; subtree-scoped `baseline`/`ignores` for `./e2e` scans; root-anchored multiset baseline fingerprints; strict `config.ts`.
+- **Dashboard API & Web (`apps/api`, `apps/web`)**: Split `apps/api/src/routes/runs.ts` (`1,386 → 263 LOC`) into modular routes and services; added SQL aggregations (`LATERAL`, `PERCENTILE_DISC`, `LAG()`), bounded SQL `LIMIT`s, root `/` path matching in `path-match.ts`, and supporting indexes (`drizzle/0014_v061_indexes.sql`); rendered clean CommonMark code spans while escaping prose in `gap-export.ts`; fixed `BranchCompare`, `CoverageView`, `App`, `formatMs`, and `db/seed.ts`.
+- **Action, CI & Packaging**: Moved `typescript` to `dependencies` and `mammoth` to `optionalDependencies`; published npm tarball now ships minimal transitive `.d.ts` declarations for the 6 subpath exports (`< 200 kB`); added Biome lint, Node 24, Web tests, and playground freshness checks to CI; enforced 65k comment budget and flushed main outputs on `security-coverage` error in `action/run.mjs`.
+
+### Changed
+- Switched `karate-data-variation-duplicate` to `defaultOff: true` (`info`) to eliminate corpus false positives.
+- Extracted shared TypeScript AST helpers into `packages/cli/src/parsers/ts-ast-utils.ts`.
+- Bumped `packages/cli`, `action.yml`, `action/run.mjs`, `examples/demo-repo/`, SVGs, and docs to `0.6.1` (`~0.6.1` / `@v0.6.1`); updated `docs/VALIDATION.md`, `site/index.html`, and `README.md` security-coverage metrics (`25–83%`) to reflect the `DELETE` input-validation fix; regenerated `docs/RULES.md` and `site/playground/engine.js`.
+
 ## [0.6.0] — 2026-12-17
 
 Expanded framework coverage (Vitest/Jest API, Cypress, REST Assured), cross-file TS/JS Page Object & helper resolution, new LLM-pattern rules, standalone HTML & Markdown reporting, non-GitHub CI templates, and a 100% client-side browser Playground.

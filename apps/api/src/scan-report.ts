@@ -26,7 +26,8 @@ export function summarizeScan(outcome: Outcome, repoRoot: string, computeScore: 
     cleanFiles: outcome.results.filter(r => r.issues.length === 0 && !r.parseError).length,
     critical,
     warning: count('warning'),
-    info: count('info')
+    info: count('info'),
+    parseErrors: outcome.results.filter(r => Boolean(r.parseError)).length
   })
   const endpoints = (outcome.endpoints ?? []).map(e => ({
     verb: e.verb,

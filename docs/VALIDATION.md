@@ -66,6 +66,12 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
    and "accepts boundary value" tests where the status is the behaviour.
 4. I fixed those and added `vacuous-loop-assertion` for the missed case. Set 2 is therefore **no longer out-of-sample**:
    recall 100% on a single slop test, precision 13% (50% without the `*-duplicate` hints).
+5. **In `v0.6.1`, `karate-data-variation-duplicate` was changed to `info` and `defaultOff: true`** (opt-in via
+   `.testpulse/config.json`) and `eval.mjs` was fixed to key findings by `file#name#line` (matching `regression.test.ts`,
+   preventing inflation when multiple tests in one file share a title). With default rules enabled, set 1 measures
+   **precision 100%, recall 100% (TP 6, FP 0, FN 0, TN 47)** and set 2 measures **precision 50%, recall 100% (TP 1, FP 1,
+   FN 0, TN 65)** — the single remaining false positive is `holdout/inventory/tests/items.spec.ts:41`
+   (`"lowStock=false returns 200"`, flagged by `status-only-success`). Both sets remain **in-sample** and small (7 slop tests total).
 
 ### What this does and does not show
 
@@ -74,8 +80,8 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
 - 7 slop labels in total is far too few for percentages to mean much. Treat the numbers as a regression check, not a benchmark.
 - Labels come from an AI reviewer, not a human. Review `labels*.json` before quoting anything.
 - A genuinely out-of-sample number needs a third, untouched set generated and labelled after the rules are frozen.
-- The remaining false positives are mostly `karate-data-variation-duplicate`, a "consider Scenario Outline" suggestion that the
-  labeller (reasonably) did not consider slop.
+- The single remaining default-on false positive across all 120 tests is `status-only-success` on `items.spec.ts:41`
+  (`"lowStock=false returns 200"`, where the test title promises only a 200 status); `karate-data-variation-duplicate` is now opt-in (`defaultOff: true`).
 
 ## Security coverage on the AI-generated projects
 
@@ -83,10 +89,10 @@ slop or fine and named the problem. Labels are in `packages/cli/test/corpus/ai-g
 
 | Project | Framework | Security coverage |
 | --- | --- | --- |
-| bookings | Playwright | 45% (5/11) |
-| bookstore | Karate | 59% (10/17) |
+| bookings | Playwright | 50% (5/10) |
+| bookstore | Karate | 63% (10/16) |
 | users ("quick" prompt) | Playwright | 25% (3/12) |
-| holdout/inventory | Playwright | 62% (8/13) |
+| holdout/inventory | Playwright | 83% (10/12) |
 | holdout/tickets | Karate | 67% (10/15) |
 
 The generators wrote correct happy-path tests and a fair number of 401/403 tests, but most BOLA/IDOR ("another user's resource") and
@@ -95,8 +101,10 @@ input-validation tests are missing. Specs were written by hand for this exercise
 
 The first run of this table was wrong. Spot-checking three matrix claims against the test sources showed that Karate paths with
 variables (`path 'tickets', ticketId, 'comments'`) were not extracted, producing false gaps (tickets showed 19%, bookstore 26%).
-Fixed; also path-parameter-only constraints no longer count as "input validation" for GET/DELETE. Only three claims were spot-checked,
-so the matrix is not verified beyond that.
+Fixed; also path-parameter-only constraints no longer count as "input validation" for GET/DELETE. Later, supporting template-literal
+test titles in Playwright (`test(\`returns 400 for ${label}\`, ...)`) recovered two previously dropped invalid-input suites in
+`holdout/inventory` (`POST /items` and `POST /movements`), moving it from 62% (8/13) to 77% (10/13). Only three original claims were
+spot-checked, so the matrix is not verified beyond that. In `v0.6.1`, excluding `DELETE` from `WRITE_VERBS` input-validation checks removed inapplicable `DELETE` input checks, moving `bookings` from 45% (5/11) to 50% (5/10), `bookstore` from 59% (10/17) to 63% (10/16), and `holdout/inventory` from 77% (10/13) to 83% (10/12).
 
 ## Selenium (Java): early, thin evidence
 
@@ -161,5 +169,10 @@ The `v0.6.0` additions expand framework coverage and precision on TypeScript/Jav
 - **`broad-status-assertion` (`warning`, enabled by default):** Flags ranges like `< 500` or `<= 400` and mixed 2xx/4xx/5xx sets (`[200, 404]`), while excluding homogeneous 2xx sets (`[200, 201]`), homogeneous 4xx sets (`[400, 422]`), strict `< 300` / `< 400` bounds, non-status subjects (`duration`), and negated `.not` assertions.
 - **`overmocked-e2e` (`warning`, enabled by default):** Scoped strictly to Playwright tests with a single static 2xx `page.route()` / `context.route()` `fulfill()` and zero request verification (`route.request()`, `waitForRequest()`), zero error simulation (`>= 400`, `route.abort()`), zero interactive UI actions beyond `goto()`, and zero Page Object / real API calls.
 
-These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `precision-2026-11.test.ts` (120 labelled AI-generated tests) and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
+These `v0.6.0` rules and parsers are validated on dedicated true-positive and anti-false-positive unit tests while holding all existing `regression.test.ts` (120 labelled AI-generated tests), `precision-2026-11.test.ts`, and `selenium-corpus.test.ts` regression gates steady. Precision on a fresh sample of large public Cypress, Vitest, and REST Assured repositories has not yet been measured.
+
+## `v0.6.1` precision & completeness hardening (synthetic fixtures + 120-test corpus)
+
+- **Critical false-positive fixes (`packages/cli/test/unit/rules-completeness-v061.test.ts`, `mcp-audit.test.ts`):** `missing-await` now treats `.fill()` as DOM/JS-ambiguous and requires a Playwright receiver chain on `this.*`; `karate-hardcoded-auth-token` shares `isPlaceholderCredential()` (including decoded `Basic <base64>` placeholder filtering) with `security-hygiene.ts`; `security-hygiene.ts` skips pure comment lines across all 6 rules, parses URL hostnames for exact vs `*.wildcard` matching in `production-target`, and skips plain-literal logs in `secret-in-test-output`; `ai-app.ts` replaces bare `completions?` with explicit LLM API signals, exempts `toBeLessThanOrEqual(1)` when paired with a positive numeric floor, and covers Chai/Karate/Java assertions; `mcp/audit.ts` requires adversarial cues for tool-call-shaping poisoning patterns and respects `readOnlyHint: true` on non-contradictory `query_*` / `evaluate_*` tools.
+- **56/56 rule execution coverage & registry parity:** Every rule in `RULE_REGISTRY` (56/56) now has bad + good execution tests and verified parser framework wiring. Precision of these `v0.6.1` rule refinements on a fresh sample of external public repositories has not yet been re-measured.
 

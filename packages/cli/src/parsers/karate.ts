@@ -35,12 +35,13 @@ export interface KarateScenario {
 export interface KarateFeature {
   name: string | null
   tags: string[]
+  backgroundSteps: KarateStep[]
   scenarios: KarateScenario[]
 }
 
 const IGNORED_TAG = '@ignore'
 
-const KARATE_DSL_SIGNAL = /(^|\n)\s*\*\s+(def|set|call|match|configure|print|table)\s+|\b(url|path|method|request|status|responseStatus)\s+['"\d]|classpath:|\bkarate\.\w+\s*\(|#\(\w+\)/
+const KARATE_DSL_SIGNAL = /(?:^|\r?\n)[ \t]*\*[ \t]+(?:def|set|call(?:once)?|match|configure|print|table)[ \t]+|\b(?:url|path|method|request|status|responseStatus)[ \t]+['"\d]|classpath:|\bkarate\.\w+\s*\(|#\(\w+\)/
 
 export function detectGherkinFlavour(source: string): 'karate' | 'cucumber' {
   return KARATE_DSL_SIGNAL.test(source) ? 'karate' : 'cucumber'
@@ -48,11 +49,12 @@ export function detectGherkinFlavour(source: string): 'karate' | 'cucumber' {
 
 export function parseFeature(source: string): KarateFeature {
   const lines = source.split(/\r?\n/)
-  const feature: KarateFeature = { name: null, tags: [], scenarios: [] }
+  const feature: KarateFeature = { name: null, tags: [], backgroundSteps: [], scenarios: [] }
   let current: KarateScenario | null = null
   let pendingTags: string[] = []
   let inDocstring = false
   let inExamples = false
+  let inBackground = false
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]
@@ -82,6 +84,7 @@ export function parseFeature(source: string): KarateFeature {
       feature.name = featureMatch[1]
       feature.tags = pendingTags
       pendingTags = []
+      inBackground = false
       continue
     }
 
@@ -91,25 +94,33 @@ export function parseFeature(source: string): KarateFeature {
       feature.scenarios.push(current)
       pendingTags = []
       inExamples = false
+      inBackground = false
       continue
     }
 
     if (/^Examples:/.test(trimmed)) {
+      pendingTags = []
       inExamples = true
+      inBackground = false
       continue
     }
 
     if (/^Background:/.test(trimmed)) {
       current = null
+      pendingTags = []
+      inExamples = false
+      inBackground = true
       continue
     }
 
     if (inExamples && trimmed.startsWith('|')) continue
 
-    if (current) {
+    if (current || inBackground) {
       const stepMatch = /^(Given|When|Then|And|But|\*)\s+(.*)$/.exec(trimmed)
       if (stepMatch) {
-        current.steps.push({ keyword: stepMatch[1], text: stepMatch[2], line: i + 1 })
+        const step = { keyword: stepMatch[1], text: stepMatch[2], line: i + 1 }
+        if (current) current.steps.push(step)
+        else feature.backgroundSteps.push(step)
       }
     }
 
@@ -138,8 +149,6 @@ export function parseKarate(source: string, filePath: string, ctx?: KarateProjec
     scenarioIssues.push(...karateDuplicateScenario(scenario, filePath, ctx, isHelper))
     scenarioIssues.push(...karateDataVariationDuplicate(scenario, filePath, ctx, isHelper))
     scenarioIssues.push(...karateHardcodedAuthToken(scenario))
-    scenarioIssues.push(...karateHardcodedUuid(scenario))
-    scenarioIssues.push(...karateStatusOnlySuccess(scenario, filePath))
 
     if (!isHelper) {
       scenarioIssues.push(...karateGenericScenarioName(scenario))
@@ -147,6 +156,8 @@ export function parseKarate(source: string, filePath: string, ctx?: KarateProjec
     }
 
     if (flavour === 'karate') {
+      scenarioIssues.push(...karateHardcodedUuid(scenario))
+      scenarioIssues.push(...karateStatusOnlySuccess(scenario, filePath))
       scenarioIssues.push(...karateExplicitSleep(scenario))
       scenarioIssues.push(...karatePrintInTest(scenario))
       scenarioIssues.push(...karateEndpointCoverageOverlap(scenario, filePath, ctx))

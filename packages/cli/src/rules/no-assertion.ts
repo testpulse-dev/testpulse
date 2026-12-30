@@ -3,18 +3,13 @@ import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
 import type { TsProjectIndex } from '../parsers/ts-project.js'
 import { extractReceiverTypes, getTestCallback } from '../parsers/playwright-model.js'
-
-/** Root identifier of a call/member chain: expect.poll(...).toBe -> "expect". */
-function rootName(node: TSESTree.Node): string | null {
-  let cur: TSESTree.Node = node
-  for (let i = 0; i < 20; i++) {
-    if (cur.type === 'CallExpression') cur = cur.callee as TSESTree.Node
-    else if (cur.type === 'MemberExpression') cur = cur.object as TSESTree.Node
-    else if (cur.type === 'AwaitExpression') cur = cur.argument
-    else break
-  }
-  return cur.type === 'Identifier' ? cur.name : null
-}
+import {
+  getTestTitle,
+  isExpectAssertionCall,
+  isTestCall,
+  rootIdentifierName,
+  unwrapExpectPropertyAssertion,
+} from '../parsers/ts-ast-utils.js'
 
 function calleeLeafName(call: TSESTree.CallExpression): string | null {
   const c = call.callee
@@ -30,28 +25,37 @@ const PLAYWRIGHT_WAITS = /^waitFor(?!Timeout\b)/
 const NAMED_ASSERTERS = new Set(['toPass'])
 
 /** Receivers that are Playwright/JS built-ins: a test using only these has nowhere to hide an assertion. */
-const BUILTIN_ROOTS = new Set(['page', 'request', 'context', 'browser', 'test', 'expect', 'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'])
+const BUILTIN_ROOTS = new Set(['page', 'request', 'context', 'browser', 'test', 'expect', 'fetch', 'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'])
 
 /** True when the body calls into project code (page objects, helpers) that could assert on its own. */
-function callsProjectCode(body: TSESTree.BlockStatement): boolean {
+function callsProjectCode(body: TSESTree.Node): boolean {
   let found = false
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
       if (found || node.type !== 'CallExpression') return
-      const root = rootName(node)
+      const root = rootIdentifierName(node)
       if (root && !BUILTIN_ROOTS.has(root)) found = true
     }
   })
   return found
 }
 
-function hasAssertionCall(body: TSESTree.BlockStatement): boolean {
+function hasAssertionCall(body: TSESTree.Node): boolean {
   let found = false
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
-      if (found || node.type !== 'CallExpression') return
-      const root = rootName(node)
-      if (root === 'expect' || root === 'assert') { found = true; return }
+      if (found) return
+      if (node.type === 'MemberExpression') {
+        if (unwrapExpectPropertyAssertion(node)) found = true
+        return
+      }
+      if (node.type !== 'CallExpression') return
+      const root = rootIdentifierName(node)
+      if (root === 'assert') { found = true; return }
+      if (root === 'expect') {
+        if (isExpectAssertionCall(node)) found = true
+        return
+      }
       const leaf = calleeLeafName(node)
       if (leaf && (ASSERTING_HELPER.test(leaf) || NAMED_ASSERTERS.has(leaf))) found = true
     }
@@ -61,7 +65,7 @@ function hasAssertionCall(body: TSESTree.BlockStatement): boolean {
 
 function evaluateWithIndex(
   callback: TSESTree.Node,
-  body: TSESTree.BlockStatement,
+  body: TSESTree.Node,
   tsIndex: TsProjectIndex,
   fileReceiverTypes?: Map<string, string>
 ): { asserting: boolean; resolvedNone: string[] } {
@@ -71,11 +75,20 @@ function evaluateWithIndex(
   let asserting = false
   const resolvedNone: string[] = []
 
-  simpleTraverse(body as TSESTree.Node, {
+  simpleTraverse(body, {
     enter(node) {
-      if (asserting || node.type !== 'CallExpression') return
-      const root = rootName(node)
-      if (root === 'expect' || root === 'assert') { asserting = true; return }
+      if (asserting) return
+      if (node.type === 'MemberExpression') {
+        if (unwrapExpectPropertyAssertion(node)) asserting = true
+        return
+      }
+      if (node.type !== 'CallExpression') return
+      const root = rootIdentifierName(node)
+      if (root === 'assert') { asserting = true; return }
+      if (root === 'expect') {
+        if (isExpectAssertionCall(node)) asserting = true
+        return
+      }
       const leaf = calleeLeafName(node)
       if (leaf && (NAMED_ASSERTERS.has(leaf) || PLAYWRIGHT_WAITS.test(leaf))) { asserting = true; return }
 
@@ -144,17 +157,14 @@ export function noAssertion(
   tsIndex?: TsProjectIndex,
   fileReceiverTypes?: Map<string, string>
 ): Issue[] {
-  if (
-    node.type !== 'CallExpression' ||
-    node.callee.type !== 'Identifier' ||
-    !['test', 'it'].includes(node.callee.name)
-  ) return []
+  if (!isTestCall(node, { includeSpecify: false })) return []
+  const call = node as TSESTree.CallExpression
 
-  const callback = getTestCallback(node)
+  const callback = getTestCallback(call)
   if (!callback) return []
 
-  const name = node.arguments[0]
-  const label = name?.type === 'Literal' && typeof name.value === 'string' ? ` "${name.value}"` : ''
+  const title = getTestTitle(call.arguments[0] as TSESTree.Node | undefined)
+  const label = title !== null ? ` "${title}"` : ''
 
   if (tsIndex) {
     const check = evaluateWithIndex(callback, callback.body, tsIndex, fileReceiverTypes)

@@ -1,8 +1,9 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
+import { resolveDemoProjectSlug } from '../gate.js'
 import { loginLimiter, safeEqual } from '../limiter.js'
 import { sessions } from '../session.js'
-import { isMfaEnabled, verifyMfaCode } from './mfa.js'
+import { isMfaEnabled, verifyMfaCodeDetailed } from './mfa.js'
 
 function bearer(header: string | undefined): string | null {
   return header && header.startsWith('Bearer ') ? header.slice(7).trim() : null
@@ -13,11 +14,12 @@ export async function sessionRoutes(app: FastifyInstance) {
   app.get('/api/admin/session', async (req, reply) => {
     reply.header('cache-control', 'no-store')
     if (process.env.DEMO_READ_ONLY === 'true') {
+      const demoProjectSlug = resolveDemoProjectSlug()
       return {
         configured: Boolean(process.env.ADMIN_PASSWORD),
         authenticated: false,
         demoReadOnly: true,
-        demoProjectSlug: process.env.DEMO_PROJECT_SLUG?.trim() || 'demo-acme-bank'
+        ...(demoProjectSlug !== undefined ? { demoProjectSlug } : {})
       }
     }
     const token = bearer(req.headers.authorization)
@@ -49,7 +51,13 @@ export async function sessionRoutes(app: FastifyInstance) {
 
     if (await isMfaEnabled()) {
       if (!body.data.code) { reply.code(401); return { mfaRequired: true } }
-      if (!(await verifyMfaCode(body.data.code))) {
+      const mfaResult = await verifyMfaCodeDetailed(body.data.code)
+      if (mfaResult === 'decrypt_error') {
+        req.log.error('stored MFA secret could not be decrypted; check ENCRYPTION_KEY')
+        reply.code(500)
+        return { error: 'MFA secret could not be decrypted' }
+      }
+      if (mfaResult !== 'ok') {
         loginLimiter.recordFailure(req.ip)
         reply.code(403)
         return { error: 'Invalid credentials' }

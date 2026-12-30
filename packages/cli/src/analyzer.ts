@@ -1,7 +1,12 @@
-import { readdir, readFile, stat } from 'fs/promises'
+import { execFileSync } from 'child_process'
+import { realpathSync } from 'fs'
+import { lstat, readdir, readFile, realpath, stat } from 'fs/promises'
 import os from 'os'
 import path from 'path'
+import { parse } from '@typescript-eslint/typescript-estree'
+import { isJsxFile } from './parsers/jsx.js'
 import { parsePlaywrightDetailed } from './parsers/playwright.js'
+import { extractPlaywrightEndpoints } from './parsers/playwright-api.js'
 import { parseKarate } from './parsers/karate.js'
 import { parseCucumberSteps, looksLikeCucumberStepFile } from './parsers/cucumber-steps.js'
 import { parseCucumberJava, looksLikeCucumberJavaStepFile } from './parsers/cucumber-java.js'
@@ -9,17 +14,20 @@ import { parseSeleniumJava, looksLikeSeleniumJava } from './parsers/selenium-jav
 import { parseJava } from './parsers/java-model.js'
 import { buildJavaIndex, type JavaProjectIndex } from './parsers/java-project.js'
 import { buildTsProjectIndex, type TsProjectIndex } from './parsers/ts-project.js'
-import { parseVitestApi, hasHttpApiCall } from './parsers/vitest-api.js'
-import { parseCypressDetailed, looksLikeCypress } from './parsers/cypress.js'
+import { extractVitestEndpoints, parseVitestApi, hasHttpApiCall } from './parsers/vitest-api.js'
+import { extractCypressEndpoints, parseCypressDetailed, looksLikeCypress } from './parsers/cypress.js'
 import { extractRestAssuredEndpoints, looksLikeRestAssured } from './parsers/rest-assured.js'
+import { RULE_REGISTRY } from './rule-registry.js'
 import { countTests } from './test-count.js'
 import { buildKarateContext, type KarateProjectContext } from './parsers/karate-project.js'
 import { scanAiApp } from './rules/ai-app.js'
 import { scanSecurityHygiene } from './rules/security-hygiene.js'
+import { collectFailedRelFiles, createDirectoryScopeMatcher } from './utils/baseline.js'
 import { fingerprintFor } from './utils/fingerprint.js'
 import { parseInlineDirectives, checkInlineSuppression } from './utils/inline-ignore.js'
 import { redactSecrets } from './utils/redact.js'
 import { oneLine } from './utils/text.js'
+import { DEFAULT_SKIPPED_DIRS, isInsideBoundary, resolveRealIfInside, walkFiles } from './utils/walk.js'
 import {
   loadConfig,
   isFileIgnored,
@@ -34,9 +42,8 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024
 const MAX_TS_INDEX_FILES = 2000
 
 /** Installed dependencies, version control and build or report output: not the project's own tests. */
-const SKIPPED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'target', 'playwright-report', 'test-results'])
-const inSkippedDir = (relPath: string) => relPath.split(/[\\/]/).slice(0, -1).some(part => SKIPPED_DIRS.has(part))
-const hasSkippedSegment = (absPath: string) => absPath.split(/[\\/]/).some(part => SKIPPED_DIRS.has(part))
+const inSkippedDir = (relPath: string) => relPath.split(/[\\/]/).slice(0, -1).some(part => DEFAULT_SKIPPED_DIRS.has(part))
+const hasSkippedSegment = (absPath: string) => absPath.split(/[\\/]/).some(part => DEFAULT_SKIPPED_DIRS.has(part))
 
 type Framework =
   | 'playwright'
@@ -53,8 +60,37 @@ type Framework =
 export interface AnalyzeOptions {
   skipIgnores?: boolean
   skipInlineIgnores?: boolean
-  /** Optional explicit list of file paths (absolute) to restrict analysis to. */
+  /** Optional explicit list of file paths (absolute) to restrict analysis to. Empty array analyses 0 files. */
   onlyFiles?: string[]
+  /** Optional filter applied after project indexing so cross-file helpers still resolve (e.g. --changed-since). */
+  fileFilter?: (absolutePath: string) => boolean
+  /** When true, only extract HTTP/API endpoints and skip quality, security-hygiene, and ai-app rules. */
+  endpointsOnly?: boolean
+  /** Fallback root for fingerprints when neither `.testpulse/` nor a git repository root exists. */
+  fingerprintRoot?: string
+  /** Optional workspace boundary; symlinks, imports, and config traversal will not escape it. */
+  rootBoundary?: string
+}
+
+function realOrResolved(target: string): string {
+  try {
+    return realpathSync.native(target)
+  } catch {
+    return path.resolve(target)
+  }
+}
+
+function findGitRoot(dir: string): string | null {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: dir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    return out ? realOrResolved(out) : null
+  } catch {
+    return null
+  }
 }
 
 export interface AnalyzeOutcome {
@@ -71,56 +107,80 @@ const TEST_FILENAME_RE = /\.(?:spec|test|e2e|pw|api|int)\.(?:[cm]?[jt]sx?)$/i
 const PLAYWRIGHT_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]@playwright\/test['"]/
 const SUPERTEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]supertest['"]/
 const VITEST_OR_JEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"](?:vitest|@jest\/globals)['"]/
-const RELATIVE_IMPORT_RE = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]|import\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)|require\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g
+export const RELATIVE_IMPORT_RE =
+  /(?:^|[;\r\n]|\*\/)[ \t]*(?:import|export)[ \t]+(?:(?:(?:type[ \t]+)?\{[^'"};]{1,500}\}|[^\s'"\r\n](?:[^'"\r\n;]{0,298}[^\s'"\r\n])?)[ \t]+from[ \t]+)?['"](\.\.?\/[^'"\r\n]{1,500})['"]|import[ \t]*\([ \t]*['"](\.\.?\/[^'"\r\n]{1,500})['"][ \t]*\)|require[ \t]*\([ \t]*['"](\.\.?\/[^'"\r\n]{1,500})['"][ \t]*\)/g
 
 function looksLikeJsOrTs(file: string): boolean {
   return /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(file)
 }
 
-async function pickFramework(file: string, absolutePath: string, config?: TestpulseConfig | null): Promise<Framework> {
-  if (/\.cy\.[cm]?[jt]sx?$/i.test(file)) return 'cypress'
-  if (file.endsWith('.feature')) return 'karate'
-  if (file.endsWith('.java')) {
-    try {
-      const source = await readFile(absolutePath, 'utf-8')
-      if (looksLikeCucumberJavaStepFile(absolutePath, source)) return 'cucumber-java'
-      if (looksLikeSeleniumJava(source) || (/@(?:org\.testng\.annotations\.)?Test\b/.test(source) && /\b\w{0,80}Page\w{0,80}\s{0,20}\./.test(source))) return 'selenium-java'
-      if (looksLikeRestAssured(source)) return 'rest-assured'
-    } catch { /* ignore */ }
+function looksLikeOversizedTestFile(file: string): boolean {
+  return (
+    /\.cy\.[cm]?[jt]sx?$/i.test(file) ||
+    file.endsWith('.feature') ||
+    TEST_FILENAME_RE.test(file) ||
+    /(?:Test|Tests|IT|Steps?|StepDefs?)\.java$/i.test(file)
+  )
+}
+
+async function readFileWithinLimit(absolutePath: string, size: number): Promise<string | null> {
+  if (size > MAX_FILE_BYTES) return null
+  try {
+    return await readFile(absolutePath, 'utf-8')
+  } catch {
     return null
   }
+}
+
+async function pickFramework(
+  file: string,
+  absolutePath: string,
+  size: number,
+  config?: TestpulseConfig | null
+): Promise<{ framework: Framework | 'oversized'; source?: string }> {
+  if (size > MAX_FILE_BYTES) {
+    return { framework: looksLikeOversizedTestFile(file) ? 'oversized' : null }
+  }
+  if (/\.cy\.[cm]?[jt]sx?$/i.test(file)) return { framework: 'cypress' }
+  if (file.endsWith('.feature')) return { framework: 'karate' }
+  if (file.endsWith('.java')) {
+    const source = await readFileWithinLimit(absolutePath, size)
+    if (source === null) return { framework: null }
+    if (looksLikeCucumberJavaStepFile(absolutePath, source)) return { framework: 'cucumber-java', source }
+    if (looksLikeSeleniumJava(source) || (/@(?:org\.testng\.annotations\.)?Test\b/.test(source) && /\b\w{0,80}Page\w{0,80}\s{0,20}\./.test(source))) return { framework: 'selenium-java', source }
+    if (looksLikeRestAssured(source)) return { framework: 'rest-assured', source }
+    return { framework: null }
+  }
   if (looksLikeJsOrTs(file)) {
-    if (/\.d\.[cm]?ts$/i.test(file)) return null
-    let source: string
-    try {
-      source = await readFile(absolutePath, 'utf-8')
-    } catch {
-      return (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) ? 'playwright' : null
+    if (/\.d\.[cm]?ts$/i.test(file)) return { framework: null }
+    const source = await readFileWithinLimit(absolutePath, size)
+    if (source === null) {
+      return { framework: (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) ? 'playwright' : null }
     }
-    if (looksLikeCucumberStepFile(absolutePath, source)) return 'cucumber-ts'
+    if (looksLikeCucumberStepFile(absolutePath, source)) return { framework: 'cucumber-ts', source }
 
     const isTestFile = TEST_FILENAME_RE.test(file)
     const importsPlaywright = PLAYWRIGHT_IMPORT_RE.test(source)
     if (importsPlaywright && (isTestFile || /\b(?:test|it)\s*(?:\.\s*(?:only|skip|fixme|fail|slow|describe))?\s*\(/.test(source))) {
-      return 'playwright'
+      return { framework: 'playwright', source }
     }
     if (looksLikeCypress(file, source) && (isTestFile || /\b(?:it|test|describe|context|specify)\s*\(/.test(source))) {
-      return 'cypress'
+      return { framework: 'cypress', source }
     }
     if (isTestFile) {
       const importsSupertest = SUPERTEST_IMPORT_RE.test(source)
       const importsVitestOrJest = VITEST_OR_JEST_IMPORT_RE.test(source)
-      if (importsSupertest) return 'vitest-api'
+      if (importsSupertest) return { framework: 'vitest-api', source }
       if (importsVitestOrJest) {
-        if (hasHttpApiCall(source)) return 'vitest-api'
-        return config?.scanUnitTests === true ? 'vitest-unit' : null
+        if (hasHttpApiCall(source)) return { framework: 'vitest-api', source }
+        return { framework: config?.scanUnitTests === true ? 'vitest-unit' : null, ...(config?.scanUnitTests === true ? { source } : {}) }
       }
-      if (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) return 'playwright'
-      if (config?.scanUnitTests === true && /\b(?:describe|it|test)\s*\(/.test(source)) return 'vitest-unit'
+      if (file.endsWith('.spec.ts') || file.endsWith('.spec.tsx')) return { framework: 'playwright', source }
+      if (config?.scanUnitTests === true && /\b(?:describe|it|test)\s*\(/.test(source)) return { framework: 'vitest-unit', source }
     }
-    return null
+    return { framework: null }
   }
-  return null
+  return { framework: null }
 }
 
 function candidateTargetsForSpecifier(fromFile: string, specifier: string): string[] {
@@ -147,7 +207,20 @@ function candidateTargetsForSpecifier(fromFile: string, specifier: string): stri
   ]
 }
 
-async function resolveRelativeTsImports(seedFiles: string[], initialFiles: string[], maxFiles = MAX_TS_INDEX_FILES): Promise<string[]> {
+async function resolveRelativeTsImports(
+  seedFiles: string[],
+  initialFiles: string[],
+  boundaryDir: string,
+  fileCache: Map<string, string>,
+  maxFiles = MAX_TS_INDEX_FILES
+): Promise<string[]> {
+  let boundaryReal: string
+  try {
+    boundaryReal = await realpath(boundaryDir)
+  } catch {
+    return []
+  }
+
   const collected = new Set<string>(initialFiles.map(f => path.resolve(f)))
   const queue = seedFiles.map(f => path.resolve(f))
   const visited = new Set<string>()
@@ -157,14 +230,19 @@ async function resolveRelativeTsImports(seedFiles: string[], initialFiles: strin
     if (visited.has(cur)) continue
     visited.add(cur)
 
-    let source: string
-    try {
-      const st = await stat(cur)
-      if (!st.isFile() || st.size > MAX_FILE_BYTES) continue
-      source = await readFile(cur, 'utf-8')
-    } catch {
-      continue
+    let source: string | null = fileCache.get(cur) ?? null
+    if (source === null) {
+      try {
+        const st = await lstat(cur)
+        if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) continue
+        const curReal = await realpath(cur)
+        if (!isInsideBoundary(curReal, boundaryReal)) continue
+        source = await readFileWithinLimit(cur, st.size)
+      } catch {
+        continue
+      }
     }
+    if (source === null) continue
 
     RELATIVE_IMPORT_RE.lastIndex = 0
     let match: RegExpExecArray | null
@@ -175,14 +253,15 @@ async function resolveRelativeTsImports(seedFiles: string[], initialFiles: strin
       for (const candidate of candidateTargetsForSpecifier(cur, spec)) {
         if (/\.d\.[cm]?ts$/i.test(candidate) || hasSkippedSegment(candidate)) continue
         try {
-          const st = await stat(candidate)
-          if (st.isFile() && st.size <= MAX_FILE_BYTES) {
-            if (!collected.has(candidate)) {
-              collected.add(candidate)
-              queue.push(candidate)
-            }
-            break
+          const st = await lstat(candidate)
+          if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) continue
+          const candReal = await realpath(candidate)
+          if (!isInsideBoundary(candReal, boundaryReal)) continue
+          if (!collected.has(candidate)) {
+            collected.add(candidate)
+            queue.push(candidate)
           }
+          break
         } catch { /* try next extension */ }
       }
     }
@@ -209,13 +288,13 @@ function runParser(
     return parsePlaywrightDetailed(source, filePath, tsIndex)
   }
   if (framework === 'cypress') {
-    return parseCypressDetailed(source, filePath)
+    return parseCypressDetailed(source, filePath, tsIndex)
   }
   if (framework === 'vitest-api') {
-    return parseVitestApi(source, filePath, 'api')
+    return parseVitestApi(source, filePath, 'api', tsIndex)
   }
   if (framework === 'vitest-unit') {
-    return parseVitestApi(source, filePath, 'unit')
+    return parseVitestApi(source, filePath, 'unit', tsIndex)
   }
   if (framework === 'karate') {
     const feature = karateCtx?.getFeature?.(filePath)
@@ -267,6 +346,24 @@ function runParser(
   return { issues: [], endpoints: [], testCount: 0 }
 }
 
+function runEndpointsOnly(
+  framework: Framework,
+  source: string,
+  filePath: string
+): EndpointCoverage[] {
+  if (framework === 'playwright' || framework === 'cypress' || framework === 'vitest-api') {
+    const ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
+    if (framework === 'playwright') return extractPlaywrightEndpoints(source, filePath, ast)
+    if (framework === 'cypress') return extractCypressEndpoints(source, filePath, ast)
+    return extractVitestEndpoints(source, filePath, ast)
+  }
+  if (framework === 'rest-assured') return extractRestAssuredEndpoints(source, filePath, parseJava(source))
+  if (framework === 'cucumber-java' || framework === 'selenium-java') {
+    return looksLikeRestAssured(source) ? extractRestAssuredEndpoints(source, filePath, parseJava(source)) : []
+  }
+  return []
+}
+
 function enrichAndFilter(
   rawIssues: Issue[],
   absolutePath: string,
@@ -277,7 +374,7 @@ function enrichAndFilter(
   skipInlineIgnores: boolean,
   seenFingerprints: Set<string>
 ): { kept: Issue[]; suppressedCount: number; inlineSuppressedCount: number; inlineMissingReasonCount: number } {
-  const relPath = path.relative(rootDir, absolutePath).replace(/\\/g, '/')
+  const relPath = path.relative(realOrResolved(rootDir), realOrResolved(absolutePath)).replace(/\\/g, '/')
   const kept: Issue[] = []
   let suppressedCount = 0
   let inlineSuppressedCount = 0
@@ -285,18 +382,31 @@ function enrichAndFilter(
   const directives = skipInlineIgnores ? null : parseInlineDirectives(sourceLines, absolutePath)
   const requireReason = Boolean(resolved.config?.requireIgnoreReason)
 
-  for (const issue of rawIssues) {
+  // Assign duplicate-line occurrence ordinals deterministically by line order while preserving legacy hash for #1.
+  const orderedIssues = rawIssues
+    .map((issue, idx) => ({ issue, idx }))
+    .sort((a, b) => a.issue.line - b.issue.line || a.idx - b.idx)
+    .map(item => item.issue)
+  const occurrences = new Map<string, number>()
+
+  for (const issue of orderedIssues) {
     if (shouldSkipRule(issue.rule, resolved.config)) continue
 
     const lineContent = sourceLines[issue.line - 1] ?? ''
-    const fp = fingerprintFor(issue.rule, relPath, lineContent)
+    const baseFp = fingerprintFor(issue.rule, relPath, lineContent, 1)
+    const occ = (occurrences.get(baseFp) ?? 0) + 1
+    occurrences.set(baseFp, occ)
+    const fp = occ === 1 ? baseFp : fingerprintFor(issue.rule, relPath, lineContent, occ)
     seenFingerprints.add(fp)
 
+    const category = issue.category ?? RULE_REGISTRY[issue.rule]?.category
     const enriched: Issue = {
       ...issue,
+      ...(category ? { category } : {}),
       // several rules quote the offending line, so every message is redacted here, whichever rule wrote it
       message: oneLine(redactSecrets(issue.message)),
       ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
+      ...(issue.scenarioName ? { scenarioName: oneLine(redactSecrets(issue.scenarioName)) } : {}),
       fingerprint: fp,
       severity: applySeverityOverride(issue.rule, issue.severity, resolved.config)
     }
@@ -324,64 +434,120 @@ function enrichAndFilter(
 }
 
 export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): Promise<AnalyzeOutcome> {
-  const targetStat = await stat(dir)
+  const targetStat = opts.rootBoundary ? await lstat(dir) : await stat(dir)
+  if (opts.rootBoundary && (targetStat.isSymbolicLink() || (await resolveRealIfInside(dir, opts.rootBoundary)) === null)) {
+    return {
+      results: [],
+      suppressed: 0,
+      inlineSuppressed: 0,
+      inlineSuppressedMissingReason: 0,
+      staleIgnoreFingerprints: [],
+      endpoints: [],
+      config: {
+        configDir: null,
+        config: null,
+        ignores: null,
+        ignoreSet: new Set<string>(),
+        fileGlobs: [],
+        baselinePath: null,
+        configWarnings: []
+      }
+    }
+  }
+
   const isSingleFile = targetStat.isFile()
   const baseDir = isSingleFile ? path.dirname(dir) : dir
-  const resolved = await loadConfig(baseDir)
+  const resolved = await loadConfig(baseDir, { stopAt: opts.rootBoundary })
+  const fingerprintBase = resolved.configDir
+    ? path.dirname(resolved.configDir)
+    : (opts.rootBoundary !== undefined
+        ? realOrResolved(opts.rootBoundary)
+        : (findGitRoot(baseDir) ?? opts.fingerprintRoot ?? baseDir))
+  const boundaryDir = opts.rootBoundary ?? path.resolve(fingerprintBase)
 
-  const candidates: { framework: Framework; absolutePath: string; relPath: string }[] = []
+  const candidates: { framework: Framework; absolutePath: string; relPath: string; size: number }[] = []
+  const oversizedResults: AnalysisResult[] = []
+  const fileCache = new Map<string, string>()
   let allJavaFiles: string[] = []
   const allTsJsFiles: string[] = []
 
   if (isSingleFile) {
     const fileName = path.basename(dir)
-    const framework = await pickFramework(fileName, dir, resolved.config)
-    if (framework) {
-      candidates.push({ framework, absolutePath: dir, relPath: fileName })
+    const { framework, source } = await pickFramework(fileName, dir, targetStat.size, resolved.config)
+    if (framework === 'oversized') {
+      oversizedResults.push({ file: dir, issues: [], parseError: 'skipped: larger than 2 MB' })
+    } else if (framework) {
+      if (source !== undefined) fileCache.set(dir, source)
+      candidates.push({ framework, absolutePath: dir, relPath: fileName, size: targetStat.size })
       if (framework === 'selenium-java' || framework === 'cucumber-java' || framework === 'rest-assured') allJavaFiles = [dir]
       if (looksLikeJsOrTs(fileName) && !/\.d\.[cm]?ts$/i.test(fileName)) allTsJsFiles.push(dir)
     }
-  } else if (opts.onlyFiles && opts.onlyFiles.length > 0) {
+  } else if (opts.onlyFiles !== undefined) {
     for (const absFile of opts.onlyFiles) {
       const rel = path.relative(baseDir, absFile)
       if (inSkippedDir(rel)) continue
-      const framework = await pickFramework(rel, absFile, resolved.config)
-      if (!framework) continue
+      let st
+      try {
+        st = await lstat(absFile)
+      } catch {
+        continue
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue
+      if (opts.rootBoundary && (await resolveRealIfInside(absFile, opts.rootBoundary)) === null) continue
       const relPath = rel.replace(/\\/g, '/')
       if (isFileIgnored(relPath, resolved.fileGlobs)) continue
-      candidates.push({ framework, absolutePath: absFile, relPath })
+      const { framework, source } = await pickFramework(rel, absFile, st.size, resolved.config)
+      if (framework === 'oversized') {
+        oversizedResults.push({ file: absFile, issues: [], parseError: 'skipped: larger than 2 MB' })
+        continue
+      }
+      if (!framework) continue
+      if (source !== undefined) fileCache.set(absFile, source)
+      candidates.push({ framework, absolutePath: absFile, relPath, size: st.size })
       if (absFile.endsWith('.java')) allJavaFiles.push(absFile)
       if (looksLikeJsOrTs(rel) && !/\.d\.[cm]?ts$/i.test(rel)) allTsJsFiles.push(absFile)
     }
   } else {
-    const entries = (await readdir(baseDir, { recursive: true })).filter(e => !inSkippedDir(String(e)))
-    for (const rel of entries) {
-      if (typeof rel !== 'string') continue
-      const absolutePath = path.join(baseDir, rel)
-      if (rel.endsWith('.java')) allJavaFiles.push(absolutePath)
-      if (looksLikeJsOrTs(rel) && !/\.d\.[cm]?ts$/i.test(rel)) allTsJsFiles.push(absolutePath)
-      const framework = await pickFramework(rel, absolutePath, resolved.config)
-      if (!framework) continue
-      const relPath = path.relative(baseDir, absolutePath).replace(/\\/g, '/')
+    const walked = await walkFiles(baseDir, { rootBoundary: boundaryDir })
+    for (const { absolutePath, relPath, size } of walked) {
+      if (size <= MAX_FILE_BYTES) {
+        if (relPath.endsWith('.java')) allJavaFiles.push(absolutePath)
+        if (looksLikeJsOrTs(relPath) && !/\.d\.[cm]?ts$/i.test(relPath)) allTsJsFiles.push(absolutePath)
+      }
       if (isFileIgnored(relPath, resolved.fileGlobs)) continue
-      candidates.push({ framework, absolutePath, relPath })
+      const { framework, source } = await pickFramework(relPath, absolutePath, size, resolved.config)
+      if (framework === 'oversized') {
+        oversizedResults.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' })
+        continue
+      }
+      if (!framework) continue
+      if (source !== undefined) fileCache.set(absolutePath, source)
+      candidates.push({ framework, absolutePath, relPath, size })
     }
   }
 
   const karateFiles = candidates.filter(c => c.framework === 'karate').map(c => c.absolutePath)
   const karateCtx = karateFiles.length > 0 ? await buildKarateContext(karateFiles) : undefined
 
-  const javaCandidates = candidates.some(c => c.framework === 'selenium-java' || c.framework === 'cucumber-java' || c.framework === 'rest-assured')
+  const endpointsOnly = opts.endpointsOnly === true
+  const javaCandidates = !endpointsOnly && candidates.some(c => c.framework === 'selenium-java' || c.framework === 'cucumber-java' || c.framework === 'rest-assured')
   const javaIndex = javaCandidates
     ? await buildJavaIndex(allJavaFiles)
     : undefined
 
-  const playwrightFiles = candidates.filter(c => c.framework === 'playwright').map(c => c.absolutePath)
+  const tsCandidateFiles = candidates
+    .filter(c => c.framework === 'playwright' || c.framework === 'cypress' || c.framework === 'vitest-api' || c.framework === 'vitest-unit')
+    .map(c => c.absolutePath)
   let tsIndex: TsProjectIndex | undefined
-  if (playwrightFiles.length > 0) {
-    let tsIndexFiles = allTsJsFiles
-    if (isSingleFile || (opts.onlyFiles && opts.onlyFiles.length > 0)) {
-      const seedExtra: string[] = [...allTsJsFiles]
+  if (!endpointsOnly && tsCandidateFiles.length > 0) {
+    // Seed test files and their relative imports FIRST so large monorepos (>2,000 TS files) never evict them.
+    const priorityFiles = await resolveRelativeTsImports(tsCandidateFiles, tsCandidateFiles, boundaryDir, fileCache, MAX_TS_INDEX_FILES)
+    const merged = new Set<string>(priorityFiles.map(f => path.resolve(f)))
+    for (const f of allTsJsFiles) {
+      if (merged.size >= MAX_TS_INDEX_FILES) break
+      merged.add(path.resolve(f))
+    }
+    if (merged.size < MAX_TS_INDEX_FILES && (isSingleFile || opts.onlyFiles !== undefined)) {
       const resolvedBase = path.resolve(baseDir)
       const resolvedTmp = path.resolve(os.tmpdir())
       const isSafeProjectDir = resolvedBase !== resolvedTmp && path.dirname(resolvedBase) !== resolvedBase
@@ -389,32 +555,48 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         try {
           const dirEntries = await readdir(resolvedBase, { withFileTypes: true })
           for (const ent of dirEntries) {
-            if (seedExtra.length >= MAX_TS_INDEX_FILES) break
+            if (merged.size >= MAX_TS_INDEX_FILES) break
             if (ent.isFile() && looksLikeJsOrTs(ent.name) && !/\.d\.[cm]?ts$/i.test(ent.name)) {
-              seedExtra.push(path.join(resolvedBase, ent.name))
+              merged.add(path.resolve(resolvedBase, ent.name))
             }
           }
         } catch { /* ignore */ }
       }
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, seedExtra)
-    } else {
-      tsIndexFiles = await resolveRelativeTsImports(playwrightFiles, allTsJsFiles)
     }
-    tsIndex = await buildTsProjectIndex(tsIndexFiles, { maxFiles: MAX_TS_INDEX_FILES })
+    const tsIndexFiles = [...merged]
+    tsIndex = await buildTsProjectIndex(tsIndexFiles, {
+      maxFiles: MAX_TS_INDEX_FILES,
+      retainAstFor: new Set(tsCandidateFiles.map(f => path.resolve(f)))
+    })
   }
 
   const seenFingerprints = new Set<string>()
   let totalSuppressed = 0
   let totalInlineSuppressed = 0
   let totalInlineMissingReason = 0
-  const results: AnalysisResult[] = []
+  const results: AnalysisResult[] = opts.fileFilter
+    ? oversizedResults.filter(r => opts.fileFilter!(r.file))
+    : [...oversizedResults]
   const parserEndpoints: EndpointCoverage[] = []
 
-  for (const { framework, absolutePath } of candidates) {
+  for (const { framework, absolutePath, size } of candidates) {
+    if (opts.fileFilter && !opts.fileFilter(absolutePath)) continue
     try {
       // Hostile or generated files (this also runs on cloned third-party repos): skip anything implausibly large.
-      if ((await stat(absolutePath)).size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
-      const source = await readFile(absolutePath, 'utf-8')
+      if (size > MAX_FILE_BYTES) { results.push({ file: absolutePath, issues: [], parseError: 'skipped: larger than 2 MB' }); continue }
+      const source = fileCache.get(absolutePath) ?? await readFile(absolutePath, 'utf-8')
+      fileCache.set(absolutePath, source)
+      if (endpointsOnly) {
+        let parseError: string | undefined
+        try {
+          const eps = runEndpointsOnly(framework, source, absolutePath)
+          if (eps.length > 0) parserEndpoints.push(...eps)
+        } catch (err) {
+          parseError = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
+        }
+        results.push({ file: absolutePath, issues: [], tests: 0, ...(parseError ? { parseError } : {}) })
+        continue
+      }
       let parsed: Issue[] = []
       let testCount = 0
       let parseError: string | undefined
@@ -425,7 +607,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         if (out.endpoints.length > 0) parserEndpoints.push(...out.endpoints)
       } catch (err) {
         // the line-based checks below still apply to a file the parser rejects
-        parseError = oneLine(err instanceof Error ? err.message : String(err))
+        parseError = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
       }
       const credentialLines = new Set(
         parsed.filter(i => i.rule === 'karate-hardcoded-auth-token').map(i => i.line)
@@ -442,7 +624,7 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
         raw,
         absolutePath,
         source.split(/\r?\n/),
-        baseDir,
+        fingerprintBase,
         resolved,
         opts.skipIgnores ?? false,
         opts.skipInlineIgnores ?? false,
@@ -453,29 +635,41 @@ export async function analyzeDirectory(dir: string, opts: AnalyzeOptions = {}): 
       totalInlineMissingReason += inlineMissingReasonCount
       results.push({ file: absolutePath, issues: kept, tests: testCount, ...(parseError ? { parseError } : {}) })
     } catch (err) {
-      results.push({ file: absolutePath, issues: [], parseError: oneLine(err instanceof Error ? err.message : String(err)) })
+      results.push({ file: absolutePath, issues: [], parseError: oneLine(redactSecrets(err instanceof Error ? err.message : String(err))) })
     }
   }
 
+  const isPartialScan =
+    isSingleFile ||
+    opts.onlyFiles !== undefined ||
+    opts.fileFilter !== undefined ||
+    opts.endpointsOnly === true
   const staleIgnoreFingerprints: string[] = []
-  if (resolved.ignores) {
+  if (!isPartialScan && resolved.ignores) {
+    const ignoreRoot = resolved.configDir ? path.dirname(resolved.configDir) : fingerprintBase
+    const inDirScope = createDirectoryScopeMatcher(baseDir, ignoreRoot)
+    const failedRelFiles = collectFailedRelFiles(results, ignoreRoot)
     for (const entry of resolved.ignores.ignores) {
+      if (!inDirScope(entry.file)) continue
+      if (failedRelFiles.size > 0) {
+        const normEntryFile = entry.file?.replace(/\\/g, '/').replace(/^\.\//, '')
+        if (!normEntryFile || failedRelFiles.has(normEntryFile)) continue
+      }
       if (!seenFingerprints.has(entry.fingerprint)) staleIgnoreFingerprints.push(entry.fingerprint)
     }
   }
 
-  const endpoints: EndpointCoverage[] = karateCtx
-    ? karateCtx.collectAllEndpoints().map(e => ({
-        verb: e.verb,
-        path: e.endpoint,
-        file: e.file,
-        line: e.line,
-        scenarioName: e.scenarioName,
-        via: e.via,
-        kinds: e.kinds,
-        status: e.status
-      }))
-    : []
+  const karateEndpoints = karateCtx ? karateCtx.collectAllEndpoints() : []
+  const endpoints: EndpointCoverage[] = (opts.fileFilter ? karateEndpoints.filter(e => opts.fileFilter!(e.file)) : karateEndpoints).map(e => ({
+    verb: e.verb,
+    path: e.endpoint,
+    file: e.file,
+    line: e.line,
+    scenarioName: e.scenarioName,
+    via: e.via,
+    kinds: e.kinds,
+    status: e.status
+  }))
 
   endpoints.push(...parserEndpoints)
 

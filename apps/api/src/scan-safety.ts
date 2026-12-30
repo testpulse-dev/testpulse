@@ -1,7 +1,13 @@
+import { execFile } from 'child_process'
 import { lookup } from 'dns/promises'
 import { realpath } from 'fs/promises'
 import { BlockList, isIP } from 'net'
 import path from 'path'
+import { promisify } from 'util'
+
+const execFileAsync = promisify(execFile)
+const MIN_GIT_MAJOR = 2
+const MIN_GIT_MINOR = 37
 
 // ── input hardening ─────────────────────────────────────────────────────────
 
@@ -51,6 +57,32 @@ export function pinnedResolve(url: URL, addresses: string[]): Array<[string, str
   if (isIP(url.hostname.replace(/^\[|\]$/g, ''))) return []
   const list = addresses.map(a => (isIP(a) === 6 ? `[${a}]` : a)).join(',')
   return [['http.curloptResolve', `${url.hostname}:${url.port || 443}:${list}`]]
+}
+
+export function parseGitVersion(output: string): { major: number; minor: number; patch: number } | null {
+  const match = output.match(/git version (\d+)\.(\d+)(?:\.(\d+))?/i)
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: match[3] ? Number(match[3]) : 0
+  }
+}
+
+/** Verifies git >= 2.37 so `http.curloptResolve` DNS pinning is guaranteed active rather than ignored. */
+export async function assertGitVersionSupported(
+  readVersion: () => Promise<string> = async () => {
+    const { stdout } = await execFileAsync('git', ['--version'], { timeout: 5_000 })
+    return stdout
+  }
+): Promise<void> {
+  const parsed = parseGitVersion(await readVersion())
+  if (!parsed) {
+    throw new Error(`Unable to determine git version (minimum required: ${MIN_GIT_MAJOR}.${MIN_GIT_MINOR})`)
+  }
+  if (parsed.major < MIN_GIT_MAJOR || (parsed.major === MIN_GIT_MAJOR && parsed.minor < MIN_GIT_MINOR)) {
+    throw new Error(`git ${parsed.major}.${parsed.minor}.${parsed.patch} is too old; git >= ${MIN_GIT_MAJOR}.${MIN_GIT_MINOR} is required for DNS-pinned clones`)
+  }
 }
 
 /** A stored access token belongs to the server it was entered for. */

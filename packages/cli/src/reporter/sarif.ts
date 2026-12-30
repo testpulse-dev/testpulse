@@ -22,8 +22,9 @@ const LEVEL: Record<IssueSeverity, 'error' | 'warning' | 'note'> = {
 }
 
 function toSarifUri(rootDir: string, file: string): string {
-  return path.relative(rootDir, file)
-    .replace(/\\/g, '/')
+  const rel = path.relative(rootDir, file).replace(/\\/g, '/')
+  const normalized = rel || path.basename(file) || file
+  return normalized
     .split('/')
     .map(seg => encodeURIComponent(seg))
     .join('/')
@@ -59,7 +60,7 @@ export function toSarif(results: AnalysisResult[], rootDir: string, version = DE
           name: 'Testpulse',
           version,
           informationUri: 'https://github.com/testpulse-dev/testpulse',
-          rules: [...usedRules].map(id => {
+          rules: [...usedRules].sort().map(id => {
             const meta = RULE_REGISTRY[id]
             return {
               id,
@@ -139,7 +140,7 @@ export function securityCoverageToSarif(
           name: 'Testpulse Security Coverage',
           version,
           informationUri: 'https://github.com/testpulse-dev/testpulse',
-          rules: [...usedChecks].map(id => {
+          rules: [...usedChecks].sort().map(id => {
             const meta = SECURITY_GAP_RULES[id]
             return {
               id,

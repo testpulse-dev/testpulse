@@ -15,15 +15,27 @@ export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   { name: 'Google API key', re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/ },
   { name: 'Anthropic API key', re: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
   { name: 'OpenAI API key', re: /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
+  { name: 'OpenAI API key', re: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{48}(?![A-Za-z0-9_-])/ },
+  { name: 'Stripe webhook secret', re: /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/ },
+  { name: 'SendGrid API key', re: /(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/ },
+  { name: 'PyPI token', re: /(?<![A-Za-z0-9_-])pypi-[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/ },
+  { name: 'DigitalOcean token', re: /(?<![A-Za-z0-9_-])dop_v1_[a-f0-9]{64}(?![A-Za-z0-9_-])/ },
   { name: 'GitLab token', re: /(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/ },
   { name: 'npm token', re: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
   { name: 'HuggingFace token', re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/ },
+  { name: 'Testpulse project token', re: /(?<![A-Za-z0-9_-])tp_[a-z0-9_-]{1,100}_[0-9a-f]{16,}(?![A-Za-z0-9_-])/i },
+  { name: 'Testpulse session token', re: /(?<![A-Za-z0-9_-])tps_[0-9a-f]{32,}(?![A-Za-z0-9_-])/i },
+  { name: 'Slack webhook URL', re: /https:\/\/hooks\.slack(?:-gov)?\.com\/services\/[A-Za-z0-9_/-]{16,}/ },
+  { name: 'Discord webhook URL', re: /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[0-9]{10,25}\/[A-Za-z0-9_-]{20,}/ },
   { name: 'JWT', re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/ }
 ]
 
-const PEM_BLOCK = /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z ]{0,30}PRIVATE KEY-----/g
+/** Precompiled global copies of provider patterns for repeated `redactSecrets` calls. */
+const PROVIDER_SECRET_GLOBAL_PATTERNS: RegExp[] = PROVIDER_SECRET_PATTERNS.map(({ re }) => new RegExp(re.source, re.flags.includes('i') ? 'gi' : 'g'))
+
+const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 -]{0,40}PRIVATE KEY-----/g
 // a header without a footer (truncated file): take the base64 lines that follow it
-const PEM_OPEN = /-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----(?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{16,})*/g
+const PEM_OPEN = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----(?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{16,})*/g
 
 /** `scheme://user:password@host` */
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^/\s'"`]{1,200})@/gi
@@ -32,28 +44,65 @@ const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^
 const AUTH_SCHEME = /\b(Bearer|Basic|ApiKey|Token)([ \t]+)([A-Za-z0-9._~+/=-]{12,})/gi
 const looksRandom = (v: string) => /[0-9+/=]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v.slice(1)))
 
-const SECRET_KEY = '(?:password|passwd|pwd|secret|api[_-]?key|token|private[_-]?key|credentials?)'
+const SECRET_KEY = '(?:password|passwd|pwd|secret|api[_-]?key|token|private[_-]?key|credentials?|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie)'
+/** `.set('x-api-key', '…')`, `.header('Authorization', '…')`, `.setHeader(...)` */
+const HEADER_CALL_SECRET = new RegExp(
+  `(\\.(?:set|header|setHeader|append|withHeader)\\s{0,5}\\(\\s{0,5}(["'\`])[\\w-]{0,30}(?:authorization|api[_-]?key|token|secret|cookie|signature|credential)[\\w-]{0,30}\\2\\s{0,5},\\s{0,5})(["'\`])((?:\\\\[^\\n]|(?!\\3)[^\\\\\\n]){1,4096})\\3`,
+  'gi'
+)
+/** `.auth().basic('user', 'pass')`, `.auth().preemptive().basic('user', 'pass')`, `.auth().digest('user', 'pass')` */
+const AUTH_BASIC_CALL = /(\.auth\s{0,5}\(\s{0,5}\)\s{0,5}\.(?:preemptive\s{0,5}\(\s{0,5}\)\s{0,5}\.)?(?:basic|digest)\s{0,5}\(\s{0,5}(["'`])(?:\\[^\n]|(?!\2)[^\\\n]){0,200}\2\s{0,5},\s{0,5})(["'`])((?:\\[^\n]|(?!\3)[^\\\n]){1,4096})\3/gi
+/** `.auth().oauth2('token')` */
+const AUTH_OAUTH_CALL = /(\.auth\s{0,5}\(\s{0,5}\)\s{0,5}\.oauth2\s{0,5}\(\s{0,5})(["'`])((?:\\[^\n]|(?!\2)[^\\\n]){1,4096})\2/gi
+/** `.auth('user', 'pass')` (supertest / Playwright style) */
+const SUPERTEST_AUTH_CALL = /(\.auth\s{0,5}\(\s{0,5}(["'`])(?:\\[^\n]|(?!\2)[^\\\n]){0,200}\2\s{0,5},\s{0,5})(["'`])((?:\\[^\n]|(?!\3)[^\\\n]){1,4096})\3/gi
+/** URL query parameters: `?api_key=...`, `&access_token=...`, `&token=...`, `&secret=...`, `&sig=...`, `&signature=...`, `&password=...` */
+const QUERY_SECRET = /([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|sig|signature|password|passwd|pwd)=)([^&#\s'"`)}>\]]{1,4096})/gi
 /** `password = '…'`, `"apiKey": "…"`, `const accessToken: string = "…"`, `'x-api-key': '…'` */
 const QUOTED_ASSIGNMENT = new RegExp(
   // a "value" starting with punctuation is the closing quote of `'password=' + x`, not an opening one
-  `(${SECRET_KEY}[\\w-]{0,40}["']?(?:\\s{0,5}:\\s{0,5}string(?:\\s{0,5}\\|\\s{0,5}\\w{1,20}){0,3})?\\s{0,5}[:=]\\s{0,5})(["'\`])(?![\\s,)}\\]+;])((?:\\\\[^\\n]|(?!\\2)[^\\\\\\n]){4,500})\\2`,
+  `(${SECRET_KEY}[\\w-]{0,40}["']?(?:\\s{0,5}:\\s{0,5}string(?:\\s{0,5}\\|\\s{0,5}\\w{1,20}){0,3})?\\s{0,5}[:=]\\s{0,5})(["'\`])(?![\\s,)}\\]+;])((?:\\\\[^\\n]|(?!\\2)[^\\\\\\n]){4,4096})\\2`,
   'gi'
 )
 /** `.env` and `.properties` lines: `API_KEY=…`, `spring.datasource.password=…`. Repetitions are bounded: this runs on large client input. */
-const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key))[ \t]*[=:][ \t]*)(?![ \t'"`<{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
+const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY|AUTHORIZATION|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|ACCESS_?KEY|COOKIE)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie))[ \t]*[=:][ \t]*)(?![ \t'"`<{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
+/** Unquoted YAML/config pairs such as `password: MyRealProdPassword123` or `api_key: s3cr3tValu3`. */
+const YAML_ASSIGNMENT = new RegExp(
+  `^([ \\t]*(?:-[ \\t]+)?[\\w.-]{0,40}${SECRET_KEY}[\\w.-]{0,20}[ \\t]*:[ \\t]*)(?![ \\t'"\`<{[|>*&]|\\$\\{|#\\(|#(?:\\s|$))([^\\s;,()]{6,})([ \\t]+#[^\\r\\n]*|[ \\t]*)$`,
+  'gim'
+)
+/** Tight `key=value` pairs inside logs or failure messages (e.g. `password=MySecret123`). */
+const TIGHT_SECRET_EQ = new RegExp(
+  `((?<![A-Za-z0-9])${SECRET_KEY}=)(?![\\s'"\`<{[]|\\$\\{|#\\()([^\\s&,;()'"\`]{6,})`,
+  'gi'
+)
 
-/** Values that point at a secret kept elsewhere, or are plainly not one. */
-const NOT_A_SECRET = /^(?:\$\{|#\(|<|\{\{|process\.env|\/|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i
+/** Values that point at a secret kept elsewhere, or are plainly not one. Leading `/` only exempts path-like strings. */
+const NOT_A_SECRET = /^(?:\$\{|#\(|<|\{\{|process\.env|\/[\w./-]+$|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i
+const YAML_NON_SECRET = /^(?:string|number|boolean|unknown|object|symbol|bigint|undefined|never|void|null|true|false|required|optional|readonly|default|nullable|auto|none|empty|changeme|placeholder|example|dummy|sample|mock|todo|tbd|env\.[A-Za-z0-9_]+|this\.[A-Za-z0-9_.-]+|(?:req|res|ctx|cfg|config|opts|options|props|args|params|input|data|body|user|payload|response|request|settings|secret|secrets)\.[A-Za-z0-9_.-]+)$/i
+
+function isNonSecretValue(value: string): boolean {
+  if (NOT_A_SECRET.test(value)) return true
+  const scheme = /^(?:Bearer|Basic|ApiKey|Token)[ \t]+([^\r\n]+)$/i.exec(value)
+  return Boolean(scheme && NOT_A_SECRET.test(scheme[1]))
+}
 
 /** Replacement that keeps the line count, so line numbers still point at the right place. */
 const hidden = (match: string) => REDACTED + '\n'.repeat(match.split('\n').length - 1)
 
 export function redactSecrets(text: string): string {
   let out = text.replace(PEM_BLOCK, hidden).replace(PEM_OPEN, hidden)
-  for (const { re } of PROVIDER_SECRET_PATTERNS) out = out.replace(new RegExp(re.source, 'g'), REDACTED)
+  for (const re of PROVIDER_SECRET_GLOBAL_PATTERNS) out = out.replace(re, REDACTED)
   return out
     .replace(URL_CREDENTIALS, (_m, scheme: string) => `${scheme}${REDACTED}@`)
     .replace(AUTH_SCHEME, (m, scheme: string, gap: string, value: string) => (looksRandom(value) ? `${scheme}${gap}${REDACTED}` : m))
-    .replace(QUOTED_ASSIGNMENT, (m, head: string, quote: string, value: string) => (NOT_A_SECRET.test(value) ? m : `${head}${quote}${REDACTED}${quote}`))
+    .replace(HEADER_CALL_SECRET, (m, head: string, _q1: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
+    .replace(AUTH_BASIC_CALL, (m, head: string, _q1: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
+    .replace(AUTH_OAUTH_CALL, (m, head: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
+    .replace(SUPERTEST_AUTH_CALL, (m, head: string, _q1: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
+    .replace(QUERY_SECRET, (m, head: string, value: string) => (NOT_A_SECRET.test(value) ? m : `${head}${REDACTED}`))
+    .replace(QUOTED_ASSIGNMENT, (m, head: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
     .replace(ENV_ASSIGNMENT, (m, head: string, value: string) => (NOT_A_SECRET.test(value) ? m : `${head}${REDACTED}`))
+    .replace(YAML_ASSIGNMENT, (m, head: string, value: string, tail: string) => (isNonSecretValue(value) || YAML_NON_SECRET.test(value) ? m : `${head}${REDACTED}${tail}`))
+    .replace(TIGHT_SECRET_EQ, (m, head: string, value: string) => (isNonSecretValue(value) || YAML_NON_SECRET.test(value) ? m : `${head}${REDACTED}`))
 }

@@ -20,7 +20,7 @@ export function playwrightHardcodedTimeout(node: TSESTree.Node): Issue[] {
 
   const value = numericValue(node.arguments[0])
   if (value === null) return []
-  if (value < LONG_TIMEOUT_MS) return []
+  if (value <= LONG_TIMEOUT_MS) return []
 
   return [{
     rule: 'playwright-hardcoded-timeout',

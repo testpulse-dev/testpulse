@@ -56,23 +56,23 @@ const LAYER_PATTERNS: LayerPattern[] = [
     contentPatterns: [
       /@(Get|Post|Put|Delete|Patch|Request)Mapping/,
       /@(Get|Post|Put|Delete|Patch|Head|Options)\b/,
-      /app\.(get|post|put|delete|patch|use)\s*\(/,
-      /router\.(get|post|put|delete|patch)\s*\(/,
+      /app\.(get|post|put|delete|patch|use)\s{0,20}\(/,
+      /router\.(get|post|put|delete|patch)\s{0,20}\(/,
       /\[Http(Get|Post|Put|Delete|Patch)\]/,
-      /@app\.(get|post|put|delete|patch|route)\s*\(/,
-      /func\s+\w+.*http\.(ResponseWriter|Request)/
+      /@app\.(get|post|put|delete|patch|route)\s{0,20}\(/,
+      /func[ \t]+\w{1,80}[^\r\n]{0,200}http\.(?:ResponseWriter|Request)/
     ]
   },
   {
     layer: 'service',
     filePatterns: [
       /service/i, /usecase/i, /use-case/i, /manager/i, /facade/i,
-      /interactor/i, /business/i, /domain.*service/i,
+      /interactor/i, /business/i, /domain[^/\r\n]{0,80}service/i,
       /\.service\./i
     ],
     contentPatterns: [
       /@Service\b/, /@Injectable\b/, /@Component\b/,
-      /class\s+\w+Service\b/, /class\s+\w+UseCase\b/
+      /class[ \t]{1,20}\w{1,120}Service\b/, /class[ \t]{1,20}\w{1,120}UseCase\b/
     ]
   },
   {
@@ -85,7 +85,7 @@ const LAYER_PATTERNS: LayerPattern[] = [
     contentPatterns: [
       /@Entity\b/, /@Table\b/, /@Column\b/,
       /mongoose\.Schema/, /sequelize\.define/,
-      /class\s+\w+Entity\b/, /class\s+\w+DTO\b/,
+      /class[ \t]{1,20}\w{1,120}Entity\b/, /class[ \t]{1,20}\w{1,120}DTO\b/,
       /@Min\b/, /@Max\b/, /@NotNull\b/, /@NotBlank\b/, /@Size\b/
     ]
   },
@@ -99,7 +99,7 @@ const LAYER_PATTERNS: LayerPattern[] = [
     contentPatterns: [
       /@PreAuthorize\b/, /@Secured\b/, /@RolesAllowed\b/,
       /CanActivate/, /NestMiddleware/,
-      /passport\.\w+/, /jwt\.verify/
+      /passport\.\w{1,60}/, /jwt\.verify/
     ]
   },
   {
@@ -136,9 +136,14 @@ function classifyLayer(filePath: string, content: string): CodebaseFile['layer']
   return 'other'
 }
 
-async function* walkCodebase(dir: string): AsyncGenerator<string> {
+const DEFAULT_MAX_FILES = 400
+const DEFAULT_MAX_SCANNED_FILES = 2000
+const DEFAULT_MAX_TOTAL_BYTES = 15 * 1024 * 1024
+
+async function* walkCodebase(dir: string): AsyncGenerator<{ filePath: string; size: number }> {
   let entries: string[]
   try { entries = await readdir(dir) } catch { return }
+  entries.sort()
   for (const entry of entries) {
     if (SKIP_DIRS.has(entry)) continue
     if (entry.startsWith('.')) continue
@@ -153,14 +158,26 @@ async function* walkCodebase(dir: string): AsyncGenerator<string> {
       const ext = path.extname(entry).toLowerCase()
       if (SKIP_EXTENSIONS.has(ext)) continue
       if (!CODE_EXTENSIONS.has(ext)) continue
-      yield full
+      yield { filePath: full, size: s.size }
     }
   }
 }
 
-export async function scanCodebase(rootDir: string): Promise<CodebaseFile[]> {
+export async function scanCodebase(
+  rootDir: string,
+  opts?: { maxFiles?: number; maxScannedFiles?: number; maxTotalBytes?: number }
+): Promise<CodebaseFile[]> {
+  const maxFiles = opts?.maxFiles ?? DEFAULT_MAX_FILES
+  const maxScannedFiles = opts?.maxScannedFiles ?? Math.max(DEFAULT_MAX_SCANNED_FILES, maxFiles)
+  const maxTotalBytes = opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
   const results: CodebaseFile[] = []
-  for await (const filePath of walkCodebase(rootDir)) {
+  let scannedBytes = 0
+  let scannedFiles = 0
+  for await (const { filePath, size } of walkCodebase(rootDir)) {
+    if (results.length >= maxFiles || scannedFiles >= maxScannedFiles || scannedBytes >= maxTotalBytes) break
+    scannedFiles++
+    if (scannedBytes + size > maxTotalBytes) continue
+    scannedBytes += size
     const content = await readFile(filePath, 'utf-8')
     const lineCount = content.split('\n').length
     if (lineCount > 2000) continue

@@ -77,10 +77,15 @@ test('BranchCompare computeHealthDelta returns null when either side is null', (
   assert.equal(computeHealthDelta(85, 70), -15)
 })
 
-test('formatMs handles negative deltas cleanly', () => {
+test('formatMs handles negative deltas and minute-boundary rounding cleanly', () => {
   assert.equal(formatMs(500), '500ms')
   assert.equal(formatMs(-500), '-500ms')
   assert.equal(formatMs(1500), '1.5s')
   assert.equal(formatMs(-1500), '-1.5s')
+  assert.equal(formatMs(59_949), '59.9s')
+  assert.equal(formatMs(59_950), '1m0s')
+  assert.equal(formatMs(-59_950), '-1m0s')
   assert.equal(formatMs(-90_000), '-1m30s')
+  assert.equal(formatMs(119_600), '2m0s')
+  assert.equal(formatMs(-119_600), '-2m0s')
 })

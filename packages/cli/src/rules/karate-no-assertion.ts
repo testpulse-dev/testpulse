@@ -9,7 +9,17 @@ const UNRESOLVED_CALL = /(?:^|\s|=)(?:call|callonce)\s+(?!read\b)[A-Za-z_$][\w.$
 const MOCK_SCENARIO_NAME = /^(?:pathMatches|methodIs|paramExists|paramValue|headerContains|bodyPath|typeContains)\s*\(/
 const MOCK_STEP = /^(?:def\s+)?(?:response(?:Status|Headers|Delay)?|afterScenario)\s*=|^configure\s+cors\b/
 const DRIVER_STEP = /^(?:click|input|submit|focus|mouse|keys|scroll|waitFor\w*|driver|screenshot)\b/
-const VALIDATING_CALL = /\bcall\b.*\b\w*(validate|assert|check|verify|ensure)\w*/i
+const CALL_KEYWORD_RE = /\bcall(?:once)?\b/i
+const VALIDATING_KEYWORD_RE = /validate|assert|check|verify|ensure/i
+
+/** Strictly linear O(n) check for a Karate `call` / `callonce` invoking a validating helper on the same line. */
+export function isKarateValidatingCall(stepText: string): boolean {
+  for (const line of stepText.split(/\r?\n/)) {
+    const m = CALL_KEYWORD_RE.exec(line)
+    if (m && VALIDATING_KEYWORD_RE.test(line.slice(m.index + m[0].length))) return true
+  }
+  return false
+}
 
 export function karateNoAssertion(
   scenario: KarateScenario,
@@ -30,7 +40,7 @@ export function karateNoAssertion(
     }
   }
 
-  if (scenario.steps.some(s => VALIDATING_CALL.test(s.text))) return []
+  if (scenario.steps.some(s => isKarateValidatingCall(s.text))) return []
 
   // Mock servers answer requests, they do not assert.
   if (MOCK_SCENARIO_NAME.test(scenario.name.trim()) || scenario.steps.some(s => MOCK_STEP.test(s.text.trim()))) return []

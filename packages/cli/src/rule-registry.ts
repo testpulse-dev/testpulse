@@ -15,11 +15,11 @@ export interface RuleMeta {
 export const RULE_REGISTRY: Record<string, RuleMeta> = {
   // ── Playwright: existing ────────────────────────────────────────────────
   'no-assertion': {
-    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cucumber', 'cypress', 'vitest', 'jest'],
+    id: 'no-assertion', category: 'ai-slop', frameworks: ['playwright', 'cypress', 'vitest', 'jest'],
     severity: 'critical', description: 'Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert)'
   },
   'no-hard-wait': {
-    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright', 'cypress'],
+    id: 'no-hard-wait', category: 'ai-slop', frameworks: ['playwright', 'cucumber', 'cypress'],
     severity: 'warning', description: 'page.waitForTimeout() — use auto-waiting locators'
   },
   'missing-await': {
@@ -27,7 +27,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'critical', description: 'Async Playwright method called without await'
   },
   'no-css-selector': {
-    id: 'no-css-selector', category: 'ai-slop', frameworks: ['playwright'],
+    id: 'no-css-selector', category: 'ai-slop', frameworks: ['playwright', 'cucumber'],
     severity: 'warning', description: 'CSS selector — prefer getByRole / getByTestId'
   },
   'no-generic-name': {
@@ -96,7 +96,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'critical', description: 'Scenario with no Then/match/status/assert'
   },
   'karate-empty-scenario': {
-    id: 'karate-empty-scenario', category: 'ai-slop', frameworks: ['karate'],
+    id: 'karate-empty-scenario', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
     severity: 'critical', description: 'Scenario with zero steps'
   },
   'karate-explicit-sleep': {
@@ -112,7 +112,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Literal UUID in step — generate per-run with karate.uuid()'
   },
   'karate-hardcoded-localhost-url': {
-    id: 'karate-hardcoded-localhost-url', category: 'security-hygiene', frameworks: ['karate'],
+    id: 'karate-hardcoded-localhost-url', category: 'security-hygiene', frameworks: ['karate', 'cucumber'],
     severity: 'warning', description: 'http://localhost in step — move to karate-config.js'
   },
   'karate-generic-scenario-name': {
@@ -120,7 +120,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Generic scenario name (test, foo, under 5 chars)'
   },
   'karate-repeated-setup': {
-    id: 'karate-repeated-setup', category: 'ai-slop', frameworks: ['karate'],
+    id: 'karate-repeated-setup', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
     severity: 'warning', description: '3+ scenarios share identical first 3 steps — use Background'
   },
   'karate-unchecked-http-call': {
@@ -132,8 +132,9 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
     severity: 'warning', description: 'Byte-identical step sequences — copy-paste detected'
   },
   'karate-data-variation-duplicate': {
-    id: 'karate-data-variation-duplicate', category: 'ai-slop', frameworks: ['karate'],
-    severity: 'warning', description: 'Same structure, different literals — use Scenario Outline'
+    id: 'karate-data-variation-duplicate', category: 'ai-slop', frameworks: ['karate', 'cucumber'],
+    severity: 'info', description: 'Same structure, different literals — use Scenario Outline (off by default: explicit per-case scenarios are often intentional)',
+    defaultOff: true
   },
   'karate-duplicate-assertion': {
     id: 'karate-duplicate-assertion', category: 'ai-slop', frameworks: ['karate'],
@@ -154,7 +155,7 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
   'karate-excessive-retry-window': {
     id: 'karate-excessive-retry-window', category: 'ai-slop', frameworks: ['karate'],
-    severity: 'warning', description: 'Retry window > 30s — masks slow or unreliable infrastructure'
+    severity: 'warning', description: 'Retry window > 60s — masks slow or unreliable infrastructure'
   },
   'karate-retry-plus-sleep': {
     id: 'karate-retry-plus-sleep', category: 'ai-slop', frameworks: ['karate'],
@@ -185,37 +186,37 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
 
   // ── Security hygiene (all frameworks) ───────────────────────────────────
   'hardcoded-secret': {
-    id: 'hardcoded-secret', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'hardcoded-secret', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'critical', description: 'API key / token / password literal in test code'
   },
   'tls-verification-disabled': {
-    id: 'tls-verification-disabled', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'tls-verification-disabled', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'TLS certificate verification turned off'
   },
   'production-target': {
-    id: 'production-target', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'production-target', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'critical', description: 'Test references a production domain (configured in .testpulse/config.json)'
   },
   'real-looking-pii': {
-    id: 'real-looking-pii', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'real-looking-pii', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Valid card (Luhn) / IBAN / PESEL / non-reserved e-mail in test data'
   },
   'secret-in-test-output': {
-    id: 'secret-in-test-output', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'secret-in-test-output', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Token / credential printed to test output'
   },
   'insecure-http': {
-    id: 'insecure-http', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'insecure-http', category: 'security-hygiene', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'info', description: 'Plain http:// to a non-local host'
   },
 
   // ── AI-app (tests of LLM-backed apps) ───────────────────────────────────
   'nondeterministic-exact-match': {
-    id: 'nondeterministic-exact-match', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'nondeterministic-exact-match', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Exact string match on LLM output — flaky by nature'
   },
   'eval-without-baseline': {
-    id: 'eval-without-baseline', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber'],
+    id: 'eval-without-baseline', category: 'ai-app', frameworks: ['playwright', 'karate', 'cucumber', 'cypress', 'vitest', 'jest', 'selenium'],
     severity: 'warning', description: 'Eval score checked only for existence / > 0 — no baseline'
   },
 
@@ -234,23 +235,23 @@ export const RULE_REGISTRY: Record<string, RuleMeta> = {
   },
   // ── Selenium (Java: JUnit, TestNG, Cucumber steps, Page Objects) ────────────
   'selenium-no-assertion': {
-    id: 'selenium-no-assertion', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-no-assertion', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'JUnit/TestNG @Test or Cucumber @Then with no assertion and no fail-on-timeout wait (page-object-only calls are noted separately)'
   },
   'selenium-thread-sleep': {
-    id: 'selenium-thread-sleep', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-thread-sleep', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'Thread.sleep() in tests, steps or page objects instead of WebDriverWait'
   },
   'selenium-empty-catch': {
-    id: 'selenium-empty-catch', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-empty-catch', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'Empty catch block swallows a failure'
   },
   'selenium-tautological-assertion': {
-    id: 'selenium-tautological-assertion', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-tautological-assertion', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'critical', description: 'assertTrue(true), assertFalse(false), assertEquals(x, x): can never fail'
   },
   'selenium-implicit-plus-explicit-wait': {
-    id: 'selenium-implicit-plus-explicit-wait', category: 'ai-slop', frameworks: ['selenium'],
+    id: 'selenium-implicit-plus-explicit-wait', category: 'ai-slop', frameworks: ['selenium', 'cucumber'],
     severity: 'warning', description: 'implicitlyWait mixed with WebDriverWait in one file: timeouts add up unpredictably'
   },
 }

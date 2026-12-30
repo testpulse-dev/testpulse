@@ -36,7 +36,7 @@ export function parsePlaywrightDetailed(
   filePath: string,
   tsIndex?: TsProjectIndex
 ): PlaywrightParseOutput {
-  const ast = parse(source, {
+  const ast = tsIndex?.getParsed?.(filePath) ?? parse(source, {
     loc: true,
     range: true,
     jsx: isJsxFile(filePath),

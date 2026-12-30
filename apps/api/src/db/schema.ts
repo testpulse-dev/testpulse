@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { pgTable, uuid, text, integer, timestamp, jsonb, index, uniqueIndex, unique, check } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, text, integer, bigint, boolean, timestamp, jsonb, index, uniqueIndex, unique, check } from 'drizzle-orm/pg-core'
 
 export const projects = pgTable('projects', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -29,7 +29,8 @@ export const runs = pgTable('runs', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => [
   index('runs_project_created_idx').on(t.projectId, t.createdAt.desc()),
-  index('runs_project_branch_created_idx').on(t.projectId, t.branch, t.createdAt.desc())
+  index('runs_project_branch_created_idx').on(t.projectId, t.branch, t.createdAt.desc()),
+  index('runs_created_at_idx').on(t.createdAt.desc())
 ])
 
 export const issues = pgTable('issues', {
@@ -44,7 +45,8 @@ export const issues = pgTable('issues', {
   scenarioName: text('scenario_name'),
   raw: jsonb('raw')
 }, (t) => [
-  index('issues_run_id_idx').on(t.runId)
+  index('issues_run_id_idx').on(t.runId),
+  index('issues_run_rule_scenario_idx').on(t.runId, t.rule, t.scenarioName)
 ])
 
 export const runEndpoints = pgTable('run_endpoints', {
@@ -84,7 +86,6 @@ export const coverageTargets = pgTable('coverage_targets', {
   source: text('source').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => [
-  index('coverage_targets_project_id_idx').on(t.projectId),
   unique('coverage_targets_project_verb_path_uq').on(t.projectId, t.verb, t.path)
 ])
 
@@ -100,7 +101,9 @@ export const gapSuggestions = pgTable('gap_suggestions', {
   model: text('model'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => [
-  index('gap_suggestions_project_target_idx').on(t.projectId, t.targetId)
+  index('gap_suggestions_project_target_idx').on(t.projectId, t.targetId),
+  index('gap_suggestions_target_id_idx').on(t.targetId),
+  index('gap_suggestions_project_created_idx').on(t.projectId, t.createdAt.desc())
 ])
 
 export const projectDocs = pgTable('project_docs', {
@@ -120,7 +123,8 @@ export const adminSettings = pgTable('admin_settings', {
   id: uuid('id').primaryKey().defaultRandom(),
   singleton: integer('singleton').notNull().default(1).unique(),
   mfaSecret: text('mfa_secret'),
-  mfaEnabled: text('mfa_enabled').default('false'),
+  mfaEnabled: boolean('mfa_enabled').notNull().default(false),
+  lastTotpStep: bigint('last_totp_step', { mode: 'number' }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => [
   check('admin_settings_singleton_chk', sql`${t.singleton} = 1`)
@@ -134,7 +138,8 @@ export const apiTokens = pgTable('api_tokens', {
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 }, (t) => [
-  uniqueIndex('api_tokens_token_hash_uidx').on(t.tokenHash)
+  uniqueIndex('api_tokens_token_hash_uidx').on(t.tokenHash),
+  index('api_tokens_project_id_idx').on(t.projectId)
 ])
 
 export const ignores = pgTable('ignores', {

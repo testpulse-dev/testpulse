@@ -1,10 +1,10 @@
-import { randomBytes, scryptSync, timingSafeEqual } from 'crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto'
 
-/** Constant-time string comparison that does not leak length (both sides are derived via scrypt with a per-call salt). */
+/** Constant-time, length-independent string comparison using an ephemeral per-call HMAC-SHA256 key (non-blocking). */
 export function safeEqual(a: string, b: string): boolean {
-  const salt = randomBytes(16)
-  const ha = scryptSync(a, salt, 32)
-  const hb = scryptSync(b, salt, 32)
+  const key = randomBytes(32)
+  const ha = createHmac('sha256', key).update(a, 'utf8').digest()
+  const hb = createHmac('sha256', key).update(b, 'utf8').digest()
   return timingSafeEqual(ha, hb)
 }
 

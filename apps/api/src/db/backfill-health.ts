@@ -1,7 +1,7 @@
 import { eq, desc } from 'drizzle-orm'
 import { db, pool } from './index.js'
 import { runs, projects } from './schema.js'
-import { computeHealthForRun } from '../routes/runs.js'
+import { computeHealthForRun } from '../services/health.js'
 
 async function run() {
   const allRuns = await db

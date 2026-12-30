@@ -20,7 +20,7 @@ export function karateExcessiveRetryWindow(scenario: KarateScenario): Issue[] {
     const interval = Number(intervalM[1])
     if (!Number.isFinite(count) || !Number.isFinite(interval)) continue
     const windowMs = count * interval
-    if (windowMs < THRESHOLD_MS) continue
+    if (windowMs <= THRESHOLD_MS) continue
     issues.push({
       rule: 'karate-excessive-retry-window',
       severity: 'warning',

@@ -1,5 +1,6 @@
 import type { EndpointCoverage } from '../types.js'
 import type { OpenApiTarget } from '../openapi.js'
+import { redactSecrets } from '../utils/redact.js'
 import type { TestKind } from './classify.js'
 
 export type GapSeverity = 'critical' | 'warning' | 'info'
@@ -36,8 +37,15 @@ export interface SecurityCoverageReport {
   coveragePct: number
 }
 
-const WRITE_VERBS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const WRITE_VERBS = new Set(['POST', 'PUT', 'PATCH'])
+const MUTATING_VERBS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const SEVERITY_RANK: Record<GapSeverity, number> = { critical: 0, warning: 1, info: 2 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/i
+const PREFIXED_DIGIT_ID_RE = /^[a-z]{2,8}_\d{3,}$/
+const PREFIXED_MIXED_ID_RE = /^[a-z]{2,6}_(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{10,}$/
 
 /** Normalise a path from a test so it can be compared against a spec path. */
 export function normaliseTestPath(p: string): string {
@@ -47,7 +55,7 @@ export function normaliseTestPath(p: string): string {
     .map(seg => {
       if (!seg) return seg
       if (/^\{.*\}$/.test(seg) || seg.startsWith(':') || /^#\(.*\)$/.test(seg)) return ':id'
-      if (/^\d+$/.test(seg) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return ':id'
+      if (/^\d+$/.test(seg) || UUID_RE.test(seg) || OBJECT_ID_RE.test(seg) || ULID_RE.test(seg) || PREFIXED_DIGIT_ID_RE.test(seg) || PREFIXED_MIXED_ID_RE.test(seg)) return ':id'
       return seg
     })
     .join('/')
@@ -57,12 +65,19 @@ export function normaliseTestPath(p: string): string {
 
 const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-/** A test path matches a spec path exactly, or after a known base prefix (server base path, /api, /v1, /api/v1). */
-function matches(testPath: string, specPath: string, basePath = ''): boolean {
-  const cleanSpec = specPath.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
-  if (testPath === cleanSpec) return true
-  const prefixes = [basePath ? esc(basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
-  return prefixes.some(pre => new RegExp(`^${pre}${esc(cleanSpec)}$`).test(testPath))
+interface CompiledTarget {
+  target: OpenApiTarget
+  cleanSpec: string
+  prefixRe: RegExp
+}
+
+function compileTarget(target: OpenApiTarget): CompiledTarget {
+  const cleanSpec = target.path.replace(/\/+/g, '/').replace(/(.)\/$/, '$1')
+  const prefixes = [target.basePath ? esc(target.basePath) : '', '/api', '/api/v\\d+', '/v\\d+'].filter(Boolean)
+  const prefixRe = cleanSpec === '/'
+    ? new RegExp(`^(?:${prefixes.join('|')})/?$`)
+    : new RegExp(`^(?:${prefixes.join('|')})${esc(cleanSpec)}$`)
+  return { target, cleanSpec, prefixRe }
 }
 
 export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: EndpointCoverage[]): SecurityCoverageReport {
@@ -73,16 +88,28 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
   let applicableChecks = 0
   let satisfiedChecks = 0
 
+  const targetsByVerb = new Map<string, CompiledTarget[]>()
+  for (const t of targets) {
+    const compiled = compileTarget(t)
+    const bucket = targetsByVerb.get(t.verb)
+    if (bucket) bucket.push(compiled)
+    else targetsByVerb.set(t.verb, [compiled])
+  }
+
   // Each call is credited to exactly one operation: the most specific (longest) spec path it matches.
   const assigned = new Map<OpenApiTarget, typeof normalisedCalls>()
   for (const c of normalisedCalls) {
+    const candidates = targetsByVerb.get(c.verb.toUpperCase())
+    if (!candidates) continue
     let best: OpenApiTarget | null = null
-    for (const t of targets) {
-      if (t.verb !== c.verb.toUpperCase() || !matches(c.norm, t.path, t.basePath)) continue
-      if (!best || t.path.length > best.path.length) best = t
+    for (const cand of candidates) {
+      if (c.norm !== cand.cleanSpec && !cand.prefixRe.test(c.norm)) continue
+      if (!best || cand.target.path.length > best.path.length) best = cand.target
     }
     if (best) {
-      assigned.set(best, [...(assigned.get(best) ?? []), c])
+      const list = assigned.get(best)
+      if (list) list.push(c)
+      else assigned.set(best, [c])
       matchedCalls.add(c)
     }
   }
@@ -96,6 +123,7 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
 
     const secured = Boolean(t.secured)
     const isWrite = WRITE_VERBS.has(t.verb)
+    const isMutating = MUTATING_VERBS.has(t.verb)
     const applicable = {
       unauth: secured,
       forbidden: secured && (t.responseCodes ?? []).includes('403'),
@@ -106,17 +134,18 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
         : (t.constrainedInputs ?? []).some(i => i.startsWith('query:')),
     }
 
-    const label = `${t.verb} ${t.path}`
+    const safePath = redactSecrets(t.path)
+    const label = `${t.verb} ${safePath}`
     const check = (kind: keyof typeof applicable, gap: Omit<SecurityGap, 'verb' | 'path' | 'line' | 'rawPath'>) => {
       if (!applicable[kind]) return
       applicableChecks++
       if (covered[kind]) satisfiedChecks++
-      else gaps.push({ ...gap, verb: t.verb, path: t.path, ...(t.line ? { line: t.line } : {}), ...(t.rawPath ? { rawPath: t.rawPath } : {}) })
+      else gaps.push({ ...gap, verb: t.verb, path: safePath, ...(t.line ? { line: t.line } : {}), ...(t.rawPath ? { rawPath: redactSecrets(t.rawPath) } : {}) })
     }
 
     check('unauth', {
       check: 'missing-unauthenticated-test',
-      severity: isWrite ? 'critical' : 'warning',
+      severity: isMutating ? 'critical' : 'warning',
       detail: `${label} requires auth but no test calls it without a valid token and asserts 401`
     })
     check('forbidden', {
@@ -126,7 +155,7 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     })
     check('cross-user', {
       check: 'missing-object-level-authz-test',
-      severity: isWrite ? 'critical' : 'warning',
+      severity: isMutating ? 'critical' : 'warning',
       detail: `${label} takes an object ID but no test accesses another user's resource and asserts 403/404 (BOLA/IDOR)`
     })
     check('invalid-input', {
@@ -137,11 +166,11 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
 
     rows.push({
       verb: t.verb,
-      path: t.path,
+      path: safePath,
       secured,
       covered,
       applicable,
-      testedAt: calls.map(c => ({ file: c.file, line: c.line, scenarioName: c.scenarioName }))
+      testedAt: calls.map(c => ({ file: c.file, line: c.line, scenarioName: redactSecrets(c.scenarioName) }))
     })
   }
 
@@ -151,12 +180,13 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     const key = `${c.verb} ${c.norm}`
     if (seenUndocumented.has(key)) continue
     seenUndocumented.add(key)
+    const safeNorm = redactSecrets(c.norm)
     gaps.push({
       check: 'undocumented-endpoint-tested',
       severity: 'info',
       verb: c.verb,
-      path: c.norm,
-      detail: `${key} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`,
+      path: safeNorm,
+      detail: `${c.verb} ${safeNorm} is exercised by tests but absent from the OpenAPI spec — stale spec or hidden API`,
       ...(c.file ? { testFile: c.file } : {}),
       ...(c.line ? { testLine: c.line } : {})
     })

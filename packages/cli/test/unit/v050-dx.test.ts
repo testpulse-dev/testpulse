@@ -151,7 +151,7 @@ test('baseline workflow: snapshot, non-blocking legacy debt, blocking new critic
     assert.match(withNew.out, /brand new empty test/)
     assert.match(withNew.out, /Critical issues \(new\): 1/)
 
-    // Fix the legacy test -> normal run reports 1 fixed baseline issue, and --prune removes it without adding the new one
+    // Fix the legacy test -> full project-root run reports 1 fixed baseline issue, and --prune removes it without adding the new one
     await writeFile(specFile, [
       "import { test, expect } from '@playwright/test'",
       "test('legacy empty test', async ({ page }) => {",
@@ -159,7 +159,7 @@ test('baseline workflow: snapshot, non-blocking legacy debt, blocking new critic
       "  await expect(page.getByText('Home')).toBeVisible()",
       '})'
     ].join('\n'))
-    const fixedRun = run(['e2e', '--no-exit'], dir)
+    const fixedRun = run(['.', '--no-exit'], dir)
     assert.match(fixedRun.out, /1 baseline issue\(s\) fixed/)
 
     const pruneRes = run(['baseline', 'e2e', '--prune'], dir)
@@ -182,11 +182,12 @@ test('testpulse init detects Playwright + OpenAPI, creates config & optional bas
     )
     await writeFile(path.join(dir, 'openapi.yaml'), 'openapi: 3.0.3\npaths: {}\n')
 
+    const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf-8')) as { version: string }
     const res = run(['init', '--baseline'], dir)
     assert.equal(res.code, 0, res.err)
     assert.match(res.out, /playwright/)
     assert.match(res.out, /openapi\.yaml/)
-    assert.match(res.out, /testpulse-dev\/testpulse@v0\.6\.0/)
+    assert.ok(res.out.includes(`testpulse-dev/testpulse@v${pkg.version}`), `expected @v${pkg.version} in:\n${res.out}`)
     assert.match(res.out, /path: tests/)
     assert.match(res.out, /openapi: openapi\.yaml/)
 

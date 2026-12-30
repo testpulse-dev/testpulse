@@ -39,18 +39,25 @@ export interface RunDetail {
   issues: RunIssue[]
 }
 
-export async function fetchRuns(project: string, limit = 50): Promise<Run[]> {
-  const res = await fetch(`/api/runs?project=${encodeURIComponent(project)}&limit=${limit}`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { runs: Run[] }
-  return data.runs
-}
-
 /** The server's explanation when it gives one, otherwise the status code. */
 export async function ensureOk(res: Response): Promise<void> {
   if (res.ok) return
   const body = await res.json().catch(() => null) as { error?: string } | null
-  throw new Error(body?.error ?? `API ${res.status}`)
+  throw new Error(body?.error || `API ${res.status}`)
+}
+
+export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init)
+  await ensureOk(res)
+  if (res.status === 204) return undefined as T
+  const text = await res.text()
+  if (!text) return undefined as T
+  return JSON.parse(text) as T
+}
+
+export async function fetchRuns(project: string, limit = 50, signal?: AbortSignal): Promise<Run[]> {
+  const data = await apiFetch<{ runs: Run[] }>(`/api/runs?project=${encodeURIComponent(project)}&limit=${limit}`, { signal })
+  return data.runs
 }
 
 export interface ProjectSummary {
@@ -63,37 +70,31 @@ export interface ProjectSummary {
   latestCritical: number | null
 }
 
-export async function fetchProjects(): Promise<ProjectSummary[]> {
-  const res = await fetch('/api/projects')
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { projects: ProjectSummary[] }
+export async function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+  const data = await apiFetch<{ projects: ProjectSummary[] }>('/api/projects', { signal })
   return data.projects
 }
 
-export async function fetchRunDetail(id: string): Promise<RunDetail> {
-  const res = await fetch(`/api/runs/${encodeURIComponent(id)}`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as RunDetail
+export async function fetchRunDetail(id: string, signal?: AbortSignal): Promise<RunDetail> {
+  return await apiFetch<RunDetail>(`/api/runs/${encodeURIComponent(id)}`, { signal })
 }
 
-export async function fetchIgnores(projectSlug: string): Promise<IgnoreEntry[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/ignores`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { ignores: IgnoreEntry[] }
+export async function fetchIgnores(projectSlug: string, signal?: AbortSignal): Promise<IgnoreEntry[]> {
+  const data = await apiFetch<{ ignores: IgnoreEntry[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/ignores`, { signal })
   return data.ignores
 }
 
 export async function addIgnore(
   projectSlug: string,
-  input: { fingerprint: string; rule?: string; file?: string; line?: number; reason?: string }
+  input: { fingerprint: string; rule?: string; file?: string; line?: number; reason?: string },
+  signal?: AbortSignal
 ): Promise<IgnoreEntry> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/ignores`, {
+  const data = await apiFetch<{ ignore: IgnoreEntry }>(`/api/projects/${encodeURIComponent(projectSlug)}/ignores`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input)
+    body: JSON.stringify(input),
+    signal
   })
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { ignore: IgnoreEntry }
   return data.ignore
 }
 
@@ -161,10 +162,8 @@ export interface GapAnalyzeResult {
   payloads?: Array<{ verb: string; path: string; message: string }>
 }
 
-export async function fetchGapSuggestions(projectSlug: string): Promise<GapSuggestion[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/gap-suggestions`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { suggestions: GapSuggestion[] }
+export async function fetchGapSuggestions(projectSlug: string, signal?: AbortSignal): Promise<GapSuggestion[]> {
+  const data = await apiFetch<{ suggestions: GapSuggestion[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/gap-suggestions`, { signal })
   return data.suggestions
 }
 
@@ -174,11 +173,12 @@ export interface GapAnalyzeOptions {
   blockedPaths?: string[]
 }
 
-export async function runGapAnalysis(projectSlug: string, opts: GapAnalyzeOptions = {}): Promise<GapAnalyzeResult> {
+export async function runGapAnalysis(projectSlug: string, opts: GapAnalyzeOptions = {}, signal?: AbortSignal): Promise<GapAnalyzeResult> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/gap-analyze`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(opts)
+    body: JSON.stringify(opts),
+    signal
   })
   const data = await res.json().catch(() => ({})) as Partial<GapAnalyzeResult>
   if (!res.ok) {
@@ -212,10 +212,8 @@ export interface ScenarioResultsResponse {
   counts: { pass: number; fail: number; skip: number; error: number }
 }
 
-export async function fetchRunScenarios(runId: string): Promise<ScenarioResultsResponse> {
-  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/scenarios`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as ScenarioResultsResponse
+export async function fetchRunScenarios(runId: string, signal?: AbortSignal): Promise<ScenarioResultsResponse> {
+  return await apiFetch<ScenarioResultsResponse>(`/api/runs/${encodeURIComponent(runId)}/scenarios`, { signal })
 }
 
 export interface FlakyScenario {
@@ -263,16 +261,12 @@ export interface TimingChangesReport {
   note?: string
 }
 
-export async function fetchTimingChanges(runId: string): Promise<TimingChangesReport> {
-  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/timing-changes`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as TimingChangesReport
+export async function fetchTimingChanges(runId: string, signal?: AbortSignal): Promise<TimingChangesReport> {
+  return await apiFetch<TimingChangesReport>(`/api/runs/${encodeURIComponent(runId)}/timing-changes`, { signal })
 }
 
-export async function fetchRegressions(runId: string): Promise<RegressionReport> {
-  const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/regressions`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as RegressionReport
+export async function fetchRegressions(runId: string, signal?: AbortSignal): Promise<RegressionReport> {
+  return await apiFetch<RegressionReport>(`/api/runs/${encodeURIComponent(runId)}/regressions`, { signal })
 }
 
 export interface SlowScenario {
@@ -286,28 +280,25 @@ export interface SlowScenario {
   p95Ms: number
 }
 
-export async function fetchSlowest(projectSlug: string): Promise<{ slowest: SlowScenario[]; totalTimeInSampleMs: number }> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/slowest`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as { slowest: SlowScenario[]; totalTimeInSampleMs: number }
+export async function fetchSlowest(projectSlug: string, signal?: AbortSignal): Promise<{ slowest: SlowScenario[]; totalTimeInSampleMs: number }> {
+  return await apiFetch<{ slowest: SlowScenario[]; totalTimeInSampleMs: number }>(`/api/projects/${encodeURIComponent(projectSlug)}/slowest`, { signal })
 }
 
 export async function updateProject(
   projectSlug: string,
-  input: { name?: string; slackWebhookUrl?: string | null }
+  input: { name?: string; slackWebhookUrl?: string | null },
+  signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}`, {
+  await apiFetch<void>(`/api/projects/${encodeURIComponent(projectSlug)}`, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input)
+    body: JSON.stringify(input),
+    signal
   })
-  await ensureOk(res)
 }
 
-export async function fetchFlaky(projectSlug: string): Promise<FlakyReport> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/flaky`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as FlakyReport
+export async function fetchFlaky(projectSlug: string, signal?: AbortSignal): Promise<FlakyReport> {
+  return await apiFetch<FlakyReport>(`/api/projects/${encodeURIComponent(projectSlug)}/flaky`, { signal })
 }
 
 export interface CoverageHistoryEntry {
@@ -340,10 +331,8 @@ export interface HealthTrendPoint {
   healthScore: number | null
 }
 
-export async function fetchHealthTrend(projectSlug: string): Promise<HealthTrendPoint[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/health-trend`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { trend: HealthTrendPoint[] }
+export async function fetchHealthTrend(projectSlug: string, signal?: AbortSignal): Promise<HealthTrendPoint[]> {
+  const data = await apiFetch<{ trend: HealthTrendPoint[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/health-trend`, { signal })
   return data.trend
 }
 
@@ -353,10 +342,8 @@ export interface BranchSummary {
   lastRunAt: string
 }
 
-export async function fetchBranches(projectSlug: string): Promise<BranchSummary[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/branches`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { branches: BranchSummary[] }
+export async function fetchBranches(projectSlug: string, signal?: AbortSignal): Promise<BranchSummary[]> {
+  const data = await apiFetch<{ branches: BranchSummary[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/branches`, { signal })
   return data.branches
 }
 
@@ -382,8 +369,11 @@ export interface BranchComparison {
   error?: string
 }
 
-export async function fetchBranchComparison(projectSlug: string, base: string, compare: string): Promise<BranchComparison> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/branch-comparison?base=${encodeURIComponent(base)}&compare=${encodeURIComponent(compare)}`)
+export async function fetchBranchComparison(projectSlug: string, base: string, compare: string, signal?: AbortSignal): Promise<BranchComparison> {
+  const res = await fetch(
+    `/api/projects/${encodeURIComponent(projectSlug)}/branch-comparison?base=${encodeURIComponent(base)}&compare=${encodeURIComponent(compare)}`,
+    { signal }
+  )
   const data = await res.json().catch(() => ({})) as Partial<BranchComparison>
   if (!res.ok && !data.error) throw new Error(`API ${res.status}`)
   return data as BranchComparison
@@ -397,21 +387,17 @@ export interface ProjectDoc {
   createdAt: string
 }
 
-export async function fetchProjectDocs(projectSlug: string): Promise<ProjectDoc[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/docs`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { docs: ProjectDoc[] }
+export async function fetchProjectDocs(projectSlug: string, signal?: AbortSignal): Promise<ProjectDoc[]> {
+  const data = await apiFetch<{ docs: ProjectDoc[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/docs`, { signal })
   return data.docs
 }
 
-export async function deleteProjectDoc(projectSlug: string, docId: string): Promise<void> {
-  await ensureOk(await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/docs/${encodeURIComponent(docId)}`, { method: 'DELETE' }))
+export async function deleteProjectDoc(projectSlug: string, docId: string, signal?: AbortSignal): Promise<void> {
+  await apiFetch<void>(`/api/projects/${encodeURIComponent(projectSlug)}/docs/${encodeURIComponent(docId)}`, { method: 'DELETE', signal })
 }
 
-export async function fetchHealth(projectSlug: string): Promise<HealthReport> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/health`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as HealthReport
+export async function fetchHealth(projectSlug: string, signal?: AbortSignal): Promise<HealthReport> {
+  return await apiFetch<HealthReport>(`/api/projects/${encodeURIComponent(projectSlug)}/health`, { signal })
 }
 
 export interface DigestReport {
@@ -426,46 +412,39 @@ export interface DigestReport {
   newSuggestionCount: number
 }
 
-export async function fetchDigest(projectSlug: string, days = 7): Promise<DigestReport> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/digest?days=${days}`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as DigestReport
+export async function fetchDigest(projectSlug: string, days = 7, signal?: AbortSignal): Promise<DigestReport> {
+  return await apiFetch<DigestReport>(`/api/projects/${encodeURIComponent(projectSlug)}/digest?days=${days}`, { signal })
 }
 
-export async function sendDigestToSlack(projectSlug: string, days = 7): Promise<{ delivered: boolean; preview?: string; error?: string }> {
+export async function sendDigestToSlack(projectSlug: string, days = 7, signal?: AbortSignal): Promise<{ delivered: boolean; preview?: string; error?: string }> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/digest/send`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ days })
+    body: JSON.stringify({ days }),
+    signal
   })
   const data = await res.json().catch(() => ({})) as { delivered?: boolean; preview?: string; error?: string }
   if (!res.ok && !data.error) throw new Error(`API ${res.status}`)
   return { delivered: data.delivered ?? false, preview: data.preview, error: data.error }
 }
 
-export async function fetchCoverageHistory(projectSlug: string): Promise<CoverageHistoryEntry[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/coverage-history`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { history: CoverageHistoryEntry[] }
+export async function fetchCoverageHistory(projectSlug: string, signal?: AbortSignal): Promise<CoverageHistoryEntry[]> {
+  const data = await apiFetch<{ history: CoverageHistoryEntry[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/coverage-history`, { signal })
   return data.history
 }
 
-export async function fetchCoverageTrend(projectSlug: string): Promise<CoverageTrendPoint[]> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/coverage-trend`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  const data = await res.json() as { trend: CoverageTrendPoint[] }
+export async function fetchCoverageTrend(projectSlug: string, signal?: AbortSignal): Promise<CoverageTrendPoint[]> {
+  const data = await apiFetch<{ trend: CoverageTrendPoint[] }>(`/api/projects/${encodeURIComponent(projectSlug)}/coverage-trend`, { signal })
   return data.trend
 }
 
-export async function fetchCoverage(projectSlug: string): Promise<CoverageReport> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/coverage`)
-  if (!res.ok) throw new Error(`API ${res.status}`)
-  return await res.json() as CoverageReport
+export async function fetchCoverage(projectSlug: string, signal?: AbortSignal): Promise<CoverageReport> {
+  return await apiFetch<CoverageReport>(`/api/projects/${encodeURIComponent(projectSlug)}/coverage`, { signal })
 }
 
-export async function removeIgnore(projectSlug: string, fingerprint: string): Promise<void> {
-  const res = await fetch(`/api/projects/${encodeURIComponent(projectSlug)}/ignores/${encodeURIComponent(fingerprint)}`, {
-    method: 'DELETE'
+export async function removeIgnore(projectSlug: string, fingerprint: string, signal?: AbortSignal): Promise<void> {
+  await apiFetch<void>(`/api/projects/${encodeURIComponent(projectSlug)}/ignores/${encodeURIComponent(fingerprint)}`, {
+    method: 'DELETE',
+    signal
   })
-  if (!res.ok && res.status !== 204) throw new Error(`API ${res.status}`)
 }

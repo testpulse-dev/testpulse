@@ -53,28 +53,44 @@ function scan(source: string, keepStrings: boolean): string {
   return out.join('')
 }
 
-// Every repetition below is bounded: this parser also runs on cloned third-party repositories, where a crafted file
-// must not be able to make a regex (or a rescan per method) take quadratic time.
-const ANNOTATION = /@[\w.]{1,200}(?:\s{0,200}\([^()]{0,1000}(?:\([^()]{0,300}\)[^()]{0,300}){0,5}\))?/y
-const SIGNATURE = /(?:(?:public|protected|private|static|final|synchronized)\s{1,200}){0,6}[\w<>\[\],.?]{1,200}\s{1,200}(\w{1,200})\s{0,200}\([^()]{0,2000}\)\s{0,200}(?:throws\s{1,200}[\w.,\s]{1,500})?\{/y
-const PLAIN_METHOD = /(?:(?:public|protected|private|static|final|synchronized)\s{1,200}){1,6}[\w<>\[\],.?]{1,200}\s{1,200}(\w{1,200})\s{0,200}\([^()]{0,2000}\)\s{0,200}(?:throws\s{1,200}[\w.,\s]{1,500})?\{|(?:^|[;{}][ \t\r\n]{0,200})[\w<>\[\],.?]{1,200}[ \t\r\n]{1,200}(\w{1,200})\s{0,200}\([^()]{0,2000}\)\s{0,200}(?:throws\s{1,200}[\w.,\s]{1,500})?\{/gm
+// Bounded scanner constants: this parser also runs on cloned third-party repositories, so crafted headers
+// must not trigger quadratic regex backtracking or scan the rest of the file.
+const MAX_HEADER_SPAN = 4000
+const MODIFIERS = new Set(['public', 'protected', 'private', 'static', 'final', 'synchronized', 'default', 'abstract', 'native', 'strictfp'])
 const NOT_A_METHOD = new Set(['if', 'for', 'while', 'switch', 'catch', 'synchronized', 'return', 'new', 'else', 'try', 'do'])
+const REJECT_RETURN_TYPE = new Set([...NOT_A_METHOD, 'throw', 'class', 'interface', 'enum', 'record', 'import', 'package', 'extends', 'implements', 'throws', 'case', 'super', 'this'])
 /** Far above anything hand-written; stops generated or hostile files from multiplying the work. */
 const MAX_METHODS = 3000
 const MAX_BODY_CHARS = 200_000
 
-/** Offset just after the opening brace -> offset of its closing brace, found in one pass. */
-function braceMap(masked: string): Map<number, number> {
-  const open: number[] = []
-  const close = new Map<number, number>()
-  for (let i = 0; i < masked.length; i++) {
-    if (masked[i] === '{') open.push(i + 1)
-    else if (masked[i] === '}') { const o = open.pop(); if (o !== undefined) close.set(o, i) }
-  }
-  return close
+interface DelimiterMaps {
+  braces: Map<number, number> // offset just after `{` -> offset of matching `}`
+  parens: Map<number, number> // offset of `(` -> offset just after matching `)`
+  angles: Map<number, number> // offset of `<` -> offset just after matching `>`
 }
 
-function lineIndex(text: string): (offset: number) => number {
+/** Single-pass delimiter matcher so unclosed `(`, `<`, or `{` never causes rescanning. */
+function delimiterMaps(masked: string): DelimiterMaps {
+  const braceStack: number[] = []
+  const parenStack: number[] = []
+  const angleStack: number[] = []
+  const braces = new Map<number, number>()
+  const parens = new Map<number, number>()
+  const angles = new Map<number, number>()
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i]
+    if (c === '{') { braceStack.push(i + 1); angleStack.length = 0 }
+    else if (c === '}') { const o = braceStack.pop(); if (o !== undefined) braces.set(o, i); angleStack.length = 0 }
+    else if (c === '(') parenStack.push(i)
+    else if (c === ')') { const o = parenStack.pop(); if (o !== undefined) parens.set(o, i + 1) }
+    else if (c === '<') angleStack.push(i)
+    else if (c === '>') { const o = angleStack.pop(); if (o !== undefined) angles.set(o, i + 1) }
+    else if (c === ';' || c === '=') angleStack.length = 0
+  }
+  return { braces, parens, angles }
+}
+
+export function lineIndex(text: string): (offset: number) => number {
   const starts = [0]
   for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1)
   return offset => {
@@ -89,41 +105,163 @@ function skipSpace(text: string, i: number): number {
   return i
 }
 
+function isIdentStart(c: string): boolean {
+  const code = c.charCodeAt(0)
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36
+}
+
+function isIdentPart(c: string): boolean {
+  const code = c.charCodeAt(0)
+  return isIdentStart(c) || (code >= 48 && code <= 57)
+}
+
+function readIdent(text: string, start: number): { word: string; end: number } | null {
+  if (start >= text.length || !isIdentStart(text[start])) return null
+  let i = start + 1
+  const limit = Math.min(text.length, start + 200)
+  while (i < limit && isIdentPart(text[i])) i++
+  return { word: text.slice(start, i), end: i }
+}
+
+function lookupSpan(map: Map<number, number>, start: number): number {
+  const end = map.get(start)
+  return end !== undefined && end - start <= MAX_HEADER_SPAN ? end : -1
+}
+
+function skipAnnotation(text: string, start: number, delims: DelimiterMaps): number {
+  if (text[start] !== '@') return -1
+  let i = start + 1
+  const limit = Math.min(text.length, start + 220)
+  while (i < limit && (isIdentPart(text[i]) || text[i] === '.')) i++
+  if (i === start + 1) return -1
+  const afterName = i
+  const next = skipSpace(text, i)
+  if (next < text.length && text[next] === '(') {
+    return lookupSpan(delims.parens, next)
+  }
+  return afterName
+}
+
+function readType(text: string, start: number, delims: DelimiterMaps): { head: string; end: number } | null {
+  const first = readIdent(text, start)
+  if (!first) return null
+  let i = first.end
+  for (;;) {
+    const dot = skipSpace(text, i)
+    if (text[dot] !== '.') break
+    const seg = readIdent(text, skipSpace(text, dot + 1))
+    if (!seg) return null
+    i = seg.end
+  }
+  let next = skipSpace(text, i)
+  if (text[next] === '<') {
+    const genEnd = lookupSpan(delims.angles, next)
+    if (genEnd === -1) return null
+    i = genEnd
+    next = skipSpace(text, i)
+  }
+  while (text[next] === '[') {
+    const rb = skipSpace(text, next + 1)
+    if (text[rb] !== ']') return null
+    i = rb + 1
+    next = skipSpace(text, i)
+  }
+  return { head: first.word, end: i }
+}
+
+function scanMethodSignature(
+  masked: string,
+  start: number,
+  delims: DelimiterMaps
+): { name: string; bodyStart: number } | null {
+  let i = skipSpace(masked, start)
+  while (i < masked.length) {
+    if (masked[i] === '@') {
+      const annEnd = skipAnnotation(masked, i, delims)
+      if (annEnd === -1) return null
+      i = skipSpace(masked, annEnd)
+      continue
+    }
+    const mod = readIdent(masked, i)
+    if (mod && MODIFIERS.has(mod.word)) {
+      i = skipSpace(masked, mod.end)
+      continue
+    }
+    break
+  }
+
+  // Optional method-level type parameters, e.g. `<T>` or `<K, V extends Comparable<V>>`
+  if (masked[i] === '<') {
+    const tpEnd = lookupSpan(delims.angles, i)
+    if (tpEnd === -1) return null
+    i = skipSpace(masked, tpEnd)
+  }
+
+  const retType = readType(masked, i, delims)
+  if (!retType || REJECT_RETURN_TYPE.has(retType.head)) return null
+  i = skipSpace(masked, retType.end)
+
+  const nameTok = readIdent(masked, i)
+  if (!nameTok || NOT_A_METHOD.has(nameTok.word)) return null
+  i = skipSpace(masked, nameTok.end)
+
+  if (masked[i] !== '(') return null
+  const paramsEnd = lookupSpan(delims.parens, i)
+  if (paramsEnd === -1) return null
+  i = skipSpace(masked, paramsEnd)
+
+  const maybeThrows = readIdent(masked, i)
+  if (maybeThrows?.word === 'throws') {
+    i = skipSpace(masked, maybeThrows.end)
+    for (;;) {
+      const ex = readType(masked, i, delims)
+      if (!ex) return null
+      i = skipSpace(masked, ex.end)
+      if (masked[i] !== ',') break
+      i = skipSpace(masked, i + 1)
+    }
+  }
+
+  if (masked[i] !== '{' || !delims.braces.has(i + 1)) return null
+  return { name: nameTok.word, bodyStart: i + 1 }
+}
+
 export function parseJava(source: string): JavaFile {
   const masked = scan(source, false)
   const noComments = scan(source, true)
-  const closing = braceMap(masked)
+  const delims = delimiterMaps(masked)
   const lineAt = lineIndex(masked)
   const bodyOf = (from: number): { body: string; rawBody: string } | null => {
-    const end = closing.get(from)
+    const end = delims.braces.get(from)
     if (end === undefined || end - from > MAX_BODY_CHARS) return null
     return { body: masked.slice(from, end), rawBody: noComments.slice(from, end) }
   }
 
-  // Annotated methods: walk each run of annotations once, then require a method signature right after it.
+  // Annotated methods: walk each run of annotations once, then scan a balanced method signature right after it.
   const methods: JavaMethod[] = []
   let at = masked.indexOf('@')
   while (at !== -1 && methods.length < MAX_METHODS) {
     let i = at
+    let lastAnnEnd = at
     for (;;) {
-      ANNOTATION.lastIndex = i
-      if (!ANNOTATION.test(masked)) break
-      i = skipSpace(masked, ANNOTATION.lastIndex)
+      const annEnd = skipAnnotation(masked, i, delims)
+      if (annEnd === -1) break
+      lastAnnEnd = annEnd
+      i = skipSpace(masked, annEnd)
     }
-    if (i === at) { at = masked.indexOf('@', at + 1); continue }
-    SIGNATURE.lastIndex = i
-    const sig = SIGNATURE.exec(masked)
+    if (lastAnnEnd === at) { at = masked.indexOf('@', at + 1); continue }
+    const sig = scanMethodSignature(masked, i, delims)
     if (sig) {
-      const bodies = bodyOf(SIGNATURE.lastIndex)
+      const bodies = bodyOf(sig.bodyStart)
       if (bodies !== null) {
-        const annotationText = masked.slice(at, i)
+        const annotationText = masked.slice(at, lastAnnEnd)
         methods.push({
-          name: sig[1],
+          name: sig.name,
           annotations: [...annotationText.matchAll(/@([\w.]{1,200})/g)].map(a => a[1].split('.').pop() as string),
           annotationText,
-          rawAnnotationText: noComments.slice(at, i),
+          rawAnnotationText: noComments.slice(at, lastAnnEnd),
           line: lineAt(at),
-          bodyLine: lineAt(SIGNATURE.lastIndex),
+          bodyLine: lineAt(sig.bodyStart),
           body: bodies.body,
           rawBody: bodies.rawBody
         })
@@ -134,13 +272,35 @@ export function parseJava(source: string): JavaFile {
 
   // Every method with a body, annotated or not (page object methods).
   const allMethods: JavaMethod[] = []
-  PLAIN_METHOD.lastIndex = 0
-  let pm: RegExpExecArray | null
-  while (allMethods.length < MAX_METHODS && (pm = PLAIN_METHOD.exec(masked)) !== null) {
-    const name = pm[1] ?? pm[2]
-    if (!name || NOT_A_METHOD.has(name)) { PLAIN_METHOD.lastIndex = pm.index + 1; continue }
-    const bodies = bodyOf(PLAIN_METHOD.lastIndex)
-    if (bodies !== null) allMethods.push({ name, annotations: [], annotationText: '', rawAnnotationText: '', line: lineAt(pm.index), bodyLine: lineAt(PLAIN_METHOD.lastIndex), body: bodies.body, rawBody: bodies.rawBody })
+  const seenBodyStarts = new Set<number>()
+  for (let pos = 0; pos <= masked.length && allMethods.length < MAX_METHODS; ) {
+    const sigStart = skipSpace(masked, pos)
+    if (sigStart < masked.length) {
+      const sig = scanMethodSignature(masked, sigStart, delims)
+      if (sig && !seenBodyStarts.has(sig.bodyStart)) {
+        const bodies = bodyOf(sig.bodyStart)
+        if (bodies !== null) {
+          seenBodyStarts.add(sig.bodyStart)
+          allMethods.push({
+            name: sig.name,
+            annotations: [],
+            annotationText: '',
+            rawAnnotationText: '',
+            line: lineAt(sigStart),
+            bodyLine: lineAt(sig.bodyStart),
+            body: bodies.body,
+            rawBody: bodies.rawBody
+          })
+        }
+      }
+    }
+    let next = -1
+    for (let k = pos; k < masked.length; k++) {
+      const ch = masked[k]
+      if (ch === ';' || ch === '{' || ch === '}') { next = k + 1; break }
+    }
+    if (next === -1) break
+    pos = next
   }
 
   const cls = /\b(?:class|enum)\s{1,200}(\w{1,200})/.exec(masked)

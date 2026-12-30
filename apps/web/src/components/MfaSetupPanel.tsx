@@ -1,7 +1,24 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+
+function baseHeaders(): Record<string, string> {
+  return { 'content-type': 'application/json' }
+}
+
+function formatSetupError(status: number, serverError?: string): string {
+  if (serverError) return serverError
+  if (status === 403) return 'Incorrect admin password (API 403)'
+  if (status === 409) return 'MFA is already enabled. Disable it before setting it up again (API 409)'
+  if (status === 429) return 'Too many failed attempts — try again later (API 429)'
+  if (status >= 500) return `Server error during MFA setup (API ${status})`
+  return `Setup failed (API ${status})`
+}
 
 export function MfaSetupPanel() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [statusLoading, setStatusLoading] = useState(true)
+  const [statusError, setStatusError] = useState<string | null>(null)
+  const [showSetupForm, setShowSetupForm] = useState(false)
+  const [setupPassword, setSetupPassword] = useState('')
   const [qrPng, setQrPng] = useState<string | null>(null)
   const [otpUri, setOtpUri] = useState<string | null>(null)
   const [verifyCode, setVerifyCode] = useState('')
@@ -9,40 +26,66 @@ export function MfaSetupPanel() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
-  function baseHeaders(): Record<string, string> {
-    return { 'content-type': 'application/json' }
-  }
-
-  async function loadStatus() {
+  const loadStatus = useCallback(async () => {
+    setStatusLoading(true)
+    setStatusError(null)
     try {
       const res = await fetch('/api/admin/mfa/status')
-      if (res.ok) {
-        const d = await res.json().catch(() => null) as { enabled?: boolean } | null
-        if (d && typeof d.enabled === 'boolean') setEnabled(d.enabled)
+      if (!res.ok) {
+        const b = await res.json().catch(() => ({})) as { error?: string }
+        setEnabled(null)
+        setStatusError(b.error ?? `Failed to load MFA status (API ${res.status})`)
+        return
+      }
+      const d = await res.json().catch(() => null) as { enabled?: boolean } | null
+      if (d && typeof d.enabled === 'boolean') {
+        setEnabled(d.enabled)
+      } else {
+        setEnabled(null)
+        setStatusError('Invalid MFA status response')
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load MFA status')
+      setEnabled(null)
+      setStatusError(e instanceof Error ? e.message : 'Failed to load MFA status')
+    } finally {
+      setStatusLoading(false)
     }
-  }
+  }, [])
 
-  useEffect(() => { void loadStatus() }, [])
+  useEffect(() => { void loadStatus() }, [loadStatus])
 
-  async function setup() {
+  async function setup(e: FormEvent) {
+    e.preventDefault()
+    if (!setupPassword) {
+      setError('Enter your current admin password to set up MFA')
+      return
+    }
     setBusy(true); setError(null); setMessage(null); setQrPng(null); setOtpUri(null)
     try {
-      const res = await fetch('/api/admin/mfa/setup', { method: 'POST', headers: baseHeaders() })
+      const res = await fetch('/api/admin/mfa/setup', {
+        method: 'POST',
+        headers: baseHeaders(),
+        body: JSON.stringify({ password: setupPassword })
+      })
       const b = await res.json().catch(() => ({})) as { qrPng?: string; otpUri?: string; error?: string }
       if (!res.ok) {
-        setError(b.error ?? `Setup failed (API ${res.status})`)
+        setError(formatSetupError(res.status, b.error))
+        if (res.status === 409) {
+          setSetupPassword('')
+          setShowSetupForm(false)
+          await loadStatus()
+        }
       } else if (b.qrPng && b.otpUri) {
+        setSetupPassword('')
+        setShowSetupForm(false)
         setQrPng(b.qrPng)
         setOtpUri(b.otpUri)
         setMessage('Scan the QR in Google Authenticator / Authy, then enter a 6-digit code below to activate.')
       } else {
         setError('Invalid MFA setup response')
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Setup failed')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Setup failed')
     } finally {
       setBusy(false)
     }
@@ -107,12 +150,54 @@ export function MfaSetupPanel() {
 
       <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 12 }}>
         <strong>Status:</strong>
-        {enabled === null ? <span className="muted">…</span>
+        {statusLoading ? <span className="muted">Loading…</span>
+          : enabled === null ? <span className="muted">Unavailable</span>
           : enabled ? <span className="score high">Enabled</span>
           : <span className="muted">Disabled</span>}
-        {!enabled && <button className="primary" onClick={setup} disabled={busy}>Set up MFA</button>}
-        {enabled && <button className="ghost" onClick={disable} disabled={busy} style={{ color: 'var(--bad)' }}>Disable MFA</button>}
+        {!statusLoading && enabled === null && (
+          <button className="ghost small" onClick={() => void loadStatus()} disabled={busy}>Retry</button>
+        )}
+        {!statusLoading && enabled === false && !showSetupForm && !qrPng && (
+          <button
+            className="primary"
+            onClick={() => { setShowSetupForm(true); setError(null); setMessage(null) }}
+            disabled={busy}
+          >
+            Set up MFA
+          </button>
+        )}
+        {!statusLoading && enabled === true && (
+          <button className="ghost" onClick={disable} disabled={busy} style={{ color: 'var(--bad)' }}>Disable MFA</button>
+        )}
       </div>
+
+      {statusError && <div className="error" style={{ marginBottom: 8 }}>{statusError}</div>}
+
+      {!statusLoading && enabled === false && showSetupForm && !qrPng && (
+        <form onSubmit={setup} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 }}>
+          <input
+            type="password"
+            className="project"
+            autoComplete="current-password"
+            placeholder="Current admin password"
+            value={setupPassword}
+            onChange={e => { setSetupPassword(e.target.value); setError(null) }}
+            disabled={busy}
+            autoFocus
+          />
+          <button type="submit" className="primary" disabled={busy || !setupPassword}>
+            {busy ? 'Starting…' : 'Continue'}
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            disabled={busy}
+            onClick={() => { setShowSetupForm(false); setSetupPassword(''); setError(null) }}
+          >
+            Cancel
+          </button>
+        </form>
+      )}
 
       {qrPng && (
         <div className="mfa-setup">

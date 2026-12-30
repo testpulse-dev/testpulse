@@ -1,0 +1,47 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "files": {
+    "includes": [
+      "packages/cli/src/**",
+      "apps/api/src/**",
+      "apps/web/src/**",
+      "action/**",
+      "scripts/**",
+      "site/**/*.js",
+      "!**/node_modules",
+      "!**/dist",
+      "!site/playground/engine.js",
+      "!packages/cli/test/corpus",
+      "!examples",
+      "!apps/api/drizzle"
+    ]
+  },
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "a11y": {
+        "noAutofocus": "off",
+        "noStaticElementInteractions": "off",
+        "useButtonType": "off",
+        "useKeyWithClickEvents": "off"
+      },
+      "correctness": {
+        "noInnerDeclarations": "off",
+        "useExhaustiveDependencies": "warn"
+      },
+      "suspicious": {
+        "noArrayIndexKey": "warn",
+        "noAssignInExpressions": "off",
+        "noControlCharactersInRegex": "off",
+        "noImplicitAnyLet": "warn"
+      }
+    }
+  }
+}

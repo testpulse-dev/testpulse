@@ -94,36 +94,64 @@ function clearElement(el) {
   }
 }
 
+const MAX_INPUT_BYTES = 200 * 1024;
+
+function showErrorState(message, statusLabel) {
+  detectedBadge.textContent = '—';
+  scoreEl.textContent = '—';
+  gradeEl.textContent = '—';
+  gradeEl.className = 'pg-grade';
+  testsEl.textContent = '0';
+  countCriticalEl.textContent = '0 critical';
+  countWarningEl.textContent = '0 warning';
+  countInfoEl.textContent = '0 info';
+  parseErrorEl.textContent = message;
+  parseErrorEl.classList.remove('hidden');
+  emptyEl.classList.add('hidden');
+  clearElement(findingsEl);
+  statusText.textContent = statusLabel;
+}
+
 function renderResult(result) {
   detectedBadge.textContent = result.framework;
-  scoreEl.textContent = String(result.score);
   testsEl.textContent = String(result.tests);
 
-  gradeEl.textContent = result.grade;
-  gradeEl.className = 'pg-grade pg-grade-' + result.grade.toLowerCase();
+  if (result.parseError) {
+    scoreEl.textContent = '—';
+    gradeEl.textContent = '—';
+    gradeEl.className = 'pg-grade';
+    parseErrorEl.textContent = 'Parse error: ' + result.parseError;
+    parseErrorEl.classList.remove('hidden');
+  } else {
+    scoreEl.textContent = String(result.score);
+    gradeEl.textContent = result.grade;
+    gradeEl.className = 'pg-grade pg-grade-' + result.grade.toLowerCase();
+    parseErrorEl.textContent = '';
+    parseErrorEl.classList.add('hidden');
+  }
 
   countCriticalEl.textContent = result.counts.critical + ' critical';
   countWarningEl.textContent = result.counts.warning + ' warning';
   countInfoEl.textContent = result.counts.info + ' info';
 
-  if (result.parseError) {
-    parseErrorEl.textContent = 'Parse error: ' + result.parseError;
-    parseErrorEl.classList.remove('hidden');
-  } else {
-    parseErrorEl.textContent = '';
-    parseErrorEl.classList.add('hidden');
-  }
-
   clearElement(findingsEl);
 
   if (result.issues.length === 0) {
-    emptyEl.classList.remove('hidden');
-    statusText.textContent = result.parseError ? 'Parse error' : '0 findings';
+    if (result.parseError) {
+      emptyEl.classList.add('hidden');
+      statusText.textContent = 'Parse error';
+    } else {
+      emptyEl.classList.remove('hidden');
+      statusText.textContent = '0 findings';
+    }
     return;
   }
 
   emptyEl.classList.add('hidden');
-  statusText.textContent = result.issues.length + (result.issues.length === 1 ? ' finding' : ' findings');
+  statusText.textContent =
+    result.issues.length +
+    (result.issues.length === 1 ? ' finding' : ' findings') +
+    (result.parseError ? ' (parse error)' : '');
 
   for (const issue of result.issues) {
     const li = document.createElement('li');
@@ -168,9 +196,22 @@ function renderResult(result) {
 
 function runAnalysis() {
   const source = editor.value;
+  const byteLength = new TextEncoder().encode(source).length;
+  if (byteLength > MAX_INPUT_BYTES) {
+    showErrorState(
+      'Input exceeds the 200 KB playground limit (' + Math.ceil(byteLength / 1024) + ' KB).',
+      'Input too large'
+    );
+    return;
+  }
   const framework = frameworkSelect.value;
-  const result = analyzeSourceForPlayground(source, { framework });
-  renderResult(result);
+  try {
+    const result = analyzeSourceForPlayground(source, { framework });
+    renderResult(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    showErrorState('Analysis error: ' + msg, 'Analysis error');
+  }
 }
 
 let debounceTimer = null;

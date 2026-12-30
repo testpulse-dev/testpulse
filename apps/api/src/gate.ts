@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { eq } from 'drizzle-orm'
+import { and, eq, isNull, or, sql } from 'drizzle-orm'
 import { db } from './db/index.js'
 import { apiTokens, projects, runs } from './db/schema.js'
 import { hashToken } from './auth.js'
@@ -18,7 +18,7 @@ declare module 'fastify' {
 }
 
 /** Routes reachable without credentials. Login itself is protected by the failure limiter. */
-const PUBLIC = new Set(['/api/admin/session', '/api/admin/login', '/api/admin/mfa/status'])
+const PUBLIC = new Set(['/api/admin/session', '/api/admin/login'])
 
 /** Explicit fail-closed GET/HEAD allowlist when DEMO_READ_ONLY=true (plus /api/admin/session). */
 export const DEMO_ALLOWED_GET_ROUTES = new Set([
@@ -43,6 +43,23 @@ export const DEMO_ALLOWED_GET_ROUTES = new Set([
   '/api/projects/:slug/gap-suggestions'
 ])
 
+export const DEFAULT_DEMO_PROJECT_SLUG = 'demo-acme-bank'
+
+/**
+ * Resolves the project slug demo mode is scoped to.
+ * Defaults fail-closed to 'demo-acme-bank' when unset/blank unless DEMO_ALLOW_ALL_PROJECTS === 'true'.
+ */
+export function resolveDemoProjectSlug(
+  override?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const raw = override !== undefined ? override : env.DEMO_PROJECT_SLUG
+  const trimmed = raw?.trim()
+  if (trimmed) return trimmed
+  if (env.DEMO_ALLOW_ALL_PROJECTS === 'true') return undefined
+  return DEFAULT_DEMO_PROJECT_SLUG
+}
+
 function isDemoScopedRoute(route: string): boolean {
   return route.startsWith('/api/projects/:slug') || route === '/api/runs' || route.startsWith('/api/runs/')
 }
@@ -54,7 +71,14 @@ function adminOnly(method: string, route: string): boolean {
   if (route === '/api/projects/:slug' && method !== 'GET') return true // rename / Slack webhook
   if (route === '/api/projects/:slug/repo' || route === '/api/projects/:slug/scan') return true // repo credentials, server-side clone
   if (route === '/api/projects/:slug/codebase-scan') return true // LLM extraction over source code
+  if (route === '/api/projects/:slug/gap-analyze') return true // burns LLM credits
   if (route === '/api/projects/:slug/digest/send') return true // outbound Slack message
+  if (
+    (route === '/api/projects/:slug/ignores' || route === '/api/projects/:slug/ignores/:fingerprint') &&
+    method !== 'GET' &&
+    method !== 'HEAD'
+  ) return true // mutating ignore rules requires admin session
+  if (route === '/api/projects/:slug/docs/:docId' && method === 'DELETE') return true // deleting docs requires admin session
   return false
 }
 
@@ -80,6 +104,17 @@ export interface GateDeps {
   demoProjectSlug?: string
 }
 
+/** Throttled update query for api_tokens.last_used_at (writes at most once every 5 minutes per token). */
+export function buildTokenTouchQuery(tokenId: string) {
+  return db
+    .update(apiTokens)
+    .set({ lastUsedAt: sql`NOW()` })
+    .where(and(
+      eq(apiTokens.id, tokenId),
+      or(isNull(apiTokens.lastUsedAt), sql`${apiTokens.lastUsedAt} < NOW() - INTERVAL '5 minutes'`)
+    ))
+}
+
 export const defaultDeps: GateDeps = {
   async tokenSlug(raw) {
     const [row] = await db
@@ -88,7 +123,7 @@ export const defaultDeps: GateDeps = {
       .innerJoin(projects, eq(apiTokens.projectId, projects.id))
       .where(eq(apiTokens.tokenHash, hashToken(raw)))
     if (!row) return null
-    db.update(apiTokens).set({ lastUsedAt: new Date() }).where(eq(apiTokens.id, row.id)).catch(() => {})
+    buildTokenTouchQuery(row.id).catch(() => {})
     return row.slug
   },
   async runSlug(runId) {
@@ -140,8 +175,7 @@ export function registerAuthGate(app: FastifyInstance, deps: GateDeps = defaultD
       if (route !== '/api/admin/session' && !DEMO_ALLOWED_GET_ROUTES.has(route)) {
         return deny(reply, 403, 'This endpoint is disabled in demo mode')
       }
-      const rawDemoSlug = deps.demoProjectSlug !== undefined ? deps.demoProjectSlug : process.env.DEMO_PROJECT_SLUG
-      const demoSlug = rawDemoSlug?.trim() || undefined
+      const demoSlug = resolveDemoProjectSlug(deps.demoProjectSlug)
       if (demoSlug && isDemoScopedRoute(route)) {
         const wanted = await requestSlug(req, route, deps)
         if (wanted !== undefined && wanted !== demoSlug) {

@@ -92,6 +92,20 @@
       "when": 1797246774907,
       "tag": "0012_icy_greymalkin",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798536065128,
+      "tag": "0013_v061_mfa_auth",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798536551331,
+      "tag": "0014_v061_indexes",
+      "breakpoints": true
     }
   ]
 }

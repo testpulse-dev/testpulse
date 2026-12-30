@@ -49,11 +49,11 @@ test('labels are well formed and every labelled line exists', async () => {
   }
 })
 
-test('set 1 (3 projects, 53 tests): every labelled slop test is flagged; false positives do not grow', async () => {
+test('set 1 (3 projects, 53 tests): every labelled slop test is flagged; zero false positives with default rules', async () => {
   const r = await evaluate('labels.json')
   assert.equal(r.total, 53); assert.equal(r.slop, 6)
   assert.equal(r.fn, 0, 'recall dropped')
-  assert.ok(r.fp <= 6, `false positives grew to ${r.fp}`)
+  assert.equal(r.fp, 0, `false positives grew to ${r.fp}`)
 })
 
 test('set 1 without the duplicate-style hints: no false positives at all', async () => {
@@ -65,5 +65,5 @@ test('set 2 (2 projects, 67 tests): the labelled slop test is flagged; false pos
   const r = await evaluate('labels-holdout.json')
   assert.equal(r.total, 67); assert.equal(r.slop, 1)
   assert.equal(r.fn, 0, 'recall dropped')
-  assert.ok(r.fp <= 7, `false positives grew to ${r.fp}`)
+  assert.ok(r.fp <= 1, `false positives grew to ${r.fp}`)
 })

@@ -6,6 +6,7 @@ import os from 'os'
 import path from 'path'
 import { callJudge, resolveJudgeConfig, resolveOpenAiUrl, validateEvaluations } from '../../src/judge/client.js'
 import { judgeFile } from '../../src/judge/index.js'
+import { runJudge } from '../../src/commands/judge.js'
 
 let server: http.Server
 let base = ''
@@ -189,4 +190,303 @@ test('judge prompt isolation wraps untrusted code in random boundary markers ref
     ]
   })
   assert.deepEqual(cleaned.map(e => e.test_name), ['valid'])
+})
+
+const TEST_JUDGE_SECRET = 'AKIAIOSFODNN7EXAMPLQ'
+
+async function withStubbedFetch(impl: typeof fetch, fn: () => Promise<void>): Promise<void> {
+  const orig = globalThis.fetch
+  globalThis.fetch = impl
+  try {
+    await fn()
+  } finally {
+    globalThis.fetch = orig
+  }
+}
+
+async function withEnv(overrides: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> {
+  const saved: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(overrides)) {
+    saved[k] = process.env[k]
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  try {
+    await fn()
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+}
+
+function makeStreamingJudgeResponse(chunkSize: number, chunkCount: number, status = 200, onCancel?: () => void): Response {
+  let sent = 0
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= chunkCount) {
+        controller.close()
+        return
+      }
+      sent++
+      controller.enqueue(new Uint8Array(chunkSize).fill(0x78))
+    },
+    cancel() {
+      onCancel?.()
+    }
+  })
+  return new Response(stream, { status, headers: { 'content-type': 'application/json' } })
+}
+
+test('judge hardening: Anthropic /v1 dedup, Azure query preservation, HTTPS/loopback guard, redirect:error, bounded body & redaction', async () => {
+  // Azure query params preserved without corrupting search string
+  assert.equal(
+    resolveOpenAiUrl('https://myres.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21'),
+    'https://myres.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21'
+  )
+  assert.equal(
+    resolveOpenAiUrl('https://myres.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-10-21'),
+    'https://myres.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-10-21'
+  )
+  assert.equal(
+    resolveOpenAiUrl('https://proxy.example.com/v1?api-version=2024-10-21'),
+    'https://proxy.example.com/v1/chat/completions?api-version=2024-10-21'
+  )
+
+  await withEnv({ TESTPULSE_ALLOW_INSECURE_HTTP: undefined }, async () => {
+    // Rejects non-loopback http:// with or without API key before fetch
+    let called = false
+    await withStubbedFetch(async () => {
+      called = true
+      return new Response('{}', { status: 200 })
+    }, async () => {
+      await assert.rejects(() => callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'http://llm.example.com' }), /unencrypted http/i)
+      await assert.rejects(() => callJudge('x', { provider: 'openai', apiKey: '', model: 'm', baseUrl: 'http://llm.example.com' }), /unencrypted http/i)
+      assert.equal(called, false)
+    })
+
+    // Anthropic /v1 dedup + redirect: 'error'
+    const seenUrls: string[] = []
+    const seenRedirects: Array<RequestRedirect | undefined> = []
+    await withStubbedFetch(async (url, init) => {
+      seenUrls.push(String(url))
+      seenRedirects.push(init?.redirect)
+      return new Response(JSON.stringify({
+        content: [{
+          type: 'tool_use',
+          name: 'report_evaluations',
+          input: {
+            evaluations: [{ test_name: 't', score: 4, verifies_stated_behavior: 'yes', would_catch_regression: true, missing_cases: [], reasoning: 'ok' }]
+          }
+        }]
+      }), { status: 200 })
+    }, async () => {
+      await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://proxy.example.com/v1' })
+      await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://proxy.example.com/anthropic/v1/' })
+      assert.deepEqual(seenUrls, [
+        'https://proxy.example.com/v1/messages',
+        'https://proxy.example.com/anthropic/v1/messages'
+      ])
+      assert.deepEqual(seenRedirects, ['error', 'error'])
+    })
+
+    // Fails fast on redirect error (1 attempt, no retries)
+    let redirectAttempts = 0
+    await withStubbedFetch(async () => {
+      redirectAttempts++
+      throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') })
+    }, async () => {
+      await assert.rejects(
+        () => callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' }),
+        /redirect/i
+      )
+      assert.equal(redirectAttempts, 1)
+    })
+
+    // Fails fast if a transport/stub returns 307 directly
+    let status307Attempts = 0
+    await withStubbedFetch(async () => {
+      status307Attempts++
+      return new Response(null, { status: 307, headers: { location: 'https://evil.example.com' } })
+    }, async () => {
+      await assert.rejects(
+        () => callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' }),
+        /redirect/i
+      )
+      assert.equal(status307Attempts, 1)
+    })
+
+    // Cancels response body before retrying on 429
+    let retryCanceled = false
+    let retryAttempts = 0
+    await withStubbedFetch(async () => {
+      retryAttempts++
+      if (retryAttempts === 1) return makeStreamingJudgeResponse(16, 1, 429, () => { retryCanceled = true })
+      return new Response(JSON.stringify({
+        content: [{
+          type: 'tool_use',
+          name: 'report_evaluations',
+          input: {
+            evaluations: [{ test_name: 't', score: 4, verifies_stated_behavior: 'yes', would_catch_regression: true, missing_cases: [], reasoning: 'ok' }]
+          }
+        }]
+      }), { status: 200 })
+    }, async () => {
+      const res = await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' })
+      assert.equal(res.length, 1)
+      assert.equal(retryAttempts, 2)
+      assert.equal(retryCanceled, true)
+    })
+
+    // Rejects oversized streaming response and cancels body
+    let largeCanceled = false
+    await withStubbedFetch(async () => makeStreamingJudgeResponse(1024 * 1024, 20, 200, () => { largeCanceled = true }), async () => {
+      await assert.rejects(
+        () => callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' }),
+        /byte limit/i
+      )
+      assert.equal(largeCanceled, true)
+    })
+
+    // Redacts secrets and collapses newlines in API error body snippets
+    await withStubbedFetch(async () => new Response(`bad key ${TEST_JUDGE_SECRET}\n::error::inject`, { status: 400 }), async () => {
+      await assert.rejects(
+        () => callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' }),
+        (err: Error) => err.message.includes('400') && !err.message.includes(TEST_JUDGE_SECRET) && !err.message.includes('\n') && err.message.includes('[REDACTED]')
+      )
+    })
+  })
+
+  // Explicit env opt-in allows non-loopback http://
+  await withEnv({ TESTPULSE_ALLOW_INSECURE_HTTP: '1' }, async () => {
+    await withStubbedFetch(async () => new Response(JSON.stringify({
+      content: [{
+        type: 'tool_use',
+        name: 'report_evaluations',
+        input: {
+          evaluations: [{ test_name: 't', score: 3, verifies_stated_behavior: 'partly', would_catch_regression: false, missing_cases: [], reasoning: 'ok' }]
+        }
+      }]
+    }), { status: 200 }), async () => {
+      const res = await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'http://llm.internal:8080' })
+      assert.equal(res.length, 1)
+    })
+  })
+})
+
+test('judgeFile hardening: redacts names/findings inside boundary nonce, maps redacted names to lines, validates cache', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-judge-hard-'))
+  try {
+    const f = path.join(dir, 'sec.spec.ts')
+    const cacheDir = path.join(dir, 'cache')
+    await mkdir(cacheDir)
+    await writeFile(f, [
+      "import { test, expect } from '@playwright/test'",
+      `test('login with ${TEST_JUDGE_SECRET}', async () => {`,
+      '  expect(1).toBe(1)',
+      '})'
+    ].join('\n'))
+
+    let capturedSys = ''
+    let capturedUsr = ''
+    let fetchCalls = 0
+    await withStubbedFetch(async (_url, init) => {
+      fetchCalls++
+      const parsed = JSON.parse(String(init?.body ?? '{}'))
+      capturedSys = parsed.system as string
+      capturedUsr = parsed.messages[0].content as string
+      const m = /^- "(.+)" \(line \d+\)$/m.exec(capturedUsr)
+      const testName = m ? m[1] : 'unknown'
+      return new Response(JSON.stringify({
+        content: [{
+          type: 'tool_use',
+          name: 'report_evaluations',
+          input: {
+            evaluations: [{ test_name: testName, score: 2, verifies_stated_behavior: 'no', would_catch_regression: false, missing_cases: [], reasoning: 'weak' }]
+          }
+        }]
+      }), { status: 200 })
+    }, async () => {
+      const first = await judgeFile(
+        f,
+        [{ rule: 'hardcoded-secret', severity: 'critical', line: 2, message: `found ${TEST_JUDGE_SECRET}\n::error::inject` }],
+        { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com', cacheDir }
+      )
+      assert.ok(first)
+      assert.equal(first.cached, false)
+      assert.equal(first.evaluations[0].line, 2, 'redacted test name must map back to original line')
+      assert.ok(!capturedUsr.includes(TEST_JUDGE_SECRET), 'secret must be redacted in test name and findings')
+      assert.ok(!capturedSys.includes(TEST_JUDGE_SECRET))
+      assert.ok(!capturedUsr.includes('[REDACTED]\n::error::inject'))
+      assert.ok(capturedUsr.includes('found [REDACTED] ::error::inject'))
+
+      const bm = /<<<UNTRUSTED_CODE_START_([0-9a-f]{16})>>>/.exec(capturedUsr)
+      assert.ok(bm, 'boundary start marker missing')
+      const startIdx = capturedUsr.indexOf(`<<<UNTRUSTED_CODE_START_${bm[1]}>>>`)
+      const endIdx = capturedUsr.indexOf(`<<<UNTRUSTED_CODE_END_${bm[1]}>>>`)
+      const findingsIdx = capturedUsr.indexOf('<static_findings>')
+      const testsIdx = capturedUsr.indexOf('<tests_to_evaluate>')
+      assert.ok(startIdx < findingsIdx && findingsIdx < endIdx, '<static_findings> must be inside boundary nonce')
+      assert.ok(startIdx < testsIdx && testsIdx < endIdx, '<tests_to_evaluate> must be inside boundary nonce')
+
+      // Valid cached entry is served without fetch
+      const cached = await judgeFile(
+        f,
+        [{ rule: 'hardcoded-secret', severity: 'critical', line: 2, message: `found ${TEST_JUDGE_SECRET}\n::error::inject` }],
+        { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com', cacheDir }
+      )
+      assert.equal(cached!.cached, true)
+      assert.equal(fetchCalls, 1)
+
+      // Tampered cache payloads must fall through to re-judge
+      const { readdir } = await import('fs/promises')
+      const [cacheFileName] = await readdir(cacheDir)
+      const cachePath = path.join(cacheDir, cacheFileName)
+      const tamperedPayloads = [
+        '{bad json',
+        '{}',
+        '[]',
+        JSON.stringify([{ test_name: 'x', score: 9, verifies_stated_behavior: 'yes', would_catch_regression: true, missing_cases: [], reasoning: 'r' }]),
+        JSON.stringify([
+          { test_name: 'ok', score: 4, verifies_stated_behavior: 'yes', would_catch_regression: true, missing_cases: [], reasoning: 'r' },
+          { test_name: 'bad', score: 99, verifies_stated_behavior: 'yes', would_catch_regression: true, missing_cases: [], reasoning: 'r' }
+        ])
+      ]
+      let expectedCalls = 1
+      for (const bad of tamperedPayloads) {
+        await writeFile(cachePath, bad)
+        expectedCalls++
+        const rejudged = await judgeFile(
+          f,
+          [{ rule: 'hardcoded-secret', severity: 'critical', line: 2, message: `found ${TEST_JUDGE_SECRET}\n::error::inject` }],
+          { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com', cacheDir }
+        )
+        assert.equal(rejudged!.cached, false, `tampered cache should miss: ${bad}`)
+        assert.equal(fetchCalls, expectedCalls)
+      }
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('runJudge hardening: fails closed with exitCode 2 when judge returns empty evaluations for a file with tests', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-judge-cmd-'))
+  const origExitCode = process.exitCode
+  try {
+    await writeFile(path.join(dir, 'sample.spec.ts'), "import { test, expect } from '@playwright/test'\ntest('t', async () => { expect(1).toBe(1) })\n")
+    await withEnv({ ANTHROPIC_API_KEY: 'sk-ant-test-key', TESTPULSE_JUDGE_PROVIDER: 'anthropic', TESTPULSE_JUDGE_BASE_URL: 'https://api.anthropic.com' }, async () => {
+      await withStubbedFetch(async () => new Response(JSON.stringify({
+        content: [{ type: 'tool_use', name: 'report_evaluations', input: { evaluations: [] } }]
+      }), { status: 200 }), async () => {
+        process.exitCode = undefined
+        await runJudge([dir, '--min-score', '4', '--no-cache'])
+        assert.equal(process.exitCode, 2)
+      })
+    })
+  } finally {
+    process.exitCode = origExitCode
+    await rm(dir, { recursive: true, force: true })
+  }
 })

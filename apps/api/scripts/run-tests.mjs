@@ -13,7 +13,8 @@ const files = extra.length > 0
 
 const r = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...files], {
   cwd: root,
-  stdio: 'inherit'
+  stdio: 'inherit',
+  env: { ...process.env, NODE_ENV: 'test' }
 })
 
 process.exit(r.status ?? 1)

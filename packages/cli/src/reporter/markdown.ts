@@ -14,13 +14,18 @@ export function escapeMdCell(text: string): string {
     .replace(/[\r\n]+/g, ' ')
     .replace(/\|/g, '\\|')
     .replace(/`/g, "'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
 }
 
 function escapeInlineMd(text: string): string {
   return String(text)
+    .replace(/\\/g, '\\\\')
     .replace(/[\r\n]+/g, ' ')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
 }

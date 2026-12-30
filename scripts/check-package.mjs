@@ -39,8 +39,57 @@ try {
   console.log(`\n${packed.name}@${packed.version}: ${files.length} files, ${(packed.size / 1024).toFixed(1)} kB packed\n`)
   for (const must of ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/analyzer.js'])
     check(files.includes(must), `tarball contains ${must}`)
-  const stray = files.filter(f => /\.map$|\.d\.ts$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)/.test(f))
-  check(stray.length === 0, `no maps, declarations, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)
+  const packedSet = new Set(files)
+  const rootTypes = []
+  for (const [subpath, target] of Object.entries(src.exports ?? {})) {
+    if (subpath === './package.json') {
+      const entry = typeof target === 'string' ? target : target?.default
+      check(typeof entry === 'string' && packedSet.has(entry.replace(/^\.\//, '')), `exports[${subpath}] target is packed`)
+      continue
+    }
+    const entry = typeof target === 'string' ? target : target?.default
+    const typesTarget = target && typeof target === 'object' ? target.types : undefined
+    check(typeof entry === 'string' && packedSet.has(entry.replace(/^\.\//, '')), `exports[${subpath}].default target ${entry} is packed`)
+    check(typeof typesTarget === 'string' && packedSet.has(typesTarget.replace(/^\.\//, '')), `exports[${subpath}].types target ${typesTarget} is packed`)
+    if (typeof typesTarget === 'string') rootTypes.push(typesTarget.replace(/^\.\//, ''))
+  }
+  const stray = files.filter(f => /\.map$|(^|\/)test\/|(^|\/)src\/|(^|\/)\.env|\.tgz$|corpus|labels|\.ts$(?<!\.d\.ts)|(^|\/)playground-engine\.js$/.test(f))
+  check(stray.length === 0, `no maps, sources, fixtures or secrets in the tarball${stray.length ? ': ' + stray.slice(0, 5).join(', ') : ''}`)
+
+  // Trace exact transitive .d.ts closure from exports.*.types and assert ZERO stray .d.ts and ZERO dangling type imports
+  const dtsImportRe = /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"](\.[^'"]+)['"]|import\s*\(\s*['"](\.[^'"]+)['"]\s*\)/g
+  const reachableDts = new Set()
+  const danglingDts = []
+  const queue = [...new Set(rootTypes)]
+  while (queue.length > 0) {
+    const rel = queue.shift()
+    if (reachableDts.has(rel)) continue
+    reachableDts.add(rel)
+    if (!packedSet.has(rel)) {
+      danglingDts.push(`${rel} (missing from tarball)`)
+      continue
+    }
+    const content = readFileSync(path.join(pkgDir, rel), 'utf-8')
+    for (const m of content.matchAll(dtsImportRe)) {
+      const spec = m[1] ?? m[2]
+      const targetDts = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec)).replace(/\.js$/, '.d.ts')
+      if (!packedSet.has(targetDts)) {
+        danglingDts.push(`${rel} -> ${spec} (expected ${targetDts})`)
+      } else if (!reachableDts.has(targetDts)) {
+        queue.push(targetDts)
+      }
+    }
+  }
+  const packedDts = files.filter(f => f.endsWith('.d.ts'))
+  const strayDts = packedDts.filter(f => !reachableDts.has(f))
+  check(
+    packedDts.length > 0 && strayDts.length === 0,
+    `only exact transitive exported .d.ts closure is packed (${packedDts.length} files)${strayDts.length ? '; stray: ' + strayDts.join(', ') : ''}`
+  )
+  check(
+    danglingDts.length === 0,
+    `no dangling relative imports inside packed .d.ts files${danglingDts.length ? ': ' + danglingDts.join(', ') : ''}`
+  )
   check(packed.size < 200 * 1024, `packed size ${(packed.size / 1024).toFixed(0)} kB is under 200 kB`)
 
   const manifest = JSON.parse(sh('tar', ['-xOzf', path.join(tmp, packed.filename), 'package/package.json']))
@@ -76,7 +125,40 @@ try {
   let parsed = null; try { parsed = JSON.parse(j.stdout) } catch { /* reported below */ }
   check(parsed && parsed.files?.length === 1, 'installed binary emits valid JSON')
   const docx = spawnSync(process.execPath, ['-e', "import('mammoth').then(()=>process.exit(0),()=>process.exit(1))"], { cwd: path.join(proj, 'node_modules', 'testpulse') })
-  check(docx.status === 0, 'runtime dependencies resolve (mammoth)')
+  check(Boolean(manifest.dependencies?.typescript), 'typescript is declared in dependencies')
+  check(Boolean(manifest.optionalDependencies?.mammoth) && !manifest.dependencies?.mammoth, 'mammoth is declared in optionalDependencies')
+  check(docx.status === 0, 'optional dependency resolves when installed (mammoth)')
+
+  const sarif = spawnSync(process.execPath, [entryPath, 'e2e', '--format', 'sarif', '--no-exit'], { cwd: proj, encoding: 'utf-8', shell: false })
+  let sarifDoc = null; try { sarifDoc = JSON.parse(sarif.stdout) } catch { /* reported below */ }
+  check(
+    sarif.status === 0 && sarifDoc?.version === '2.1.0' && sarifDoc.runs?.[0]?.results?.length >= 1 && Boolean(sarifDoc.runs[0].results[0].locations?.[0]?.physicalLocation?.artifactLocation?.uri),
+    'installed binary emits valid SARIF 2.1.0 with non-empty URIs'
+  )
+
+  writeFileSync(path.join(proj, 'openapi.yaml'), 'openapi: 3.0.3\npaths:\n  /health:\n    get:\n      responses:\n        "200": {}\n')
+  const sec = spawnSync(process.execPath, [entryPath, 'security-coverage', 'e2e', '--openapi', 'openapi.yaml', '--format', 'json'], { cwd: proj, encoding: 'utf-8', shell: false })
+  let secDoc = null; try { secDoc = JSON.parse(sec.stdout) } catch { /* reported below */ }
+  check(sec.status === 0 && typeof secDoc?.coveragePct === 'number', 'installed binary runs security-coverage')
+
+  const mcpInit = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'check-package', version: '0.0.1' } }
+  }) + '\n'
+  const mcp = spawnSync(process.execPath, [entryPath, 'mcp', '--root', proj], { cwd: proj, input: mcpInit, encoding: 'utf-8', shell: false, timeout: 15_000 })
+  let mcpDoc = null; try { mcpDoc = JSON.parse((mcp.stdout || '').trim().split(/\r?\n/)[0] || '') } catch { /* reported below */ }
+  check(mcp.status === 0 && mcpDoc?.result?.serverInfo?.name === 'testpulse', 'installed binary answers MCP initialize')
+
+  const initProj = path.join(tmp, 'init-proj')
+  mkdirSync(path.join(initProj, 'e2e'), { recursive: true })
+  writeFileSync(path.join(initProj, 'e2e', 'smoke.spec.ts'), "import { test } from '@playwright/test'\ntest('smoke', async () => {})\n")
+  const initRes = spawnSync(process.execPath, [entryPath, 'init'], { cwd: initProj, encoding: 'utf-8', shell: false })
+  check(
+    initRes.status === 0 && existsSync(path.join(initProj, '.testpulse', 'config.json')) && initRes.stdout.includes('persist-credentials: false') && initRes.stdout.includes(`testpulse-dev/testpulse@v${src.version}`),
+    'installed binary runs init and emits hardened workflow snippet'
+  )
 } catch (e) {
   failures.push(`script error: ${e.message}`)
   console.error(e.stderr?.toString() || e)

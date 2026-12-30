@@ -1,14 +1,5 @@
 #!/usr/bin/env node
 import { readFile } from 'fs/promises'
-import { runAiCoverage } from './commands/ai-coverage.js'
-import { runAnalyse } from './commands/analyse.js'
-import { runAuditMcp } from './commands/audit-mcp.js'
-import { runBaseline } from './commands/baseline.js'
-import { runIngestDocs, runIngestOpenApi, runScanCodebase } from './commands/ingest.js'
-import { runInit } from './commands/init.js'
-import { runJudge, runJudgeEval } from './commands/judge.js'
-import { runMcp } from './commands/mcp.js'
-import { runSecurityCoverage } from './commands/security-coverage.js'
 
 const USAGE = `Usage: testpulse <path> [options]          analyse a directory or file
        testpulse init [path] [--baseline] [--force]  detect tests/OpenAPI, create config & CI snippet
@@ -61,42 +52,66 @@ async function main(): Promise<void> {
   }
 
   switch (raw[0]) {
-    case 'mcp':
+    case 'mcp': {
+      const { runMcp } = await import('./commands/mcp.js')
       await runMcp(raw.slice(1))
       break
-    case 'init':
+    }
+    case 'init': {
+      const { runInit } = await import('./commands/init.js')
       await runInit(raw.slice(1))
       break
-    case 'baseline':
+    }
+    case 'baseline': {
+      const { runBaseline } = await import('./commands/baseline.js')
       await runBaseline(raw.slice(1))
       break
-    case 'ai-coverage':
+    }
+    case 'ai-coverage': {
+      const { runAiCoverage } = await import('./commands/ai-coverage.js')
       await runAiCoverage(raw.slice(1))
       break
-    case 'audit-mcp':
+    }
+    case 'audit-mcp': {
+      const { runAuditMcp } = await import('./commands/audit-mcp.js')
       await runAuditMcp(raw.slice(1))
       break
-    case 'judge':
+    }
+    case 'judge': {
+      const { runJudge } = await import('./commands/judge.js')
       await runJudge(raw.slice(1))
       break
-    case 'judge-eval':
+    }
+    case 'judge-eval': {
+      const { runJudgeEval } = await import('./commands/judge.js')
       await runJudgeEval(raw.slice(1))
       break
-    case 'security-coverage':
+    }
+    case 'security-coverage': {
+      const { runSecurityCoverage } = await import('./commands/security-coverage.js')
       await runSecurityCoverage(raw.slice(1))
       break
-    case 'ingest-openapi':
+    }
+    case 'ingest-openapi': {
+      const { runIngestOpenApi } = await import('./commands/ingest.js')
       await runIngestOpenApi(raw.slice(1))
       break
-    case 'ingest-docs':
+    }
+    case 'ingest-docs': {
+      const { runIngestDocs } = await import('./commands/ingest.js')
       await runIngestDocs(raw.slice(1))
       break
-    case 'scan-codebase':
+    }
+    case 'scan-codebase': {
+      const { runScanCodebase } = await import('./commands/ingest.js')
       await runScanCodebase(raw.slice(1))
       break
-    default:
+    }
+    default: {
+      const { runAnalyse } = await import('./commands/analyse.js')
       await runAnalyse(raw)
       break
+    }
   }
 }
 

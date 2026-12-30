@@ -35,7 +35,7 @@ export function DocsPanel({ project, readOnly = false }: { project: string; read
                 No documents ingested yet. Upload business requirements, specs, or architecture docs
                 to enrich gap analysis with domain context:
               </p>
-              <pre className="command">testpulse ingest-docs ./docs --push http://your-api --project {project}</pre>
+              <pre className="command">npx testpulse ingest-docs ./docs --push https://your-api --project {project} --token "$TESTPULSE_TOKEN"</pre>
               <p className="muted small">
                 Supported: <code>.txt</code>, <code>.md</code>, <code>.docx</code>. Documents are chunked and
                 matched to endpoints by keyword overlap when Claude runs gap analysis.

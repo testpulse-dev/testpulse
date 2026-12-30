@@ -19,36 +19,36 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 | `cucumber-java-print-in-step` | ℹ info | cucumber | System.out / System.err print left in a Cucumber Java step |
 | `happy-path-only` | ⚠ warning | playwright, vitest, jest | API test file where no asserted call expects a 4xx / unauthorised outcome |
 | `karate-configure-retry-in-scenario` | ⚠ warning | karate | Ad-hoc configure retry/timeout in scenario — move to karate-config.js |
-| `karate-data-variation-duplicate` | ⚠ warning | karate | Same structure, different literals — use Scenario Outline |
+| `karate-data-variation-duplicate` | ℹ info | karate, cucumber | **Off by default.** Same structure, different literals — use Scenario Outline (off by default: explicit per-case scenarios are often intentional) |
 | `karate-duplicate-assertion` | ⚠ warning | karate | Same match repeated on the same HTTP response window |
 | `karate-duplicate-scenario` | ⚠ warning | karate, cucumber | Byte-identical step sequences — copy-paste detected |
-| `karate-empty-scenario` | ✗ critical | karate | Scenario with zero steps |
+| `karate-empty-scenario` | ✗ critical | karate, cucumber | Scenario with zero steps |
 | `karate-endpoint-coverage-overlap` | ℹ info | karate | **Off by default.** 3+ scenarios hitting the same endpoint (off by default: several scenarios per endpoint is normal; measured 8,348 findings on one real suite) |
-| `karate-excessive-retry-window` | ⚠ warning | karate | Retry window > 30s — masks slow or unreliable infrastructure |
+| `karate-excessive-retry-window` | ⚠ warning | karate | Retry window > 60s — masks slow or unreliable infrastructure |
 | `karate-explicit-sleep` | ⚠ warning | karate | helpers.sleep() / utils.pause() / Thread.sleep() — use retry |
 | `karate-generic-scenario-name` | ⚠ warning | karate, cucumber | Generic scenario name (test, foo, under 5 chars) |
 | `karate-hardcoded-uuid` | ⚠ warning | karate | Literal UUID in step — generate per-run with karate.uuid() |
 | `karate-no-assertion` | ✗ critical | karate | Scenario with no Then/match/status/assert |
 | `karate-print-in-test` | ℹ info | karate | * print left in committed test |
-| `karate-repeated-setup` | ⚠ warning | karate | 3+ scenarios share identical first 3 steps — use Background |
+| `karate-repeated-setup` | ⚠ warning | karate, cucumber | 3+ scenarios share identical first 3 steps — use Background |
 | `karate-retry-plus-sleep` | ⚠ warning | karate | configure retry + explicit sleep — redundant and slow |
 | `karate-status-only-success` | ⚠ warning | karate | Scenario asserts only a 2xx status and never checks the response body |
 | `karate-unchecked-http-call` | ⚠ warning | karate | HTTP method call with no subsequent status/match assertion |
 | `missing-await` | ✗ critical | playwright, cucumber | Async Playwright method called without await |
 | `name-body-mismatch` | ⚠ warning | playwright, vitest, jest | Test name promises a failure (reject, 401, expired…) but the test asserts a 2xx response |
-| `no-assertion` | ✗ critical | playwright, cucumber, cypress, vitest, jest | Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert) |
-| `no-css-selector` | ⚠ warning | playwright | CSS selector — prefer getByRole / getByTestId |
+| `no-assertion` | ✗ critical | playwright, cypress, vitest, jest | Test has no assertion (warning instead of critical when it only calls helpers or page objects that might assert) |
+| `no-css-selector` | ⚠ warning | playwright, cucumber | CSS selector — prefer getByRole / getByTestId |
 | `no-generic-name` | ⚠ warning | playwright | Generic test name (test, foo, under 5 chars) |
-| `no-hard-wait` | ⚠ warning | playwright, cypress | page.waitForTimeout() — use auto-waiting locators |
+| `no-hard-wait` | ⚠ warning | playwright, cucumber, cypress | page.waitForTimeout() — use auto-waiting locators |
 | `overmocked-e2e` | ⚠ warning | playwright | Test statically mocks its sole endpoint via page.route() without verifying the outgoing request or exercising UI logic |
 | `playwright-conditional-in-test` | ⚠ warning | playwright | if/switch at top level of test — tests should be deterministic |
 | `playwright-hardcoded-timeout` | ⚠ warning | playwright | **Off by default.** test.setTimeout(N > 30s) can mask flakiness (off by default: long end-to-end flows legitimately need it; 144 findings on one real suite, none checked as a defect) |
 | `playwright-test-only` | ✗ critical | playwright | test.only() left in code — skips all other tests in CI |
-| `selenium-empty-catch` | ⚠ warning | selenium | Empty catch block swallows a failure |
-| `selenium-implicit-plus-explicit-wait` | ⚠ warning | selenium | implicitlyWait mixed with WebDriverWait in one file: timeouts add up unpredictably |
-| `selenium-no-assertion` | ⚠ warning | selenium | JUnit/TestNG @Test or Cucumber @Then with no assertion and no fail-on-timeout wait (page-object-only calls are noted separately) |
-| `selenium-tautological-assertion` | ✗ critical | selenium | assertTrue(true), assertFalse(false), assertEquals(x, x): can never fail |
-| `selenium-thread-sleep` | ⚠ warning | selenium | Thread.sleep() in tests, steps or page objects instead of WebDriverWait |
+| `selenium-empty-catch` | ⚠ warning | selenium, cucumber | Empty catch block swallows a failure |
+| `selenium-implicit-plus-explicit-wait` | ⚠ warning | selenium, cucumber | implicitlyWait mixed with WebDriverWait in one file: timeouts add up unpredictably |
+| `selenium-no-assertion` | ⚠ warning | selenium, cucumber | JUnit/TestNG @Test or Cucumber @Then with no assertion and no fail-on-timeout wait (page-object-only calls are noted separately) |
+| `selenium-tautological-assertion` | ✗ critical | selenium, cucumber | assertTrue(true), assertFalse(false), assertEquals(x, x): can never fail |
+| `selenium-thread-sleep` | ⚠ warning | selenium, cucumber | Thread.sleep() in tests, steps or page objects instead of WebDriverWait |
 | `snapshot-only` | ℹ info | playwright | All assertions are snapshots — intent hidden, regressions silent |
 | `status-only-success` | ⚠ warning | playwright, cypress, vitest, jest | API test asserts only a 2xx status — returned/changed data never verified |
 | `swallowed-error` | ✗ critical | playwright, cypress, vitest, jest | Empty catch block or .catch(() => {}) silences failures |
@@ -60,21 +60,21 @@ Rules are heuristics and can be wrong; see [docs/VALIDATION.md](VALIDATION.md) f
 
 | Rule | Severity | Frameworks | What it catches |
 | --- | --- | --- | --- |
-| `hardcoded-secret` | ✗ critical | playwright, karate, cucumber | API key / token / password literal in test code |
-| `insecure-http` | ℹ info | playwright, karate, cucumber | Plain http:// to a non-local host |
+| `hardcoded-secret` | ✗ critical | playwright, karate, cucumber, cypress, vitest, jest, selenium | API key / token / password literal in test code |
+| `insecure-http` | ℹ info | playwright, karate, cucumber, cypress, vitest, jest, selenium | Plain http:// to a non-local host |
 | `karate-hardcoded-auth-token` | ✗ critical | karate, cucumber | Bearer JWT / API key literal in step |
-| `karate-hardcoded-localhost-url` | ⚠ warning | karate | http://localhost in step — move to karate-config.js |
-| `production-target` | ✗ critical | playwright, karate, cucumber | Test references a production domain (configured in .testpulse/config.json) |
-| `real-looking-pii` | ⚠ warning | playwright, karate, cucumber | Valid card (Luhn) / IBAN / PESEL / non-reserved e-mail in test data |
-| `secret-in-test-output` | ⚠ warning | playwright, karate, cucumber | Token / credential printed to test output |
-| `tls-verification-disabled` | ⚠ warning | playwright, karate, cucumber | TLS certificate verification turned off |
+| `karate-hardcoded-localhost-url` | ⚠ warning | karate, cucumber | http://localhost in step — move to karate-config.js |
+| `production-target` | ✗ critical | playwright, karate, cucumber, cypress, vitest, jest, selenium | Test references a production domain (configured in .testpulse/config.json) |
+| `real-looking-pii` | ⚠ warning | playwright, karate, cucumber, cypress, vitest, jest, selenium | Valid card (Luhn) / IBAN / PESEL / non-reserved e-mail in test data |
+| `secret-in-test-output` | ⚠ warning | playwright, karate, cucumber, cypress, vitest, jest, selenium | Token / credential printed to test output |
+| `tls-verification-disabled` | ⚠ warning | playwright, karate, cucumber, cypress, vitest, jest, selenium | TLS certificate verification turned off |
 
 ## Tests of LLM-backed apps
 
 | Rule | Severity | Frameworks | What it catches |
 | --- | --- | --- | --- |
-| `eval-without-baseline` | ⚠ warning | playwright, karate, cucumber | Eval score checked only for existence / > 0 — no baseline |
-| `nondeterministic-exact-match` | ⚠ warning | playwright, karate, cucumber | Exact string match on LLM output — flaky by nature |
+| `eval-without-baseline` | ⚠ warning | playwright, karate, cucumber, cypress, vitest, jest, selenium | Eval score checked only for existence / > 0 — no baseline |
+| `nondeterministic-exact-match` | ⚠ warning | playwright, karate, cucumber, cypress, vitest, jest, selenium | Exact string match on LLM output — flaky by nature |
 
 ## Not rules, but commands
 

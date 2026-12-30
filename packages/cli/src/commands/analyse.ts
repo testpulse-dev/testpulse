@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs'
+import { statSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { loadJunitResults } from '../junit.js'
@@ -7,8 +7,11 @@ import { reporter, type BaselineSummary } from '../reporter/index.js'
 import { toHtml } from '../reporter/html.js'
 import { toMarkdown } from '../reporter/markdown.js'
 import { toJson, toSarif } from '../reporter/sarif.js'
-import { partitionWithBaseline, readBaselineFile } from '../utils/baseline.js'
-import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot } from './shared.js'
+import { collectFailedRelFiles, createDirectoryScopeMatcher, partitionWithBaseline, readBaselineFile, type BaselineFile } from '../utils/baseline.js'
+import { redactSecrets } from '../utils/redact.js'
+import { oneLine } from '../utils/text.js'
+import { isInsideBoundary } from '../utils/walk.js'
+import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse <path> [options]
 
@@ -46,7 +49,12 @@ function normalizeBaselineArg(argv: string[]): string[] {
         out.push('--baseline')
       }
     } else if (a.startsWith('--baseline=')) {
-      out.push('--baseline-file', a.slice('--baseline='.length))
+      const value = a.slice('--baseline='.length)
+      if (!value) {
+        console.error('--baseline= requires a non-empty file path')
+        process.exit(2)
+      }
+      out.push('--baseline-file', value)
     } else {
       out.push(a)
     }
@@ -103,6 +111,11 @@ export async function runAnalyse(argv: string[]): Promise<void> {
   const explicitBaselineFile = typeof values['baseline-file'] === 'string' ? values['baseline-file'] : undefined
   const printFingerprints = values['print-fingerprints'] === true
 
+  if (positionals.length > 1) {
+    console.error(`Unexpected extra argument(s): ${positionals.slice(1).join(' ')}\n\n${USAGE}`)
+    process.exit(2)
+  }
+
   const targetArg = positionals[0] ?? './e2e'
   // resolved through symlinks, like the git root that report paths are made relative to
   const absolutePath = canonical(path.resolve(process.cwd(), targetArg))
@@ -114,18 +127,31 @@ export async function runAnalyse(argv: string[]): Promise<void> {
   if (machine && !output) console.log = console.error
 
   try {
+    // Validate --changed-since ref before paying for full static analysis.
+    const isChanged = changedSince ? changedSinceFilter(changedSince, absolutePath) : null
+
     log(`\nTestpulse — analyzing ${absolutePath}\n`)
 
-    const outcome = await analyzeDirectory(absolutePath, { skipIgnores, skipInlineIgnores })
+    const outcome = await analyzeDirectory(absolutePath, {
+      skipIgnores,
+      skipInlineIgnores,
+      ...(isChanged ? { fileFilter: isChanged } : {})
+    })
 
-    if (changedSince) {
-      const isChanged = changedSinceFilter(changedSince, absolutePath)
-      outcome.results = outcome.results.filter(r => isChanged(r.file))
+    for (const warning of outcome.config.configWarnings) {
+      console.error(`testpulse warning: ${warning}`)
+    }
+
+    if (isChanged) {
+      outcome.endpoints = outcome.endpoints.filter(e => isChanged(e.file))
       log(`Changed since ${changedSince}: ${outcome.results.length} analysed file(s) in diff\n`)
     }
 
     let activeResults = outcome.results
     let baselineSummary: BaselineSummary | undefined
+    const targetIsFile = (() => {
+      try { return statSync(absolutePath).isFile() } catch { return false }
+    })()
 
     if (!noBaseline) {
       const baselinePath = explicitBaselineFile
@@ -134,14 +160,32 @@ export async function runAnalyse(argv: string[]): Promise<void> {
           ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
 
       if (baselinePath) {
-        const baseline = await readBaselineFile(baselinePath)
+        let baseline: BaselineFile | null
+        try {
+          baseline = await readBaselineFile(baselinePath)
+        } catch (err) {
+          console.error(oneLine(redactSecrets(err instanceof Error ? err.message : String(err))))
+          process.exit(2)
+        }
         if (!baseline) {
           if (explicitBaselineFile || explicitBaselineFlag) {
             console.error(`Could not read baseline file at ${baselinePath}`)
             process.exit(2)
           }
         } else {
-          const part = partitionWithBaseline(outcome.results, baseline, { partialScan: Boolean(changedSince) })
+          const baselineRoot = canonical(
+            path.basename(path.dirname(baselinePath)) === '.testpulse'
+              ? path.dirname(path.dirname(baselinePath))
+              : (outcome.config.configDir ? path.dirname(outcome.config.configDir) : (gitRoot(absolutePath) ?? reportRoot(absolutePath)))
+          )
+          const partialScan = Boolean(changedSince) || targetIsFile || !isInsideBoundary(absolutePath, baselineRoot)
+          const inDirScope = createDirectoryScopeMatcher(absolutePath, baselineRoot)
+          const failedFiles = collectFailedRelFiles(outcome.results, baselineRoot)
+          const part = partitionWithBaseline(outcome.results, baseline, {
+            partialScan,
+            inScope: entry => inDirScope(entry.file),
+            failedFiles
+          })
           activeResults = part.newResults
           baselineSummary = {
             existingCount: part.existingCount,
@@ -188,7 +232,7 @@ export async function runAnalyse(argv: string[]): Promise<void> {
         text = JSON.stringify(doc, null, 2)
       }
       if (output) {
-        writeFileSync(output, text)
+        writeReportFile(output, text)
         realLog(`Wrote ${format} report to ${output}`)
       } else {
         process.stdout.write(text.endsWith('\n') ? text : text + '\n')
@@ -197,12 +241,12 @@ export async function runAnalyse(argv: string[]): Promise<void> {
 
     if (jsonOutput) {
       const jsonDoc = toJson(activeResults, base, summary.score, summary.details, jsonMeta)
-      writeFileSync(jsonOutput, JSON.stringify(jsonDoc, null, 2))
+      writeReportFile(jsonOutput, JSON.stringify(jsonDoc, null, 2))
     }
 
     if (sarifOutput) {
       const sarifDoc = toSarif(activeResults, base)
-      writeFileSync(sarifOutput, JSON.stringify(sarifDoc, null, 2))
+      writeReportFile(sarifOutput, JSON.stringify(sarifDoc, null, 2))
     }
 
     let scenarioResults: Awaited<ReturnType<typeof loadJunitResults>>['results'] = []

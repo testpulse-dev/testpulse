@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs'
+import { existsSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { diffOpenApiTargets, parseOpenApiFile } from '../openapi.js'
@@ -8,7 +8,7 @@ import { securityCoverageToSarif } from '../reporter/sarif.js'
 import { computeSecurityCoverage, printMatrix } from '../security/coverage.js'
 import { scaffoldSecurityTests, type ScaffoldFramework } from '../security/scaffold.js'
 import { oneLine } from '../utils/text.js'
-import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot } from './shared.js'
+import { canonical, parseStrictArgs, readOpenApiAtRef, reportRoot, validateGitRef, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse security-coverage <tests-path> --openapi <spec.yaml|json> [options]
 
@@ -30,7 +30,12 @@ function normalizeScaffoldArg(argv: string[]): string[] {
     const a = argv[i]
     if (a === '--scaffold') {
       const next = argv[i + 1]
-      if (next === 'playwright' || next === 'karate') {
+      const isFrameworkLike = Boolean(
+        next &&
+        !next.startsWith('-') &&
+        (next === 'playwright' || next === 'karate' || (!existsSync(next) && !/[\\/]/.test(next) && !next.startsWith('.')))
+      )
+      if (isFrameworkLike) {
         out.push('--scaffold-framework', next)
         i++
       } else {
@@ -65,6 +70,11 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   if (values.help) {
     console.log(USAGE)
     return
+  }
+
+  if (positionals.length > 1) {
+    console.error(`Unexpected extra argument(s): ${positionals.slice(1).join(' ')}\n\n${USAGE}`)
+    process.exit(2)
   }
 
   const dir = positionals[0]
@@ -127,20 +137,36 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   let targets = await parseOpenApiFile(specFile)
   const totalOperations = targets.length
   if (baseRef) {
-    const baseTargets = readOpenApiAtRef(specFile, baseRef, baseFlag)
+    validateGitRef(baseRef, baseFlag)
+    let baseTargets: Awaited<ReturnType<typeof readOpenApiAtRef>>
+    try {
+      baseTargets = await readOpenApiAtRef(specFile, baseRef)
+    } catch (err) {
+      console.error(`${baseFlag} failed: ${err instanceof Error ? err.message : String(err)}`)
+      process.exit(2)
+    }
     targets = diffOpenApiTargets(targets, baseTargets)
   }
 
-  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true })
+  const outcome = await analyzeDirectory(testsDir, { skipIgnores: true, endpointsOnly: true })
+  const parseErrors = outcome.results
+    .filter((r): r is typeof r & { parseError: string } => Boolean(r.parseError))
+    .map(r => ({
+      file: path.relative(rootDir, r.file).replace(/\\/g, '/') || path.basename(r.file),
+      error: r.parseError
+    }))
   const report = computeSecurityCoverage(targets, outcome.endpoints)
 
   if (scaffoldChoice) {
+    for (const pe of parseErrors) {
+      console.error(`testpulse warning: failed to parse ${pe.file}: ${oneLine(pe.error)}`)
+    }
     const detectedFramework: ScaffoldFramework = scaffoldChoice === 'auto'
       ? (outcome.results.some(r => r.file.endsWith('.feature')) && !outcome.results.some(r => /\.[jt]sx?$/.test(r.file)) ? 'karate' : 'playwright')
       : scaffoldChoice
     const generated = scaffoldSecurityTests(report.gaps, targets, detectedFramework)
     if (output) {
-      writeFileSync(output, generated, 'utf-8')
+      writeReportFile(output, generated)
       console.log(`Wrote ${detectedFramework} security test scaffold to ${output}`)
     } else {
       process.stdout.write(generated)
@@ -149,14 +175,22 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   }
 
   const diffMeta = baseRef ? { baseRef, changedOperations: targets.length, totalOperations } : undefined
-  const enrichedReport = diffMeta
-    ? { ...report, diff: diffMeta }
-    : report
+  const enrichedReport = {
+    ...report,
+    ...(diffMeta ? { diff: diffMeta } : {}),
+    ...(parseErrors.length > 0 ? { parseErrors } : {})
+  }
+
+  if (parseErrors.length > 0 && format !== 'json') {
+    for (const pe of parseErrors) {
+      console.error(`testpulse warning: failed to parse ${pe.file}: ${oneLine(pe.error)}`)
+    }
+  }
 
   if (format === 'json') {
     const text = JSON.stringify(enrichedReport, null, 2)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote json report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -165,7 +199,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
     const sarif = securityCoverageToSarif(report, specFile, rootDir)
     const text = JSON.stringify(sarif, null, 2)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote sarif report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -173,7 +207,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   } else if (format === 'html') {
     const text = securityCoverageToHtml(report, specFile, rootDir, diffMeta)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote html report to ${output}`)
     } else {
       process.stdout.write(text + '\n')
@@ -181,7 +215,7 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   } else if (format === 'markdown') {
     const text = securityCoverageToMarkdown(report, diffMeta)
     if (output) {
-      writeFileSync(output, text)
+      writeReportFile(output, text)
       console.log(`Wrote markdown report to ${output}`)
     } else {
       process.stdout.write(text.endsWith('\n') ? text : text + '\n')
@@ -202,10 +236,10 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
   }
 
   if (jsonOutput) {
-    writeFileSync(jsonOutput, JSON.stringify(enrichedReport, null, 2))
+    writeReportFile(jsonOutput, JSON.stringify(enrichedReport, null, 2))
   }
   if (sarifOutput) {
-    writeFileSync(sarifOutput, JSON.stringify(securityCoverageToSarif(report, specFile, rootDir), null, 2))
+    writeReportFile(sarifOutput, JSON.stringify(securityCoverageToSarif(report, specFile, rootDir), null, 2))
   }
 
   const blocking = failOn === 'critical'
@@ -214,6 +248,12 @@ export async function runSecurityCoverage(argv: string[]): Promise<void> {
       ? report.gaps.some(g => g.severity !== 'info')
       : false
   const belowMin = minCoverage !== undefined && report.coveragePct < minCoverage
+  const allParseFailed = parseErrors.length > 0 && outcome.results.every(r => Boolean(r.parseError))
+  const gateWithParseErrors = parseErrors.length > 0 && (minCoverage !== undefined || failOn !== undefined)
   // exitCode, not exit(): exiting at once cuts off output still queued for a pipe
-  if (blocking || belowMin) process.exitCode = 1
+  if (allParseFailed || gateWithParseErrors) {
+    process.exitCode = 2
+  } else if (blocking || belowMin) {
+    process.exitCode = 1
+  }
 }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Testpulse — do your green tests check anything?</title>
-<meta name="description" content="Static analysis for Playwright, Karate and Cucumber suites. Finds tests that pass but verify nothing, and the security behaviours your tests never exercise. Runs locally: npx testpulse.">
+<meta name="description" content="Static analysis for Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured and Selenium suites. Finds tests that pass but verify nothing, and the security behaviours your tests never exercise. Runs locally: npx testpulse.">
 <meta property="og:title" content="Testpulse — do your green tests check anything?">
 <meta property="og:description" content="Finds tests that pass but verify nothing, and maps your tests against your OpenAPI spec for 401/403/BOLA/input-validation gaps.">
 <meta property="og:type" content="website">
@@ -40,7 +40,7 @@
     <div class="eyebrow">Test quality &amp; security-coverage analyser (v0.6)</div>
     <h1 class="hero-title">Your tests are green.<br>Do they <span class="accent">check anything</span>?</h1>
     <p class="hero-sub">
-      Testpulse is static analysis for Playwright, Karate, Cucumber and Selenium suites. It finds tests that pass but verify nothing,
+      Testpulse is static analysis for Playwright, Cypress, Vitest/Jest API, Karate, Cucumber, REST Assured and Selenium suites. It finds tests that pass but verify nothing,
       and maps your tests against your OpenAPI spec for 401, 403, BOLA/IDOR and input-validation gaps.
       It runs locally on your machine or inside your AI coding agent via MCP.
     </p>
@@ -50,7 +50,6 @@
       </button>
       <a class="btn primary" href="#start">Get started</a>
       <a class="btn" href="/playground/">Try Playground</a>
-      <!-- Placeholder demo URL: replace https://demo.testpulse.app if the public read-only demo is hosted elsewhere -->
       <a class="btn" href="https://demo.testpulse.app">Live demo</a>
       <a class="btn" href="https://github.com/testpulse-dev/testpulse">View on GitHub</a>
     </div>
@@ -74,9 +73,9 @@
 GET /bookings          🔒   <span class="good">✓</span>   ·    ·     ·
 POST /bookings         🔒   <span class="good">✓</span>   <span class="bad">✗</span>    ·     <span class="good">✓</span>
 GET /bookings/:id      🔒   <span class="good">✓</span>   <span class="bad">✗</span>   <span class="bad">✗</span>     ·
-DELETE /bookings/:id   🔒   <span class="good">✓</span>   <span class="bad">✗</span>   <span class="bad">✗</span>    <span class="bad">✗</span>
+DELETE /bookings/:id   🔒   <span class="good">✓</span>   <span class="bad">✗</span>   <span class="bad">✗</span>     ·
 
-Security coverage: 45% (5/11 applicable checks)
+Security coverage: 50% (5/10 applicable checks)
 <span class="bad">✗</span> [missing-object-level-authz-test] DELETE /bookings/:id
   no test accesses another user's resource (BOLA/IDOR)</pre>
     </div>
@@ -103,7 +102,7 @@ Security coverage: 45% (5/11 applicable checks)
         <ul>
           <li>hardcoded secrets, disabled TLS, production URLs, real-looking PII</li>
           <li>missing 401, 403, BOLA/IDOR and input-validation tests per endpoint</li>
-          <li>works for Karate and Playwright API tests</li>
+          <li>works for Karate, Playwright API, Cypress, Vitest/Jest API and REST Assured tests</li>
           <li>SARIF output for GitHub code scanning</li>
         </ul>
       </div>
@@ -170,7 +169,7 @@ Security coverage: 45% (5/11 applicable checks)
     <div class="stat-row">
       <div class="stat"><div class="stat-value">602</div><div class="stat-label">test files from 5 public repositories</div></div>
       <div class="stat warn"><div class="stat-value">120</div><div class="stat-label">AI-written API tests, labelled by an independent reviewer</div></div>
-      <div class="stat bad"><div class="stat-value">25–67%</div><div class="stat-label">security coverage of five AI-written suites</div></div>
+      <div class="stat bad"><div class="stat-value">25–83%</div><div class="stat-label">security coverage of five AI-written suites</div></div>
     </div>
     <table>
       <thead><tr><th>Finding</th><th>What happened</th></tr></thead>
@@ -210,16 +209,22 @@ npx testpulse baseline ./e2e --prune
 npx testpulse security-coverage ./tests \
   --openapi openapi.yaml --scaffold playwright
 
-<span class="dim"># or scaffold Karate feature files and fail below 60% coverage</span>
+<span class="dim"># or scaffold Karate feature files</span>
 npx testpulse security-coverage ./tests \
-  --openapi openapi.yaml --min-coverage 60 --scaffold karate</pre>
+  --openapi openapi.yaml --scaffold karate
+
+<span class="dim"># gate CI when security coverage falls below 60%</span>
+npx testpulse security-coverage ./tests \
+  --openapi openapi.yaml --min-coverage 60</pre>
     </div>
     <div class="panel">
       <h2>In CI &amp; SARIF code scanning</h2>
 <pre class="command"><span class="dim"># .github/workflows/quality.yml</span>
 - uses: actions/checkout@v4
-  with: { fetch-depth: 0 }
-- uses: testpulse-dev/testpulse@v0.6.0
+  with:
+    fetch-depth: 0
+    persist-credentials: false
+- uses: testpulse-dev/testpulse@v0.6.1
   with:
     path: ./e2e
     min-score: 60
@@ -247,11 +252,9 @@ npx testpulse security-coverage ./tests \
       Explore a seeded project in the public read-only dashboard, open an issue or feature thread on GitHub, or request a free 30-minute test audit / hosted Cloud preview.
     </p>
     <div class="cta-actions">
-      <!-- Placeholder demo URL: replace https://demo.testpulse.app if hosted elsewhere -->
       <a class="btn primary" href="https://demo.testpulse.app">Explore live read-only demo</a>
       <a class="btn" href="https://github.com/testpulse-dev/testpulse/discussions">GitHub Discussions</a>
       <a class="btn" href="https://github.com/testpulse-dev/testpulse/issues">GitHub Issues</a>
-      <!-- Placeholder contact email: replace hello@testpulse.app before public campaign if using a different inbox or issue template -->
       <a class="btn" href="mailto:hello@testpulse.app?subject=Testpulse%2030-min%20test%20audit">Request free 30-min test audit / Cloud access</a>
     </div>
   </section>

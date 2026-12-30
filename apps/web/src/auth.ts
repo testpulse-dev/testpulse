@@ -86,6 +86,7 @@ export interface SessionState {
   authenticated: boolean
   demoReadOnly?: boolean
   demoProjectSlug?: string
+  networkError?: boolean
 }
 
 export const DEFAULT_DEMO_PROJECT_SLUG = 'demo-acme-bank'
@@ -113,9 +114,9 @@ export function shouldShowAdminFeatures(session: SessionState | null | undefined
 export async function checkSession(): Promise<SessionState> {
   try {
     const res = await fetch('/api/admin/session')
-    if (!res.ok) return { configured: false, authenticated: false }
+    if (!res.ok) return { configured: false, authenticated: false, networkError: true }
     return await res.json() as SessionState
   } catch {
-    return { configured: false, authenticated: false }
+    return { configured: false, authenticated: false, networkError: true }
   }
 }

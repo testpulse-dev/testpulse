@@ -99,12 +99,14 @@ Create a starter config automatically with `npx testpulse init` (or `npx testpul
 Since 0.4.0 the score measures density, not an absolute count (formula version 2, reported as `scoreVersion` in JSON):
 
 ```
-weight  = 10 × critical + 3 × warning + 1 × info
+weight  = 10 × critical + 3 × warning + min(info, 0.3 × max(tests, 10))
 score   = round(100 × max(0, 1 − weight / max(tests, 10) / 3))
 ```
 
 An average of three weighted points per test is a score of 0. Suites with fewer than 10 tests are scored as if they had 10, so a
-handful of tests does not decide the number. The report also shows:
+handful of tests does not decide the number. Stylistic `info` findings are capped at `0.3` weighted density (a maximum 10-point
+penalty), so an `info` flood never drops the score to `0` alongside grade `A`. If 100% of scanned files fail to parse
+(`parseError`) — or yield zero clean files, tests, and findings — the score is forced to `0` (grade `F`). The report also shows:
 
 - **grade**, from critical + warning findings per 100 tests: A up to 5, B up to 15, C up to 40, D up to 100, F above. A critical finding
   caps the grade at B.

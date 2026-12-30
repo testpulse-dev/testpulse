@@ -29,7 +29,7 @@ export function karateDataVariationDuplicate(
 
   return [{
     rule: 'karate-data-variation-duplicate',
-    severity: 'warning',
+    severity: 'info',
     message,
     line: scenario.line
   }]

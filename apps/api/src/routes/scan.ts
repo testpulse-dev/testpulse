@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'fs/promises'
 import path from 'path'
 import os from 'os'
 import type { FastifyInstance } from 'fastify'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { projects, projectDocs, runs } from '../db/schema.js'
@@ -13,12 +13,85 @@ import { summarizeScan } from '../scan-report.js'
 import { requireAdmin } from '../gate.js'
 import { loadCli } from '../cli-modules.js'
 import { encryptIfNeeded, decryptIfNeeded } from '../crypto.js'
-import { SAFE_BRANCH, SAFE_REL_PATH, assertSafeRepoUrl, pinnedResolve, resolveInside, resolveSafeRepoUrl, sameOrigin, sanitizeError } from '../scan-safety.js'
+import { computeHealthForRun } from '../services/health.js'
+import { SAFE_BRANCH, SAFE_REL_PATH, assertGitVersionSupported, assertSafeRepoUrl, pinnedResolve, resolveInside, resolveSafeRepoUrl, sameOrigin, sanitizeError } from '../scan-safety.js'
 
 /** Asynchronous: a clone can take minutes and must not stall every other request. */
 const git = promisify(execFile)
 
 let scanInProgress = false
+
+export const repoPatchSchema = z.object({
+  repoUrl: z.string().url().max(500).optional().or(z.literal('')),
+  repoToken: z.string().max(500).optional(),
+  repoBranch: z.string().regex(SAFE_BRANCH).optional(),
+  testPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
+  appCodePath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
+  junitPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal(''))
+})
+
+export const scanBodySchema = z.object({
+  scanCodebase: z.boolean().optional(),
+  runGapAnalysis: z.boolean().optional()
+})
+
+export function buildRepoPatchUpdates(
+  data: z.infer<typeof repoPatchSchema>,
+  existingRepoUrl: string | null
+): Record<string, unknown> {
+  const updates: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(data)) {
+    if (v !== undefined) {
+      if (k === 'repoToken' && v) {
+        updates[k] = encryptIfNeeded(v as string)
+      } else {
+        updates[k] = v || null
+      }
+    }
+  }
+
+  // Clear the stored token when clearing repoUrl or switching to a different origin.
+  if (data.repoUrl === '' || (data.repoUrl && !data.repoToken && !sameOrigin(existingRepoUrl, data.repoUrl))) {
+    updates.repoToken = null
+  }
+  return updates
+}
+
+/** Builds hardened git config and env so credentials never appear in argv/URL and hooks/LFS/global config cannot run. */
+export function buildGitCloneConfigAndEnv(
+  tmpDir: string,
+  target: { url: URL; addresses: string[] },
+  rawToken: string | null
+): { gitConfig: Array<[string, string]>; gitEnv: NodeJS.ProcessEnv } {
+  const gitConfig: Array<[string, string]> = [
+    ['core.symlinks', 'false'], // a hostile repo cannot plant symlinks that read host files
+    ['core.hooksPath', '/dev/null'],
+    ['init.templateDir', ''],
+    ['protocol.file.allow', 'never'],
+    ['protocol.ext.allow', 'never'],
+    ['http.followRedirects', 'false'],
+    ['advice.detachedHead', 'false'],
+    ...pinnedResolve(target.url, target.addresses)
+  ]
+  if (rawToken) {
+    gitConfig.push(['http.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${rawToken}`).toString('base64')}`])
+  }
+  const gitEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: tmpDir,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ALLOW_PROTOCOL: 'https',
+    GIT_LFS_SKIP_SMUDGE: '1',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_COUNT: String(gitConfig.length)
+  }
+  gitConfig.forEach(([k, v], i) => {
+    gitEnv[`GIT_CONFIG_KEY_${i}`] = k
+    gitEnv[`GIT_CONFIG_VALUE_${i}`] = v
+  })
+  return { gitConfig, gitEnv }
+}
 
 export async function scanRoutes(app: FastifyInstance) {
   app.patch('/api/projects/:slug/repo', async (req, reply) => {
@@ -27,32 +100,13 @@ export async function scanRoutes(app: FastifyInstance) {
     const [project] = await db.select().from(projects).where(eq(projects.slug, slug))
     if (!project) { reply.code(404); return { error: 'not found' } }
 
-    const body = z.object({
-      repoUrl: z.string().url().max(500).optional().or(z.literal('')),
-      repoToken: z.string().max(500).optional(),
-      repoBranch: z.string().regex(SAFE_BRANCH).optional(),
-      testPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
-      appCodePath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal('')),
-      junitPath: z.string().regex(SAFE_REL_PATH).optional().or(z.literal(''))
-    }).safeParse(req.body)
+    const body = repoPatchSchema.safeParse(req.body)
     if (!body.success) { reply.code(400); return { error: 'invalid', details: body.error.flatten() } }
     if (body.data.repoUrl) {
       try { await assertSafeRepoUrl(body.data.repoUrl) } catch (e) { reply.code(400); return { error: e instanceof Error ? e.message : 'invalid repoUrl' } }
     }
 
-    const updates: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(body.data)) {
-      if (v !== undefined) {
-        if (k === 'repoToken' && v) {
-          updates[k] = encryptIfNeeded(v as string)
-        } else {
-          updates[k] = v || null
-        }
-      }
-    }
-
-    // never send the stored token to a different server than the one it was entered for
-    if (body.data.repoUrl && !body.data.repoToken && !sameOrigin(project.repoUrl, body.data.repoUrl)) updates.repoToken = null
+    const updates = buildRepoPatchUpdates(body.data, project.repoUrl)
 
     if (Object.keys(updates).length > 0) {
       await db.update(projects).set(updates).where(eq(projects.id, project.id))
@@ -85,7 +139,9 @@ export async function scanRoutes(app: FastifyInstance) {
     if (!project) { reply.code(404); return { error: 'not found' } }
     if (!project.repoUrl) { reply.code(400); return { error: 'no repo URL configured — set it via Admin or PATCH /projects/:slug/repo' } }
 
-    const body = (req.body ?? {}) as { scanCodebase?: boolean; runGapAnalysis?: boolean }
+    const parsedBody = scanBodySchema.safeParse(req.body ?? {})
+    if (!parsedBody.success) { reply.code(400); return { error: 'invalid payload', details: parsedBody.error.flatten() } }
+    const body = parsedBody.data
 
     if (scanInProgress) { reply.code(429); return { error: 'another scan is already running; try again shortly' } }
     scanInProgress = true
@@ -108,25 +164,8 @@ export async function scanRoutes(app: FastifyInstance) {
       const target = await resolveSafeRepoUrl(project.repoUrl!)
       const repoUrl = target.url.toString()
 
-      // Credentials go via git config in the environment, never in argv or the URL (both leak through logs / `ps`).
-      const gitConfig: Array<[string, string]> = [
-        ['core.symlinks', 'false'], // a hostile repo cannot plant symlinks that read host files
-        ['protocol.file.allow', 'never'],
-        ['protocol.ext.allow', 'never'],
-        ['http.followRedirects', 'false'],
-        ['advice.detachedHead', 'false'],
-        ...pinnedResolve(target.url, target.addresses)
-      ]
-      if (rawToken) gitConfig.push(['http.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${rawToken}`).toString('base64')}`])
-      const gitEnv: NodeJS.ProcessEnv = {
-        PATH: process.env.PATH,
-        HOME: tmpDir,
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_ALLOW_PROTOCOL: 'https',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_COUNT: String(gitConfig.length)
-      }
-      gitConfig.forEach(([k, v], i) => { gitEnv[`GIT_CONFIG_KEY_${i}`] = k; gitEnv[`GIT_CONFIG_VALUE_${i}`] = v })
+      await assertGitVersionSupported()
+      const { gitEnv } = buildGitCloneConfigAndEnv(tmpDir, target, rawToken)
 
       log.push(`Cloning ${project.repoUrl} (branch: ${branch})…`)
       await git('git', ['clone', '--depth', '1', '--filter=blob:limit=5m', '--single-branch', '--no-tags', '--branch', branch, '--', repoUrl, `${tmpDir}/repo`], {
@@ -145,7 +184,7 @@ export async function scanRoutes(app: FastifyInstance) {
 
       let commitSha: string | null = null
       try {
-        commitSha = (await git('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitEnv })).stdout.trim().slice(0, 12)
+        commitSha = (await git('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, env: gitEnv, timeout: 15_000 })).stdout.trim().slice(0, 12)
       } catch { /* ignore */ }
 
       // Dynamic import CLI modules (they're in the same monorepo — CLI must be built first)
@@ -153,7 +192,7 @@ export async function scanRoutes(app: FastifyInstance) {
 
       // 1. Static analysis
       log.push(`Analysing tests in ${project.testPath ?? '.'}…`)
-      const outcome = await analyzeDirectory(testDir, {})
+      const outcome = await analyzeDirectory(testDir, { rootBoundary: repoRoot })
       const report = summarizeScan(outcome, repoRoot, computeScore)
       const { score, critical, filesScanned } = report
       const totalIssues = report.issues.length
@@ -188,21 +227,38 @@ export async function scanRoutes(app: FastifyInstance) {
         try {
           const codeFiles = await scanCodebase(appDir)
           log.push(`Codebase scan: found ${codeFiles.length} app source files.`)
-          // Store as project_docs (raw mode) via atomic upsert
+          // Deduplicate by filename before batching so ON CONFLICT DO UPDATE never hits the same key twice.
+          const dedupedDocs = new Map<string, {
+            projectId: string
+            filename: string
+            contentText: string
+            chunks: Array<{ index: number; heading: string; text: string }>
+            charCount: number
+            source: string
+          }>()
           for (const f of codeFiles.slice(0, 100)) {
             const filename = `[codebase] ${f.relativePath}`
-            const contentText = f.content.slice(0, 500_000)
-            const chunks = [{ index: 0, heading: `[${f.layer.toUpperCase()}] ${f.relativePath}`, text: f.content.slice(0, 50_000) }]
-            await db.insert(projectDocs).values({
+            dedupedDocs.set(filename, {
               projectId: project.id,
               filename,
-              contentText,
-              chunks,
+              contentText: f.content.slice(0, 500_000),
+              chunks: [{ index: 0, heading: `[${f.layer.toUpperCase()}] ${f.relativePath}`, text: f.content.slice(0, 50_000) }],
               charCount: f.content.length,
               source: 'repo-scan'
-            }).onConflictDoUpdate({
-              target: [projectDocs.projectId, projectDocs.filename],
-              set: { contentText, chunks, charCount: f.content.length, source: 'repo-scan' }
+            })
+          }
+          const docValues = [...dedupedDocs.values()]
+          if (docValues.length > 0) {
+            await db.transaction(async (tx) => {
+              await tx.insert(projectDocs).values(docValues).onConflictDoUpdate({
+                target: [projectDocs.projectId, projectDocs.filename],
+                set: {
+                  contentText: sql`excluded.content_text`,
+                  chunks: sql`excluded.chunks`,
+                  charCount: sql`excluded.char_count`,
+                  source: sql`excluded.source`
+                }
+              })
             })
           }
         } catch (err) {
@@ -212,14 +268,13 @@ export async function scanRoutes(app: FastifyInstance) {
 
       // 5. Compute health score
       try {
-        const { computeHealthForRun } = await import('./runs.js')
-        if (typeof computeHealthForRun === 'function') {
-          const runCreatedAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
-          const health = await computeHealthForRun(project.id, run.id, runCreatedAt, score, critical)
-          await db.update(runs).set({ healthScore: health.score }).where(eq(runs.id, run.id))
-          log.push(`Health score: ${health.score}/100`)
-        }
-      } catch { /* non-fatal */ }
+        const runCreatedAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
+        const health = await computeHealthForRun(project.id, run.id, runCreatedAt, score, critical)
+        await db.update(runs).set({ healthScore: health.score }).where(eq(runs.id, run.id))
+        log.push(`Health score: ${health.score}/100`)
+      } catch (err) {
+        req.log.warn({ err, runId: run.id }, 'health computation failed during scan')
+      }
 
       // Update last scan timestamp
       await db.update(projects).set({ lastScanAt: new Date() }).where(eq(projects.id, project.id))
@@ -227,7 +282,7 @@ export async function scanRoutes(app: FastifyInstance) {
       log.push(`Run ${run.id} saved.`)
       return { runId: run.id, score, totalIssues, critical, filesScanned, log }
     } catch (err) {
-      console.error('scan failed:', sanitizeError(err, [rawToken]))
+      req.log.error({ err: sanitizeError(err, [rawToken]) }, 'scan failed')
       reply.code(500)
       return { error: 'Scan failed. Check server logs for details.' }
     } finally {
