@@ -15,6 +15,7 @@ import type { TsProjectIndex } from './ts-project.js'
 import {
   buildParentMap,
   countTestsInAst,
+  extractMemberPropName,
   getBooleanProp,
   getPropertyNode,
   getStringProp,
@@ -23,6 +24,7 @@ import {
   numericArrayLiteral,
   rootIdentifierName,
   sliceRange,
+  traverseActiveAst,
   unwrapExpectChain,
   unwrapExpectPropertyAssertion,
   unwrapTs,
@@ -60,6 +62,31 @@ const CYPRESS_NON_ASSERTING_COMMANDS = new Set([
   'siblings', 'next', 'nextAll', 'nextUntil', 'prev', 'prevAll', 'prevUntil', 'closest',
   'press'
 ])
+
+const CYPRESS_ACTION_COMMANDS = new Set([
+  'click', 'type', 'clear', 'check', 'uncheck', 'select', 'trigger',
+  'focus', 'blur', 'dblclick', 'rightclick', 'submit', 'selectFile'
+])
+
+function cyRequestFailOnStatusCodeFalse(call: TSESTree.CallExpression): boolean {
+  const arg0 = call.arguments[0] ? unwrapTs(call.arguments[0] as TSESTree.Node) : undefined
+  return arg0?.type === 'ObjectExpression' && getBooleanProp(arg0, 'failOnStatusCode') === false
+}
+
+function isChainedIntoActionCommand(
+  call: TSESTree.CallExpression,
+  parents: WeakMap<TSESTree.Node, TSESTree.Node>
+): boolean {
+  let cur: TSESTree.Node = call
+  let p = parents.get(cur)
+  while (p && (p.type === 'ChainExpression' || p.type === 'TSNonNullExpression')) {
+    cur = p
+    p = parents.get(cur)
+  }
+  if (p?.type !== 'MemberExpression' || p.object !== cur) return false
+  const nextProp = extractMemberPropName(p)
+  return nextProp !== null && CYPRESS_ACTION_COMMANDS.has(nextProp)
+}
 
 /** Detect Cypress test files by naming convention, import, or `cy.*` usage inside Mocha/Cypress tests. */
 export function looksLikeCypress(filePath: string, source: string): boolean {
@@ -488,14 +515,14 @@ function inspectCypressTest(
       }
 
       if (isCyCall(inner, 'request')) {
-        const req = parseCyRequestCall(inner, parents, source)
-        if (req) {
-          cyRequests.push(req)
-          if (!req.failOnStatusCodeFalse) hasAssertion = true
+        if (inner.arguments.length > 0 && !cyRequestFailOnStatusCodeFalse(inner)) {
+          hasAssertion = true
         }
+        const req = parseCyRequestCall(inner, parents, source)
+        if (req) cyRequests.push(req)
       }
 
-      // .should(...), .and(...), built-in asserting Cypress commands (cy.contains / cy.findBy*), and custom cy.* commands
+      // .should(...), .and(...), built-in asserting Cypress commands (terminal cy.contains / cy.findBy*), and custom cy.* commands
       const root = rootIdentifierName(inner)
       if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier') {
         const prop = callee.property.name
@@ -506,9 +533,11 @@ function inspectCypressTest(
           }
         } else if (root === 'cy') {
           if (prop === 'contains' || CY_FIND_BY_RE.test(prop)) {
-            hasAssertion = true
-            if (!isOnCyRequestChain(inner)) {
-              nonRequestShouldPositions.push(pos)
+            if (!isChainedIntoActionCommand(inner, parents)) {
+              hasAssertion = true
+              if (!isOnCyRequestChain(inner)) {
+                nonRequestShouldPositions.push(pos)
+              }
             }
           } else if (!CYPRESS_NON_ASSERTING_COMMANDS.has(prop)) {
             if (ASSERTING_HELPER.test(prop) || NAMED_ASSERTERS.has(prop)) {
@@ -637,38 +666,36 @@ export function parseCypressDetailed(
 
   const issues: Issue[] = []
 
-  // Per-node rules: cy.wait(number), helper sleeps, tautological assertions, swallowed errors
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node, parent) {
-      // cy.wait(numberLiteral) -> no-hard-wait (excludes cy.wait('@alias'), cy.wait(['@a']), variables)
-      if (
-        node.type === 'CallExpression' &&
-        node.callee.type === 'MemberExpression' &&
-        node.callee.property.type === 'Identifier' &&
-        node.callee.property.name === 'wait' &&
-        rootIdentifierName(node) === 'cy'
-      ) {
-        const arg0 = node.arguments[0] as TSESTree.Node | undefined
-        if (arg0?.type === 'Literal' && typeof arg0.value === 'number') {
-          issues.push({
-            rule: 'no-hard-wait',
-            severity: 'warning',
-            message: `Avoid cy.wait(${arg0.value}) — wait on an aliased cy.intercept() request or use retryable .should() assertions instead`,
-            line: node.loc?.start.line ?? 0,
-            category: 'ai-slop',
-            suggestion: 'Use cy.intercept(...).as("alias") + cy.wait("@alias") instead of a fixed millisecond wait'
-          })
-        }
+  // Per-node rules: cy.wait(number), helper sleeps, tautological assertions, swallowed errors — pruning skipped suites
+  traverseActiveAst(ast, (node, parent) => {
+    // cy.wait(numberLiteral) -> no-hard-wait (excludes cy.wait('@alias'), cy.wait(['@a']), variables)
+    if (
+      node.type === 'CallExpression' &&
+      node.callee.type === 'MemberExpression' &&
+      node.callee.property.type === 'Identifier' &&
+      node.callee.property.name === 'wait' &&
+      rootIdentifierName(node) === 'cy'
+    ) {
+      const arg0 = node.arguments[0] as TSESTree.Node | undefined
+      if (arg0?.type === 'Literal' && typeof arg0.value === 'number') {
+        issues.push({
+          rule: 'no-hard-wait',
+          severity: 'warning',
+          message: `Avoid cy.wait(${arg0.value}) — wait on an aliased cy.intercept() request or use retryable .should() assertions instead`,
+          line: node.loc?.start.line ?? 0,
+          category: 'ai-slop',
+          suggestion: 'Use cy.intercept(...).as("alias") + cy.wait("@alias") instead of a fixed millisecond wait'
+        })
       }
-
-      // Helper sleeps (`helpers.sleep(...)`)
-      issues.push(...noHardWait(node))
-
-      // Shared AST rules
-      issues.push(...tautologicalAssertion(node))
-      issues.push(...broadStatusAssertion(node))
-      issues.push(...swallowedError(node, parent as TSESTree.Node | undefined, source))
     }
+
+    // Helper sleeps (`helpers.sleep(...)`)
+    issues.push(...noHardWait(node))
+
+    // Shared AST rules
+    issues.push(...tautologicalAssertion(node))
+    issues.push(...broadStatusAssertion(node))
+    issues.push(...swallowedError(node, parent, source))
   })
 
   // Per-test Cypress no-assertion and status-only-success (pruning skipped suites & skipped tests)

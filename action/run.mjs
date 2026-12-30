@@ -381,6 +381,9 @@ export async function main(env = process.env, deps = {}) {
       } catch (e) { warn(`could not post the PR comment: ${e.message}`) }
     }
 
+    if (Array.isArray(report.files) && report.files.length > 0 && report.files.every(f => Boolean(f.parseError))) {
+      fail(`All ${report.files.length} analysed test file(s) failed to parse`)
+    }
     if (inp.failOnCritical && critical > 0) fail(`${critical} critical issue(s) found (fail-on-critical)`)
     if (inp.minScore > 0 && score < inp.minScore) fail(`score ${score} is below min-score ${inp.minScore}`)
     if (secReport) {

@@ -48,6 +48,52 @@ export function detectGherkinFlavour(source: string): 'karate' | 'cucumber' {
   return KARATE_DSL_SIGNAL.test(source) ? 'karate' : 'cucumber'
 }
 
+/**
+ * Count unquoted `"""` docstring delimiters on a line outside single/double quoted string literals
+ * and trailing `#` / `//` comments so `* def q = '"""'` or `# comment """` never opens `inDocstring`.
+ */
+function findUnquotedTripleQuotes(line: string): { count: number; lastIdx: number } {
+  let count = 0
+  let lastIdx = -1
+  let i = 0
+  const n = line.length
+  while (i < n) {
+    const c = line[i]
+    if (c === "'") {
+      i++
+      while (i < n && line[i] !== "'") {
+        if (line[i] === '\\' && i + 1 < n) { i += 2; continue }
+        i++
+      }
+      if (i < n) i++
+      continue
+    }
+    if (c === '"' && line.startsWith('"""', i)) {
+      count++
+      lastIdx = i
+      i += 3
+      continue
+    }
+    if (c === '"') {
+      i++
+      while (i < n && line[i] !== '"') {
+        if (line[i] === '\\' && i + 1 < n) { i += 2; continue }
+        i++
+      }
+      if (i < n) i++
+      continue
+    }
+    if (c === '#' && line[i + 1] !== '(' && (i === 0 || /\s/.test(line[i - 1]))) {
+      break
+    }
+    if (c === '/' && line[i + 1] === '/') {
+      break
+    }
+    i++
+  }
+  return { count, lastIdx }
+}
+
 export function parseFeature(source: string): KarateFeature {
   const lines = source.split(/\r?\n/)
   const feature: KarateFeature = { name: null, tags: [], backgroundSteps: [], scenarios: [] }
@@ -175,13 +221,15 @@ export function parseFeature(source: string): KarateFeature {
       }
     }
 
-    if (trimmed.includes('"""') && (trimmed.split('"""').length - 1) % 2 === 1) {
-      inDocstring = true
-      docStep = lastStep
-      docLines = []
-      const openIdx = raw.lastIndexOf('"""')
-      const afterOpen = raw.slice(openIdx + 3)
-      if (afterOpen) docLines.push(afterOpen)
+    if (raw.includes('"""')) {
+      const { count, lastIdx } = findUnquotedTripleQuotes(raw)
+      if (count % 2 === 1 && lastIdx !== -1) {
+        inDocstring = true
+        docStep = lastStep
+        docLines = []
+        const afterOpen = raw.slice(lastIdx + 3)
+        if (afterOpen) docLines.push(afterOpen)
+      }
     }
   }
 

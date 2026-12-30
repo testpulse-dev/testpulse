@@ -7,9 +7,6 @@ import { getTestCallback } from './playwright-model.js'
 import {
   type CollectedAssert,
   extractCallContext,
-  isBodyStatusNode,
-  isPayloadSubject,
-  isValidHttpStatus,
   matchCallStatus,
 } from './http-status-match.js'
 import {
@@ -24,8 +21,6 @@ import {
   urlFromArg,
   walkActiveTests,
 } from './ts-ast-utils.js'
-
-export { isBodyStatusNode, isPayloadSubject, isValidHttpStatus }
 
 const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head'])
 const REQUEST_NAMES = /^(request|api|apiContext|apiRequest|apiClient|client)$/i

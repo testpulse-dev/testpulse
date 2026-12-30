@@ -5,13 +5,17 @@ import {
   type BoundCallVar,
   type BoundStatusVar,
   type VarScopeTracker,
+  buildParentMap,
   containsNode,
+  extractMemberPropName,
   getPropertyNode,
   numericArrayLiteral,
   referencesIdentifier,
   sliceRange,
   unwrapTs,
+  walkValueIdentifiers,
 } from './ts-ast-utils.js'
+import { collectPatternIds, createScopeNavigator, isFunctionScopeNode } from './ts-var-scope.js'
 
 export const STATUS_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual'])
 export const SET_CONTAIN_MATCHERS = new Set(['toContain', 'toContainEqual'])
@@ -19,18 +23,11 @@ export const OBJECT_MATCHERS = new Set(['toMatchObject', 'toEqual', 'toStrictEqu
 
 const PAYLOAD_PROP_RE = /^(?:body|data|json|payload)$/i
 const STATUS_PROP_RE = /^(?:status|statusCode)$/i
+const EXPLICIT_AUTH_HEADER_RE = /\b(?:authorization|cookie|x[-_]?api[-_]?key|x[-_]?auth[-_\w]*|x[-_]?access[-_]?token|x[-_]?session[-_\w]*|bearer)\b/i
 
 /** True when `value` is a valid integer HTTP status code in 100..599. */
 export function isValidHttpStatus(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
-}
-
-function memberPropName(node: TSESTree.MemberExpression): string | null {
-  if (!node.computed && node.property.type === 'Identifier') return node.property.name
-  if (node.computed && node.property.type === 'Literal' && typeof node.property.value === 'string') {
-    return node.property.value
-  }
-  return null
 }
 
 /**
@@ -43,7 +40,7 @@ export function isPayloadSubject(raw: TSESTree.Node | undefined): boolean {
   for (let i = 0; i < 15; i++) {
     if (obj.type === 'Identifier') return PAYLOAD_PROP_RE.test(obj.name)
     if (obj.type === 'MemberExpression') {
-      const p = memberPropName(obj)
+      const p = extractMemberPropName(obj)
       if (p && PAYLOAD_PROP_RE.test(p)) return true
       obj = unwrapTs(obj.object)
       continue
@@ -69,7 +66,7 @@ export function isBodyStatusNode(raw: TSESTree.Node | undefined): boolean {
     cur = unwrapTs(cur.callee)
   }
   if (cur.type !== 'MemberExpression') return false
-  const prop = memberPropName(cur)
+  const prop = extractMemberPropName(cur)
   if (!prop || !STATUS_PROP_RE.test(prop)) return false
 
   return isPayloadSubject(cur.object)
@@ -256,18 +253,14 @@ export interface CallForContext {
   boundVar?: BoundCallVar | null
 }
 
-function collectReferencedIds(root: TSESTree.Node, out: Set<string>): void {
-  simpleTraverse(root, {
-    enter(n, parent) {
-      if (n.type !== 'Identifier') return
-      if (parent) {
-        if (parent.type === 'MemberExpression' && !parent.computed && parent.property === n) return
-        if (parent.type === 'Property' && !parent.computed && !parent.shorthand && parent.key === n) return
-        if ((parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') && !parent.computed && parent.key === n) return
-      }
-      out.add(n.name)
-    }
-  })
+function rootMemberIdentifier(node: TSESTree.Node): string | null {
+  let cur: TSESTree.Node = unwrapTs(node)
+  for (let i = 0; i < 15; i++) {
+    if (cur.type === 'Identifier') return cur.name
+    if (cur.type === 'MemberExpression') { cur = unwrapTs(cur.object); continue }
+    break
+  }
+  return null
 }
 
 function isStepCall(node: TSESTree.Node): node is TSESTree.CallExpression {
@@ -285,8 +278,9 @@ function isStepCall(node: TSESTree.Node): node is TSESTree.CallExpression {
  * Build isolated auth/cross-user classification context for one HTTP call inside a test body.
  * For single-call tests, returns the full test body for backwards compatibility.
  * For multi-call tests, includes only the call's own expression/options, enclosing `test.step` titles,
- * and setup variable initializers referenced by this call (excluding initializers containing other HTTP calls),
- * preventing an authenticated setup call's `Authorization` header from leaking into a subsequent unauthenticated call.
+ * and lexically scoped setup variable initializers & header mutations (`Headers.set`, `headers.Authorization = ...`)
+ * referenced by this call, preventing an authenticated setup call's `Authorization` header from leaking
+ * into a subsequent unauthenticated call while preserving options objects that contain an inline login call.
  */
 export function extractCallContext(
   call: CallForContext,
@@ -306,12 +300,56 @@ export function extractCallContext(
   if (callText) chunks.push(callText)
   if (call.boundVar?.varName) chunks.push(call.boundVar.varName)
 
-  const bindingsByName = new Map<string, Array<{ node: TSESTree.Node; init: TSESTree.Node; endPos: number }>>()
-  const recordBinding = (name: string, node: TSESTree.Node, init: TSESTree.Node) => {
+  const parents = buildParentMap(testBody)
+  const { nearestScope, parentScope } = createScopeNavigator(testBody, parents)
+
+  const declsByScope = new Map<TSESTree.Node, Set<string>>()
+  const recordPatternDecls = (pattern: TSESTree.Node | null | undefined, scope: TSESTree.Node) => {
+    const ids: Array<{ name: string; range: [number, number] }> = []
+    collectPatternIds(pattern, ids)
+    let set = declsByScope.get(scope)
+    if (!set && ids.length > 0) { set = new Set(); declsByScope.set(scope, set) }
+    for (const id of ids) set?.add(id.name)
+  }
+
+  interface ScopedBinding {
+    name: string
+    node: TSESTree.Node
+    init: TSESTree.Node
+    kind: 'decl' | 'assign'
+    rawScope: TSESTree.Node
+    targetScope: TSESTree.Node
+    endPos: number
+  }
+  interface ScopedMutation {
+    node: TSESTree.Node
+    exprNode: TSESTree.Node
+    rawScope: TSESTree.Node
+    targetScope: TSESTree.Node
+    endPos: number
+  }
+
+  const bindingsByName = new Map<string, ScopedBinding[]>()
+  const mutationsByName = new Map<string, ScopedMutation[]>()
+
+  const recordBinding = (
+    name: string,
+    node: TSESTree.Node,
+    init: TSESTree.Node,
+    kind: 'decl' | 'assign',
+    rawScope: TSESTree.Node
+  ) => {
     if (!node.range) return
     let list = bindingsByName.get(name)
     if (!list) { list = []; bindingsByName.set(name, list) }
-    list.push({ node, init, endPos: node.range[1] })
+    list.push({ name, node, init, kind, rawScope, targetScope: rawScope, endPos: node.range[1] })
+  }
+
+  const recordMutation = (name: string, node: TSESTree.Node, exprNode: TSESTree.Node, rawScope: TSESTree.Node) => {
+    if (!node.range) return
+    let list = mutationsByName.get(name)
+    if (!list) { list = []; mutationsByName.set(name, list) }
+    list.push({ node, exprNode, rawScope, targetScope: testBody, endPos: node.range[1] })
   }
 
   simpleTraverse(testBody, {
@@ -320,58 +358,175 @@ export function extractCallContext(
         const titleNode = n.arguments[0] as TSESTree.Node | undefined
         if (titleNode) chunks.push(sliceRange(source, titleNode))
       }
-      if (n.type === 'VariableDeclarator' && n.init) {
-        if (n.id.type === 'Identifier') {
-          recordBinding(n.id.name, n, n.init)
-        } else if (n.id.type === 'ObjectPattern') {
-          for (const prop of n.id.properties) {
-            if (prop.type === 'Property' && prop.value.type === 'Identifier') {
-              recordBinding(prop.value.name, n, n.init)
-            } else if (prop.type === 'Property' && prop.value.type === 'AssignmentPattern' && prop.value.left.type === 'Identifier') {
-              recordBinding(prop.value.left.name, n, n.init)
+      if (n.type === 'VariableDeclaration') {
+        const scope = nearestScope(n, n.kind === 'var')
+        for (const decl of n.declarations) {
+          recordPatternDecls(decl.id, scope)
+          if (!decl.init) continue
+          if (decl.id.type === 'Identifier') {
+            recordBinding(decl.id.name, decl, decl.init, 'decl', scope)
+          } else if (decl.id.type === 'ObjectPattern') {
+            for (const prop of decl.id.properties) {
+              if (prop.type === 'Property' && prop.value.type === 'Identifier') {
+                recordBinding(prop.value.name, decl, decl.init, 'decl', scope)
+              } else if (prop.type === 'Property' && prop.value.type === 'AssignmentPattern' && prop.value.left.type === 'Identifier') {
+                recordBinding(prop.value.left.name, decl, decl.init, 'decl', scope)
+              }
             }
           }
         }
-      } else if (n.type === 'AssignmentExpression' && n.operator === '=' && n.left.type === 'Identifier') {
-        recordBinding(n.left.name, n, n.right)
+        return
+      }
+      if (n.type === 'AssignmentExpression' && n.operator === '=') {
+        const rawScope = nearestScope(n, false)
+        if (n.left.type === 'Identifier') {
+          recordBinding(n.left.name, n, n.right, 'assign', rawScope)
+        } else if (n.left.type === 'MemberExpression') {
+          const root = rootMemberIdentifier(n.left.object)
+          if (root) recordMutation(root, n, n.right, rawScope)
+        }
+        return
+      }
+      if (n.type === 'CallExpression' && n.callee.type === 'MemberExpression') {
+        const prop = extractMemberPropName(n.callee)
+        if (prop === 'set' || prop === 'append') {
+          const root = rootMemberIdentifier(n.callee.object)
+          if (root) recordMutation(root, n, n, nearestScope(n, false))
+        } else if (
+          prop === 'assign' &&
+          n.callee.object.type === 'Identifier' &&
+          n.callee.object.name === 'Object' &&
+          n.arguments.length >= 2
+        ) {
+          const root = rootMemberIdentifier(n.arguments[0] as TSESTree.Node)
+          if (root) recordMutation(root, n, n, nearestScope(n, false))
+        }
+        return
+      }
+      if (n.type === 'CatchClause' && n.param) {
+        recordPatternDecls(n.param, n)
+        return
+      }
+      if (n !== testBody && isFunctionScopeNode(n)) {
+        const fn = n as TSESTree.FunctionDeclaration | TSESTree.FunctionExpression | TSESTree.ArrowFunctionExpression
+        for (const param of fn.params) {
+          recordPatternDecls(param.type === 'TSParameterProperty' ? param.parameter : param, n)
+        }
       }
     }
   })
 
-  const containsOtherCall = (expr: TSESTree.Node): boolean =>
-    allCalls.some(other => {
-      if (other === call) return false
-      return containsNode(expr, other.node) || (other.topNode !== undefined && containsNode(expr, other.topNode))
-    })
+  const resolveDeclScope = (name: string, startScope: TSESTree.Node): TSESTree.Node => {
+    let cur: TSESTree.Node | null = startScope
+    while (cur) {
+      if (declsByScope.get(cur)?.has(name)) return cur
+      cur = parentScope(cur)
+    }
+    return testBody
+  }
 
-  const queue: string[] = []
-  const initialRefs = new Set<string>()
-  collectReferencedIds(callExpr, initialRefs)
-  for (const id of initialRefs) queue.push(id)
+  for (const [name, list] of bindingsByName) {
+    for (const b of list) {
+      if (b.kind === 'assign') b.targetScope = resolveDeclScope(name, b.rawScope)
+    }
+  }
+  for (const [name, list] of mutationsByName) {
+    for (const m of list) {
+      m.targetScope = resolveDeclScope(name, m.rawScope)
+    }
+  }
 
-  const visited = new Set<string>()
+  const otherCallNodes = allCalls
+    .filter(other => other !== call)
+    .map(other => other.topNode ?? other.node)
+
+  const stripOtherCalls = (expr: TSESTree.Node): { text: string; nested: TSESTree.Node[] } => {
+    const nested = otherCallNodes.filter(otherNode => containsNode(expr, otherNode))
+    if (nested.length === 0 || !expr.range) return { text: sliceRange(source, expr), nested }
+    const [baseStart, baseEnd] = expr.range
+    const spans = nested
+      .map(n => n.range)
+      .filter((r): r is [number, number] => Boolean(r))
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    const merged: Array<[number, number]> = []
+    for (const [s, e] of spans) {
+      const prev = merged[merged.length - 1]
+      if (prev && s <= prev[1]) prev[1] = Math.max(prev[1], e)
+      else merged.push([s, e])
+    }
+    let out = ''
+    let cursor = baseStart
+    for (const [s, e] of merged) {
+      if (s > cursor) out += source.slice(cursor, s)
+      out += ' '
+      cursor = Math.max(cursor, e)
+    }
+    if (cursor < baseEnd) out += source.slice(cursor, baseEnd)
+    return { text: out, nested }
+  }
+
+  const queue: Array<{ name: string; refSite: TSESTree.Node }> = []
+  walkValueIdentifiers(callExpr, id => { queue.push({ name: id.name, refSite: callExpr }) })
+
+  const visited = new Map<string, Set<TSESTree.Node>>()
   let expansions = 0
   while (queue.length > 0 && expansions < 20) {
-    const name = queue.shift()
-    if (!name || visited.has(name)) continue
-    visited.add(name)
+    const item = queue.shift()
+    if (!item) continue
+    const { name, refSite } = item
+    const refStart = refSite.range?.[0] ?? callStart
+    const activeScope = resolveDeclScope(name, nearestScope(refSite, false))
+
+    let seenScopes = visited.get(name)
+    if (seenScopes?.has(activeScope)) continue
+    if (!seenScopes) { seenScopes = new Set(); visited.set(name, seenScopes) }
+    seenScopes.add(activeScope)
 
     const entries = bindingsByName.get(name)
-    if (!entries) continue
-    let latest: { node: TSESTree.Node; init: TSESTree.Node; endPos: number } | null = null
-    for (const entry of entries) {
-      if (entry.endPos <= callStart && (!latest || entry.endPos > latest.endPos)) {
-        latest = entry
+    let latest: ScopedBinding | null = null
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.targetScope === activeScope && entry.endPos <= refStart && (!latest || entry.endPos > latest.endPos)) {
+          latest = entry
+        }
       }
     }
-    if (!latest || containsOtherCall(latest.init)) continue
 
-    expansions++
-    chunks.push(sliceRange(source, latest.node))
-    const nextRefs = new Set<string>()
-    collectReferencedIds(latest.init, nextRefs)
-    for (const ref of nextRefs) {
-      if (!visited.has(ref)) queue.push(ref)
+    let expandedLatest = false
+    if (latest) {
+      const { text: strippedInit, nested } = stripOtherCalls(latest.init)
+      if (nested.length === 0) {
+        expansions++
+        expandedLatest = true
+        chunks.push(sliceRange(source, latest.node))
+        walkValueIdentifiers(latest.init, id => { queue.push({ name: id.name, refSite: latest.init }) })
+      } else if (EXPLICIT_AUTH_HEADER_RE.test(strippedInit)) {
+        expansions++
+        expandedLatest = true
+        chunks.push(`${latest.name} = ${strippedInit}`)
+        walkValueIdentifiers(latest.init, id => {
+          if (!nested.some(n => containsNode(n, id))) {
+            queue.push({ name: id.name, refSite: latest.init })
+          }
+        })
+      }
+    }
+
+    const muts = mutationsByName.get(name)
+    if (muts) {
+      const lowerBound = latest ? latest.endPos : 0
+      for (const mut of muts) {
+        if (mut.targetScope !== activeScope || mut.endPos > refStart || mut.endPos < lowerBound) continue
+        const { text: strippedMut, nested } = stripOtherCalls(mut.node)
+        if (nested.length === 0) {
+          if (!expandedLatest) expansions++
+          chunks.push(sliceRange(source, mut.node))
+          walkValueIdentifiers(mut.exprNode, id => { queue.push({ name: id.name, refSite: mut.exprNode }) })
+        } else if (EXPLICIT_AUTH_HEADER_RE.test(strippedMut)) {
+          if (!expandedLatest) expansions++
+          chunks.push(strippedMut)
+        }
+      }
     }
   }
 

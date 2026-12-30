@@ -1,10 +1,10 @@
-import { parse, type TSESTree } from '@typescript-eslint/typescript-estree'
+import { parse } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage, Issue } from '../types.js'
 import { noHardWait } from '../rules/no-hard-wait.js'
 import { noAssertion } from '../rules/no-assertion.js'
 import { noCssSelector } from '../rules/no-css-selector.js'
 import { noGenericName } from '../rules/no-generic-name.js'
-import { missingAwait } from '../rules/missing-await.js'
+import { collectPlaywrightVars, missingAwait } from '../rules/missing-await.js'
 import { playwrightTestOnly } from '../rules/playwright-test-only.js'
 import { playwrightConditionalInTest } from '../rules/playwright-conditional-in-test.js'
 import { playwrightHardcodedTimeout } from '../rules/playwright-hardcoded-timeout.js'
@@ -23,37 +23,8 @@ import { overmockedE2e } from '../rules/overmocked-e2e.js'
 import { countPlaywrightTests, extractReceiverTypes, extractTestCases } from './playwright-model.js'
 import { extractPlaywrightEndpoints } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
-import { isSkippedDescribeCall } from './ts-ast-utils.js'
+import { traverseActiveAst, walkActiveTests } from './ts-ast-utils.js'
 import type { TsProjectIndex } from './ts-project.js'
-
-const SKIP_AST_KEYS = new Set(['parent', 'loc', 'range', 'tokens', 'comments'])
-
-function isAstNode(val: unknown): val is TSESTree.Node {
-  return typeof val === 'object' && val !== null && typeof (val as { type?: unknown }).type === 'string'
-}
-
-function traverseActiveAst(
-  root: TSESTree.Node,
-  enter: (node: TSESTree.Node, parent: TSESTree.Node | undefined) => void
-): void {
-  const visit = (node: TSESTree.Node, parent: TSESTree.Node | undefined): void => {
-    if (isSkippedDescribeCall(node)) return
-    enter(node, parent)
-    const record = node as unknown as Record<string, unknown>
-    for (const key of Object.keys(record)) {
-      if (SKIP_AST_KEYS.has(key)) continue
-      const child = record[key]
-      if (Array.isArray(child)) {
-        for (const item of child) {
-          if (isAstNode(item)) visit(item, node)
-        }
-      } else if (isAstNode(child)) {
-        visit(child, node)
-      }
-    }
-  }
-  visit(root, undefined)
-}
 
 export interface PlaywrightParseOutput {
   issues: Issue[]
@@ -73,22 +44,27 @@ export function parsePlaywrightDetailed(
   })
 
   const fileReceiverTypes = extractReceiverTypes(ast)
+  const playwrightVars = collectPlaywrightVars(ast)
   const issues: Issue[] = []
 
   // Per-node rules — run on every active AST node, pruning entire skipped-describe subtrees
   traverseActiveAst(ast, (node, parent) => {
     issues.push(...noHardWait(node))
-    issues.push(...noAssertion(node, tsIndex, fileReceiverTypes))
     issues.push(...noCssSelector(node))
     issues.push(...noGenericName(node))
-    issues.push(...missingAwait(node, parent))
+    issues.push(...missingAwait(node, parent, playwrightVars))
     issues.push(...playwrightTestOnly(node))
-    issues.push(...playwrightConditionalInTest(node))
     issues.push(...playwrightHardcodedTimeout(node))
     issues.push(...tautologicalAssertion(node))
     issues.push(...broadStatusAssertion(node))
     issues.push(...overmockedE2e(node))
     issues.push(...swallowedError(node, parent, source))
+  })
+
+  // Per-active-test rules — invoke stateless rules directly on each active test call
+  walkActiveTests(ast, { includeSpecify: false }, callNode => {
+    issues.push(...noAssertion(callNode, tsIndex, fileReceiverTypes))
+    issues.push(...playwrightConditionalInTest(callNode))
   })
 
   // Source-level rules (regex on raw text)

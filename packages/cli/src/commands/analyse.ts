@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'fs'
+import { readFileSync, statSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { loadJunitResults } from '../junit.js'
@@ -11,7 +11,7 @@ import { collectFailedRelFiles, createDirectoryScopeMatcher, partitionWithBaseli
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { isInsideBoundary } from '../utils/walk.js'
-import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, writeReportFile } from './shared.js'
+import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, resolveDefaultTargetPath, writeReportFile } from './shared.js'
 
 const USAGE = `Usage: testpulse [path] [options]
 
@@ -87,8 +87,15 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     'json-output': { type: 'string' },
     'sarif-output': { type: 'string' },
     'changed-since': { type: 'string' },
+    version: { type: 'boolean', short: 'v' },
     help: { type: 'boolean', short: 'h' }
   }, USAGE)
+
+  if (values.version) {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: string }
+    console.log(pkg.version ?? '0.0.0')
+    return
+  }
 
   if (values.help) {
     console.log(USAGE)
@@ -140,7 +147,7 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     process.exit(2)
   }
 
-  const targetArg = positionals[0] ?? (existsSync(path.resolve(process.cwd(), './e2e')) ? './e2e' : '.')
+  const targetArg = positionals[0] ?? resolveDefaultTargetPath()
   // resolved through symlinks, like the git root that report paths are made relative to
   const absolutePath = canonical(path.resolve(process.cwd(), targetArg))
 
@@ -184,9 +191,15 @@ export async function runAnalyse(argv: string[]): Promise<void> {
           ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
 
       if (baselinePath) {
+        const fingerprintBase = outcome.config.configDir
+          ? path.dirname(outcome.config.configDir)
+          : (gitRoot(absolutePath) ?? reportRoot(absolutePath))
         let baseline: BaselineFile | null
         try {
-          baseline = await readBaselineFile(baselinePath)
+          baseline = await readBaselineFile(
+            baselinePath,
+            explicitBaselineFile ? undefined : { rootBoundary: fingerprintBase }
+          )
         } catch (err) {
           console.error(oneLine(redactSecrets(err instanceof Error ? err.message : String(err))))
           process.exit(2)

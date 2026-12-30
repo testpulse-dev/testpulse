@@ -1,3 +1,4 @@
+import { advanceLiteral, type LexState } from '../security/classify.js'
 import type { Issue } from '../types.js'
 
 const EXPECT_ASSERT_RE = /^(?:await[ \t]+)?expect[ \t]*\(/
@@ -12,66 +13,14 @@ function classifyCommentedAssertion(segment: string): 'expect' | 'cypress' | nul
 }
 
 export function commentedOutAssertion(source: string): Issue[] {
+  if (!source.includes('//') && !source.includes('/*')) return []
   const issues: Issue[] = []
-  const lines = source.split(/\r?\n/)
-  let inBlockComment = false
+  const lexState: LexState = { noRegexUntil: 0 }
+  let lineNo = 1
+  let seenCodeBefore = false
+  let matchKind: 'expect' | 'cypress' | null = null
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    let j = 0
-    let seenCodeBefore = false
-    let matchKind: 'expect' | 'cypress' | null = null
-
-    while (j < line.length) {
-      if (inBlockComment) {
-        const end = line.indexOf('*/', j)
-        const segment = end === -1 ? line.slice(j) : line.slice(j, end)
-        if (!matchKind) matchKind = classifyCommentedAssertion(segment)
-        if (end === -1) {
-          j = line.length
-        } else {
-          inBlockComment = false
-          j = end + 2
-        }
-        continue
-      }
-
-      const ch = line[j]
-      if (ch === ' ' || ch === '\t') {
-        j++
-        continue
-      }
-
-      // Skip single-line string / template literals so '/* expect(x) */' is never treated as a comment
-      if (ch === "'" || ch === '"' || ch === '`') {
-        seenCodeBefore = true
-        j++
-        while (j < line.length) {
-          if (line[j] === '\\' && j + 1 < line.length) { j += 2; continue }
-          if (line[j] === ch) { j++; break }
-          j++
-        }
-        continue
-      }
-
-      if (ch === '/' && line[j + 1] === '/') {
-        if (!seenCodeBefore && !matchKind) {
-          const rest = line.slice(j + 2).replace(/^\/+/, '')
-          matchKind = classifyCommentedAssertion(rest)
-        }
-        break
-      }
-
-      if (ch === '/' && line[j + 1] === '*') {
-        inBlockComment = true
-        j += 2
-        continue
-      }
-
-      seenCodeBefore = true
-      j++
-    }
-
+  const flushLine = () => {
     if (matchKind) {
       issues.push({
         rule: 'commented-out-assertion',
@@ -79,12 +28,94 @@ export function commentedOutAssertion(source: string): Issue[] {
         message: matchKind === 'cypress'
           ? 'Commented-out Cypress assertion — assertion is not running'
           : 'Commented-out expect() — assertion is not running',
-        line: i + 1,
+        line: lineNo,
         category: 'ai-slop',
         suggestion: 'Uncomment or delete this assertion'
       })
+      matchKind = null
     }
   }
 
+  let i = 0
+  while (i < source.length) {
+    const ch = source[i]
+
+    if (ch === '\n') {
+      flushLine()
+      lineNo++
+      seenCodeBefore = false
+      i++
+      continue
+    }
+
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++
+      continue
+    }
+
+    if (ch === '/' && source[i + 1] === '/') {
+      const nl = source.indexOf('\n', i + 2)
+      const end = nl === -1 ? source.length : nl
+      if (!seenCodeBefore && !matchKind) {
+        const rest = source.slice(i + 2, end).replace(/^\/+/, '')
+        matchKind = classifyCommentedAssertion(rest)
+      }
+      i = end
+      continue
+    }
+
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2
+      while (i < source.length) {
+        const endStar = source.indexOf('*/', i)
+        const nl = source.indexOf('\n', i)
+        if (endStar !== -1 && (nl === -1 || endStar < nl)) {
+          if (!matchKind) matchKind = classifyCommentedAssertion(source.slice(i, endStar))
+          i = endStar + 2
+          break
+        }
+        if (nl !== -1) {
+          if (!matchKind) matchKind = classifyCommentedAssertion(source.slice(i, nl))
+          flushLine()
+          lineNo++
+          seenCodeBefore = false
+          i = nl + 1
+          continue
+        }
+        if (!matchKind) matchKind = classifyCommentedAssertion(source.slice(i))
+        i = source.length
+        break
+      }
+      continue
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`' || ch === '/') {
+      const litEnd = advanceLiteral(
+        source,
+        i,
+        { tripleQuotes: false, regexLiterals: true, templateLiterals: true },
+        lexState
+      )
+      if (litEnd !== null) {
+        if (ch === '`') {
+          let nl = source.indexOf('\n', i + 1)
+          while (nl !== -1 && nl < litEnd) {
+            flushLine()
+            lineNo++
+            seenCodeBefore = false
+            nl = source.indexOf('\n', nl + 1)
+          }
+        }
+        seenCodeBefore = true
+        i = litEnd
+        continue
+      }
+    }
+
+    seenCodeBefore = true
+    i++
+  }
+
+  flushLine()
   return issues
 }

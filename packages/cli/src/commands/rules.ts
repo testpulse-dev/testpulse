@@ -15,7 +15,6 @@ const VALID_FRAMEWORKS = new Set<RuleFramework>([
 const VALID_CATEGORIES = new Set<RuleCategory>([
   'ai-slop',
   'security-hygiene',
-  'security-coverage',
   'ai-app'
 ])
 

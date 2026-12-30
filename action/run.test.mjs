@@ -903,3 +903,59 @@ test('v0.6.2 integration smoke: real CLI via TP_LOCAL_CLI analyses tests + OpenA
     if (preservedSarifDir) rmSync(preservedSarifDir, { recursive: true, force: true })
   }
 })
+
+test('100% parseError report fails closed under default inputs while partial parse errors and empty suites do not', async () => {
+  const mkCustomRunner = (customReport) => (cmd, args) => {
+    if (cmd === 'npm') return { code: 0, stdout: '', stderr: '' }
+    const j = args.indexOf('--json-output')
+    if (j >= 0) writeFileSync(args[j + 1], JSON.stringify(customReport))
+    return { code: 0, stdout: `Quality score: ${customReport.score}/100\n`, stderr: '' }
+  }
+
+  // 1. All files failed to parse -> fails closed even with default min-score: 0 and 0 criticals
+  for (const envExtra of [{}, { TP_FAIL_ON_CRITICAL: 'false', TP_MIN_SCORE: '0' }]) {
+    const f = fakes()
+    const allBroken = {
+      score: 0,
+      files: [
+        { file: 'a.spec.ts', parseError: 'Unexpected token', issues: [] },
+        { file: 'b.spec.ts', parseError: 'Syntax error', issues: [] }
+      ]
+    }
+    const state = await main(
+      { GITHUB_OUTPUT: '/out', GITHUB_STEP_SUMMARY: '/sum', ...envExtra },
+      { ...f.deps, run: mkCustomRunner(allBroken) }
+    )
+    assert.equal(state.exitCode, 1)
+    assert.ok(
+      f.lines.includes('::error::All 2 analysed test file(s) failed to parse'),
+      `expected fail-closed parseError message, got:\n${f.lines.join('\n')}`
+    )
+    assert.match(f.files.get('/out') ?? '', /score=0\ncritical=0\n/)
+    assert.match(f.files.get('/sum') ?? '', /quality score 0\/100/)
+  }
+
+  // 2. Partial parse error (1 of 2 files) -> does not trip the 100%-parse-failure gate
+  {
+    const f = fakes()
+    const partial = {
+      score: 100,
+      files: [
+        { file: 'a.spec.ts', parseError: 'Unexpected token', issues: [] },
+        { file: 'b.spec.ts', issues: [] }
+      ]
+    }
+    const state = await main({}, { ...f.deps, run: mkCustomRunner(partial) })
+    assert.equal(state.exitCode, 0)
+    assert.equal(f.lines.some(l => l.includes('failed to parse')), false)
+  }
+
+  // 3. Empty files list -> does not trip the 100%-parse-failure gate
+  {
+    const f = fakes()
+    const empty = { score: 100, files: [] }
+    const state = await main({}, { ...f.deps, run: mkCustomRunner(empty) })
+    assert.equal(state.exitCode, 0)
+    assert.equal(f.lines.some(l => l.includes('failed to parse')), false)
+  }
+})

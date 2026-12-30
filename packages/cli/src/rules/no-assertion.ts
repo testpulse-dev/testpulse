@@ -153,8 +153,6 @@ function evaluateWithIndex(
   return { asserting, resolvedNone }
 }
 
-const handledByProgram = new WeakSet<TSESTree.CallExpression>()
-
 function checkTestNoAssertion(
   call: TSESTree.CallExpression,
   tsIndex?: TsProjectIndex,
@@ -211,20 +209,13 @@ export function noAssertion(
   fileReceiverTypes?: Map<string, string>
 ): Issue[] {
   if (node.type === 'Program') {
-    simpleTraverse(node, {
-      enter(n) {
-        if (n.type === 'CallExpression' && isTestCall(n, { includeSpecify: false })) {
-          handledByProgram.add(n)
-        }
-      }
-    })
     const issues: Issue[] = []
     walkActiveTests(node, { includeSpecify: false }, call => {
       issues.push(...checkTestNoAssertion(call, tsIndex, fileReceiverTypes))
     })
     return issues
   }
-  if (node.type !== 'CallExpression' || handledByProgram.has(node)) return []
+  if (node.type !== 'CallExpression') return []
   if (!isTestCall(node, { includeSpecify: false })) return []
   return checkTestNoAssertion(node, tsIndex, fileReceiverTypes)
 }

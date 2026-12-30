@@ -4,16 +4,28 @@ import {
   deleteProjectDoc,
   fetchBranchComparison,
   fetchBranches,
+  fetchCoverage,
+  fetchCoverageHistory,
+  fetchCoverageTrend,
   fetchDigest,
+  fetchFlaky,
+  fetchGapSuggestions,
   fetchHealth,
   fetchHealthTrend,
   fetchIgnores,
   fetchProjectDocs,
-  fetchRuns
+  fetchRuns,
+  fetchSlowest
 } from '../src/api.js'
-import { canEnterDashboard, isDemoReadOnly, shouldShowAdminFeatures, type SessionState } from '../src/auth.js'
+import {
+  canEnterDashboard,
+  createRequestScope,
+  initialViewForSession,
+  shouldShowAdminFeatures,
+  type SessionState
+} from '../src/auth.js'
 
-test('all dashboard, branch, digest, and docs API helpers forward AbortSignal and reject when aborted mid-flight', async () => {
+test('all dashboard, coverage, flaky, branch, digest, and docs API helpers forward AbortSignal and reject when aborted mid-flight', async () => {
   const origFetch = globalThis.fetch
   const seenSignals: Array<AbortSignal | null | undefined> = []
 
@@ -44,7 +56,19 @@ test('all dashboard, branch, digest, and docs API helpers forward AbortSignal an
         flakyTop: [],
         slowestTop: [],
         newSuggestionCount: 0,
-        docs: []
+        docs: [],
+        stats: { totalTargets: 0, coveredCount: 0, uncoveredCount: 0, coveragePercent: 0, orphanCount: 0 },
+        covered: [],
+        uncovered: [],
+        byDomain: [],
+        orphans: [],
+        history: [],
+        suggestions: [],
+        flaky: [],
+        minRuns: 3,
+        totalScenariosTracked: 0,
+        slowest: [],
+        totalTimeInSampleMs: 0
       }),
       { status: 200, headers: { 'content-type': 'application/json' } }
     )
@@ -61,8 +85,14 @@ test('all dashboard, branch, digest, and docs API helpers forward AbortSignal an
     await fetchDigest('alpha', 7, active.signal)
     await fetchProjectDocs('alpha', active.signal)
     await deleteProjectDoc('alpha', 'doc-1', active.signal)
+    await fetchCoverage('alpha', active.signal)
+    await fetchCoverageTrend('alpha', active.signal)
+    await fetchCoverageHistory('alpha', active.signal)
+    await fetchGapSuggestions('alpha', active.signal)
+    await fetchFlaky('alpha', active.signal)
+    await fetchSlowest('alpha', active.signal)
 
-    assert.equal(seenSignals.length, 9)
+    assert.equal(seenSignals.length, 15)
     for (const sig of seenSignals) {
       assert.equal(sig, active.signal, 'each API helper must forward AbortSignal to fetch')
     }
@@ -73,105 +103,87 @@ test('all dashboard, branch, digest, and docs API helpers forward AbortSignal an
     await assert.rejects(fetchBranchComparison('alpha', 'main', 'feat', aborted.signal), err => err instanceof Error && err.name === 'AbortError')
     await assert.rejects(fetchDigest('alpha', 7, aborted.signal), err => err instanceof Error && err.name === 'AbortError')
     await assert.rejects(fetchProjectDocs('alpha', aborted.signal), err => err instanceof Error && err.name === 'AbortError')
+    await assert.rejects(fetchCoverage('alpha', aborted.signal), err => err instanceof Error && err.name === 'AbortError')
+    await assert.rejects(fetchFlaky('alpha', aborted.signal), err => err instanceof Error && err.name === 'AbortError')
   } finally {
     globalThis.fetch = origFetch
   }
 })
 
-test('authenticated admin sessions enter dashboard with admin features enabled; unauthenticated sessions do not', () => {
+test('initialViewForSession routes authenticated admins and demo sessions to dashboard, and unauthenticated sessions to about', () => {
   const admin: SessionState = { configured: true, authenticated: true }
   const unauthed: SessionState = { configured: true, authenticated: false }
   const demo: SessionState = { configured: false, authenticated: false, demoReadOnly: true }
 
-  const resolveLandingView = (s: SessionState): 'about' | 'dashboard' =>
-    isDemoReadOnly(s) || s.authenticated ? 'dashboard' : 'about'
-
   assert.equal(canEnterDashboard(admin), true)
   assert.equal(shouldShowAdminFeatures(admin), true)
-  assert.equal(resolveLandingView(admin), 'dashboard')
+  assert.equal(initialViewForSession(admin), 'dashboard')
 
   assert.equal(canEnterDashboard(unauthed), false)
-  assert.equal(resolveLandingView(unauthed), 'about')
+  assert.equal(initialViewForSession(unauthed), 'about')
+  assert.equal(initialViewForSession(null), 'about')
+  assert.equal(initialViewForSession(undefined), 'about')
 
   assert.equal(canEnterDashboard(demo), true)
   assert.equal(shouldShowAdminFeatures(demo), false)
-  assert.equal(resolveLandingView(demo), 'dashboard')
+  assert.equal(initialViewForSession(demo), 'dashboard')
 })
 
-test('generation-scoped token handlers ignore stale alpha token minting and revocation after switching to beta', async () => {
-  let selectedProject: string | null = 'alpha'
-  let scopeGen = 1
-  let displayedToken: string | null = null
-  let displayedTokens: string[] = ['alpha-t1']
+test('createRequestScope invalidates stale guards and aborts superseded fetches across project switches, deletes, and unmount', () => {
+  const scope = createRequestScope<string>()
+  assert.equal(scope.currentKey(), null)
 
-  function selectProject(next: string | null) {
-    selectedProject = next
-    scopeGen++
-    displayedToken = null
-    displayedTokens = []
-  }
+  // Select alpha and start an in-flight fetch + capture guard for an async mutation
+  const alphaGuard = scope.select('alpha')
+  assert.equal(scope.currentKey(), 'alpha')
+  assert.equal(alphaGuard.key, 'alpha')
+  assert.equal(alphaGuard.isCurrent(), true)
 
-  let resolveAlphaMint!: (token: string) => void
-  const alphaMintPending = new Promise<string>(r => { resolveAlphaMint = r })
+  const alphaFetch1 = scope.beginFetch(alphaGuard)
+  assert.equal(alphaFetch1.controller.signal.aborted, false)
+  assert.equal(alphaFetch1.isCurrent(), true)
 
-  async function generateToken(mint: () => Promise<string>, reload: (slug: string) => Promise<string[]>) {
-    const targetSlug = selectedProject
-    if (!targetSlug) return
-    const scope = scopeGen
-    displayedToken = null
-    const minted = await mint()
-    if (scopeGen !== scope || selectedProject !== targetSlug) return
-    displayedToken = minted
-    const list = await reload(targetSlug)
-    if (scopeGen !== scope || selectedProject !== targetSlug) return
-    displayedTokens = list
-  }
+  // Starting a second fetch in the same scope aborts the first fetch and marks it non-current
+  const alphaFetch2 = scope.beginFetch(alphaGuard)
+  assert.equal(alphaFetch1.controller.signal.aborted, true)
+  assert.equal(alphaFetch1.isCurrent(), false)
+  assert.equal(alphaFetch2.controller.signal.aborted, false)
+  assert.equal(alphaFetch2.isCurrent(), true)
+  assert.equal(alphaGuard.isCurrent(), true)
 
-  const inFlightAlpha = generateToken(
-    () => alphaMintPending,
-    async () => ['alpha-t1', 'alpha-t2']
-  )
+  // Capture a guard for an in-flight token mint on alpha
+  const mintGuard = scope.capture()
+  assert.equal(mintGuard.key, 'alpha')
+  assert.equal(mintGuard.isCurrent(), true)
 
-  // User switches from alpha to beta while alpha POST is still in-flight
-  selectProject('beta')
-  displayedTokens = ['beta-t1']
+  // User switches to beta while alpha fetch and mint are still in flight
+  const betaGuard = scope.select('beta')
+  assert.equal(scope.currentKey(), 'beta')
+  assert.equal(alphaFetch2.controller.signal.aborted, true)
+  assert.equal(alphaFetch2.isCurrent(), false)
+  assert.equal(alphaGuard.isCurrent(), false)
+  assert.equal(mintGuard.isCurrent(), false)
+  assert.equal(betaGuard.isCurrent(), true)
 
-  resolveAlphaMint('tp_alpha_secret_token')
-  await inFlightAlpha
+  // Re-selecting beta advances generation so older beta guards become stale
+  const betaGuard2 = scope.select('beta')
+  assert.equal(betaGuard.isCurrent(), false)
+  assert.equal(betaGuard2.isCurrent(), true)
 
-  assert.equal(selectedProject, 'beta')
-  assert.equal(displayedToken, null, 'stale alpha token must never render under beta')
-  assert.deepEqual(displayedTokens, ['beta-t1'], 'stale alpha token list must never overwrite beta')
-})
+  // Deleting selected project (select(null)) aborts active fetch and invalidates guard
+  const betaFetch = scope.beginFetch(betaGuard2)
+  scope.select(null)
+  assert.equal(scope.currentKey(), null)
+  assert.equal(betaFetch.controller.signal.aborted, true)
+  assert.equal(betaFetch.isCurrent(), false)
+  assert.equal(betaGuard2.isCurrent(), false)
 
-test('closing a panel while a fetch is aborted resets loading state explicitly', async () => {
-  let open = true
-  let loading = false
-  let controller: AbortController | null = null
-  let finishFetch!: () => void
-
-  function runEffect() {
-    controller?.abort()
-    if (!open) {
-      loading = false
-      return
-    }
-    const next = new AbortController()
-    controller = next
-    loading = true
-    void new Promise<void>(r => { finishFetch = r }).then(() => {
-      if (!next.signal.aborted) loading = false
-    })
-  }
-
-  runEffect()
-  assert.equal(loading, true)
-
-  // User closes panel before fetch resolves
-  open = false
-  runEffect()
-  assert.equal(loading, false, 'closing panel must clear loading even though aborted promise skips finally')
-  finishFetch()
-  await Promise.resolve()
-  assert.equal(loading, false)
+  // dispose() on unmount aborts active fetch and invalidates guard
+  const gammaGuard = scope.select('gamma')
+  const gammaFetch = scope.beginFetch(gammaGuard)
+  scope.dispose()
+  assert.equal(scope.currentKey(), null)
+  assert.equal(gammaFetch.controller.signal.aborted, true)
+  assert.equal(gammaFetch.isCurrent(), false)
+  assert.equal(gammaGuard.isCurrent(), false)
 })

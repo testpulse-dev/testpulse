@@ -41,7 +41,7 @@ npx testpulse rules [--framework playwright|cypress|vitest|jest|karate|cucumber|
 
 ### Supported frameworks
 
-- **Playwright** (`*.spec.ts`, `*.spec.tsx`, or `@playwright/test` imports) with cross-file TypeScript/JavaScript Page Object & helper resolution
+- **Playwright** (`@playwright/test` imports, custom-fixture specs, and Playwright cues such as `page.*`, `locator()`, or `{ page, request, context, browser }` across `*.{spec,test,e2e,pw,api,int}.{ts,tsx,js,jsx}` files; plain Jest/Vitest `.spec.ts` unit tests without HTTP calls or Playwright cues are skipped unless `scanUnitTests: true`) with cross-file TypeScript/JavaScript Page Object & helper resolution
 - **Cypress** (`*.cy.{ts,tsx,js,jsx}`, `'cypress'` imports, or `cy.*` inside `it`/`describe`)
 - **Vitest / Jest API tests** (`supertest`, `fetch`, `axios`, `ky`); plain unit tests without an HTTP layer are skipped unless `scanUnitTests: true` is set in `.testpulse/config.json` (see [docs/CONFIG.md](CONFIG.md))
 - **Karate** (`.feature`), **Cucumber** (TS & Java steps), **Selenium** (Java), and **REST Assured** (Java, extracted for `security-coverage`)

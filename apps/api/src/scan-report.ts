@@ -1,6 +1,5 @@
 import path from 'node:path'
-import { redactSecrets as defaultRedactSecrets } from 'testpulse/utils/redact'
-import type { CliEngine } from './cli-modules.js'
+import { redactSecrets as defaultRedactSecrets, type CliEngine } from './cli-modules.js'
 
 type Outcome = Awaited<ReturnType<CliEngine['analyzeDirectory']>>
 

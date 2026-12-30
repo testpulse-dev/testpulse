@@ -48,6 +48,7 @@ export function BranchCompare({ project }: { project: string }) {
   useEffect(() => {
     if (!open || !project || !base || !compare || base === compare) { setReport(null); setLoading(false); return }
     const controller = new AbortController()
+    setReport(null)
     setLoading(true)
     setError(null)
     fetchBranchComparison(project, base, compare, controller.signal)

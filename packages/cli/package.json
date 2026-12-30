@@ -86,7 +86,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node scripts/clean.mjs && tsc",
+    "build": "node scripts/clean.mjs && tsc && node scripts/strip-dist-comments.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node scripts/run-tests.mjs",
     "dev": "tsc --watch",

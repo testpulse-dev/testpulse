@@ -624,54 +624,57 @@ test('karate: captures multi-line, single-line, and step-inline """ docStrings w
 })
 
 test('karate-project: distinct """ docstring payloads prevent karate-duplicate-scenario FP while identical payloads still flag', async () => {
+  const distinctSource = [
+    'Feature: Validation payloads',
+    '  Scenario: rejects missing email',
+    "    Given url 'https://api.example.com/orders'",
+    '    And request',
+    '      """',
+    '      { "name": "Ada", "amount": 10 }',
+    '      """',
+    '    When method post',
+    '    Then status 400',
+    '',
+    '  Scenario: rejects negative amount',
+    "    Given url 'https://api.example.com/orders'",
+    '    And request',
+    '      """',
+    '      { "email": "ada@example.com", "amount": -5 }',
+    '      """',
+    '    When method post',
+    '    Then status 400'
+  ].join('\r\n')
+  const identicalSource = [
+    'Feature: True duplicate payloads',
+    '  Scenario: duplicate copy one',
+    "    Given url 'https://api.example.com/orders'",
+    '    And request',
+    '      """',
+    '      { "email": "dup@example.com", "amount": -1 }',
+    '      """',
+    '    When method post',
+    '    Then status 400',
+    '',
+    '  Scenario: duplicate copy two',
+    "    Given url 'https://api.example.com/orders'",
+    '    And request',
+    '      """',
+    '        { "email": "dup@example.com",   "amount": -1 }',
+    '      """',
+    '    When method post',
+    '    Then status 400'
+  ].join('\n')
+
   await withTempProject({
-    'distinct-payloads.feature': [
-      'Feature: Validation payloads',
-      '  Scenario: rejects missing email',
-      "    Given url 'https://api.example.com/orders'",
-      '    And request',
-      '      """',
-      '      { "name": "Ada", "amount": 10 }',
-      '      """',
-      '    When method post',
-      '    Then status 400',
-      '',
-      '  Scenario: rejects negative amount',
-      "    Given url 'https://api.example.com/orders'",
-      '    And request',
-      '      """',
-      '      { "email": "ada@example.com", "amount": -5 }',
-      '      """',
-      '    When method post',
-      '    Then status 400'
-    ].join('\r\n'),
-    'identical-payloads.feature': [
-      'Feature: True duplicate payloads',
-      '  Scenario: duplicate copy one',
-      "    Given url 'https://api.example.com/orders'",
-      '    And request',
-      '      """',
-      '      { "email": "dup@example.com", "amount": -1 }',
-      '      """',
-      '    When method post',
-      '    Then status 400',
-      '',
-      '  Scenario: duplicate copy two',
-      "    Given url 'https://api.example.com/orders'",
-      '    And request',
-      '      """',
-      '        { "email": "dup@example.com",   "amount": -1 }',
-      '      """',
-      '    When method post',
-      '    Then status 400'
-    ].join('\n')
+    'distinct-payloads.feature': distinctSource,
+    'identical-payloads.feature': identicalSource
   }, async (dir) => {
     const distinctPath = path.join(dir, 'distinct-payloads.feature')
     const identicalPath = path.join(dir, 'identical-payloads.feature')
     const ctx = await buildKarateContext([distinctPath, identicalPath])
 
     const distinctFeat = ctx.getFeature!(distinctPath)!
-    const distinctIssues = parseKarate('', distinctPath, ctx)
+    const distinctIssues = parseKarate(distinctSource, distinctPath, ctx)
     assert.deepEqual(
       ctx.findDuplicatesFor(distinctPath, distinctFeat.scenarios[0].line),
       [],
@@ -689,7 +692,7 @@ test('karate-project: distinct """ docstring payloads prevent karate-duplicate-s
     )
 
     const identicalFeat = ctx.getFeature!(identicalPath)!
-    const identicalIssues = parseKarate('', identicalPath, ctx)
+    const identicalIssues = parseKarate(identicalSource, identicalPath, ctx)
     assert.equal(
       ctx.findDuplicatesFor(identicalPath, identicalFeat.scenarios[0].line).length,
       1,
@@ -700,4 +703,115 @@ test('karate-project: distinct """ docstring payloads prevent karate-duplicate-s
       2
     )
   })
+})
+
+// ── 8. R2 Audit Remediation: REST Assured ReDoS/Auth/Spec, Karate Quotes, Selenium 3-arg ─
+
+test('R2 #7: rest-assured extractCallArgs is linear-time (no ReDoS on unclosed or nested calls)', () => {
+  const unclosedGet = `import static io.restassured.RestAssured.given;\nclass A { @Test void t() { given()${'.get('.repeat(10_000)}; } }`
+  const unclosedEq = `import static io.restassured.RestAssured.given;\nclass A { @Test void t() { Response r = given().get("/a"); ${'assertEquals('.repeat(8_000)}; } }`
+  const nestedBalanced = `import static io.restassured.RestAssured.given;\nclass A { @Test void t() { given()${'.get('.repeat(5_000)}${')'.repeat(5_000)}; } }`
+
+  for (const [label, payload] of [['unclosed .get(', unclosedGet], ['unclosed assertEquals(', unclosedEq], ['nested balanced .get(', nestedBalanced]]) {
+    const t0 = performance.now()
+    extractRestAssuredEndpoints(payload, 'ReDoSTest.java')
+    const elapsed = performance.now() - t0
+    assert.ok(elapsed < 100, `rest-assured ${label} took ${elapsed.toFixed(1)}ms (expected < 100ms)`)
+  }
+})
+
+test('R2 #7: rest-assured isolates per-call auth in multi-call methods and tracks separate RequestSpecification declarations', () => {
+  const src = `
+import io.restassured.response.Response;
+import io.restassured.specification.RequestSpecification;
+import org.junit.jupiter.api.Test;
+import static io.restassured.RestAssured.given;
+
+public class MultiCallAuthTest {
+  @Test
+  void rejectsUnauthenticatedAccessAfterAuthedSetup() {
+    String id = given().auth().oauth2("admin-tok").body("{}").when().post("/orders").then().statusCode(201).extract().path("id");
+    given().when().get("/orders/" + id).then().statusCode(403);
+  }
+
+  @Test
+  void otherUserCannotReadOrderWithSpec() {
+    String id = given().header("Authorization", "Bearer userA").when().post("/orders").then().statusCode(201).extract().path("id");
+    RequestSpecification userBSpec;
+    userBSpec = given().basePath("/api/v3").header("Authorization", "Bearer userB");
+    userBSpec.get("/orders/" + id).then().statusCode(404);
+  }
+
+  @Test
+  void separateRequestSpecDeclarationBasePath() {
+    RequestSpecification spec;
+    spec = given().basePath("/api/v4");
+    spec.get("/items").then().statusCode(200);
+  }
+}
+`
+  const eps = extractRestAssuredEndpoints(src, 'MultiCallAuthTest.java')
+  assert.deepEqual(
+    eps.map(e => `${e.verb} ${e.path} ${e.status} [${(e.kinds ?? []).join(',')}]`),
+    [
+      'POST /orders 201 [happy]',
+      'GET /orders/:id 403 [unauth]',
+      'POST /orders 201 [happy]',
+      'GET /api/v3/orders/:id 404 [cross-user]',
+      'GET /api/v4/items 200 [happy]'
+    ]
+  )
+})
+
+test('R2 #7: karate ignores triple-quotes inside quoted strings and comments without swallowing following scenarios', () => {
+  const src = [
+    'Feature: Quoted triple quotes',
+    '  Scenario: string literals and comments with triple quotes',
+    "    Given url 'https://api.example.com/orders'",
+    `    * def q = '"""'`,
+    `    * def d = "prefix \\"\\"\\" suffix"`,
+    '    * def x = 1 # comment with """ inside',
+    '    When method get',
+    '    Then status 200',
+    '',
+    '  Scenario: following scenario stays visible',
+    "    Given url 'https://api.example.com/items'",
+    '    When method get',
+    '    Then status 200'
+  ].join('\n')
+
+  const feat = parseFeature(src)
+  assert.equal(feat.scenarios.length, 2)
+  assert.equal(feat.scenarios[0].steps.length, 6)
+  assert.equal(feat.scenarios[1].name, 'following scenario stays visible')
+  assert.equal(feat.scenarios[1].steps.length, 3)
+})
+
+test('R2 #7: selenium-java catches 3-arg string-literal tautologies without false positives when all 3 differ', () => {
+  const src = `
+import org.junit.jupiter.api.Test;
+import org.openqa.selenium.WebDriver;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+public class ThreeArgTautologyTest {
+  WebDriver driver;
+
+  @Test
+  void checksThreeArgLiterals() {
+    assertEquals("msg", "a", "a");
+    assertEquals("a", "a", "msg");
+    assertEquals("msg", "a", "b");
+    assertEquals("a", "b", "a");
+  }
+}
+`
+  const issues = parseSeleniumJava(src, 'ThreeArgTautologyTest.java')
+    .filter(i => i.rule === 'selenium-tautological-assertion')
+  assert.deepEqual(
+    issues.map(i => ({ line: i.line, severity: i.severity })),
+    [
+      { line: 11, severity: 'critical' },
+      { line: 12, severity: 'critical' }
+    ]
+  )
 })

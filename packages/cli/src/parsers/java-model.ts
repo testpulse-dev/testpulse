@@ -441,12 +441,6 @@ export function parseJava(source: string): JavaFile {
   return { masked, noComments, methods, allMethods, className: cls ? cls[1] : null, disabledRanges }
 }
 
-export function lineOf(text: string, offset: number): number {
-  let l = 1
-  for (let k = 0; k < offset && k < text.length; k++) if (text.charCodeAt(k) === 10) l++
-  return l
-}
-
 /** Source with comments blanked (strings kept); works for any C-style language, template literals are not understood. */
 export function stripComments(source: string): string {
   return scan(source, true)

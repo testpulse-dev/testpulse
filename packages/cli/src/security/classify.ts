@@ -7,7 +7,7 @@ const RESPONSE_STATUS_EQ_RE = /\bresponseStatus\s*==\s*(\d{3})\b/g
 const MATCH_STATUS_SET_RE = /\bmatch\s+\[\s*(\d{3}(?:\s*,\s*\d{3})*)\s*\]\s+contains\s+responseStatus\b/
 const AUTH_HEADER_NAMES = '(?:authorization|cookie|x[-_]?api[-_]?key|x[-_]?auth[-_\\w]*|x[-_]?access[-_]?token|x[-_]?session[-_\\w]*|x[-_]?user[-_\\w]*|x[-_]?csrf[-_\\w]*)'
 const AUTH_RE = new RegExp(
-  `\\bauthorization\\b|\\bbearer\\s|\\bapi[-_]?key\\b|\\bcookie\\b|\\baccess[-_]?token\\b|\\bauth\\w*\\s*=|\\bauth\\s*\\(|(?<![/'"])\\blogin(?:as|with|user)?\\s*\\(|\\btokens?\\b|\\buser[_-]?b\\b|\\bviewer\\b|\\bsession\\b|\\bheader\\s+${AUTH_HEADER_NAMES}\\b|\\bheaders\\s*:\\s*\\{[^}]*['"]?${AUTH_HEADER_NAMES}['"]?\\s*:`,
+  `\\bauthorization\\b|\\bbearer\\s|\\bapi[-_]?key\\b|\\bcookie\\b|\\baccess[-_]?token\\b|\\bauth\\w*\\s{0,10}=|\\bauth\\s{0,10}\\(|(?<![/'"])\\blogin(?:as|with|user)?\\s{0,10}\\(|\\btokens?\\b|\\buser[_-]?b\\b|\\bviewer\\b|\\bsession\\b|\\bheader\\s{1,10}${AUTH_HEADER_NAMES}\\b|\\bheaders\\s{0,10}:\\s{0,10}\\{[^}{]{0,500}['"]?${AUTH_HEADER_NAMES}['"]?\\s{0,10}:`,
   'i'
 )
 const NEGATED_AUTH_RE = /\b(?:no|without|missing|invalid|expired|bad|wrong)\s+(?:auth\w*|tokens?|credentials?|api[-\s]?key|bearer|sessions?|cookies?)\b/gi
@@ -23,6 +23,10 @@ export interface LexOptions {
   templateLiterals?: boolean
 }
 
+export interface LexState {
+  noRegexUntil: number
+}
+
 function canStartRegex(text: string, slashIdx: number): boolean {
   let j = slashIdx - 1
   while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j--
@@ -31,7 +35,9 @@ function canStartRegex(text: string, slashIdx: number): boolean {
   if ('([=,;:!?&|+{}\n~^-*%<>'.includes(ch)) return true
   if (/[A-Za-z_$]/.test(ch)) {
     let start = j
-    while (start > 0 && /[A-Za-z0-9_$]/.test(text[start - 1])) start--
+    const minStart = Math.max(0, j - 6)
+    while (start > minStart && /[A-Za-z0-9_$]/.test(text[start - 1])) start--
+    if (start > 0 && /[A-Za-z0-9_$]/.test(text[start - 1])) return false
     return REGEX_PREFIX_KEYWORDS.has(text.slice(start, j + 1))
   }
   return false
@@ -41,7 +47,8 @@ function canStartRegex(text: string, slashIdx: number): boolean {
  * Advance past a JS/TS template literal starting at `startIdx` (`\``), tracking nested `${ ... }`
  * interpolations, nested template literals, and inner `{ ... }` blocks via an explicit stack.
  */
-export function advanceTemplateLiteral(text: string, startIdx: number): number {
+export function advanceTemplateLiteral(text: string, startIdx: number, state?: LexState): number {
+  const lexState = state ?? { noRegexUntil: 0 }
   const stack: Array<'tpl' | { braces: number }> = ['tpl']
   let i = startIdx + 1
   while (i < text.length && stack.length > 0) {
@@ -66,7 +73,7 @@ export function advanceTemplateLiteral(text: string, startIdx: number): number {
         continue
       }
       if (ch === "'" || ch === '"' || ch === '/') {
-        const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: true, templateLiterals: true })
+        const litEnd = advanceLiteral(text, i, { tripleQuotes: false, regexLiterals: true, templateLiterals: true }, lexState)
         if (litEnd !== null) { i = litEnd; continue }
       }
       if (ch === '{') { top.braces++; i++; continue }
@@ -89,7 +96,8 @@ export function advanceTemplateLiteral(text: string, startIdx: number): number {
 export function advanceLiteral(
   text: string,
   idx: number,
-  opts: Pick<LexOptions, 'tripleQuotes' | 'regexLiterals' | 'templateLiterals'> = {}
+  opts: Pick<LexOptions, 'tripleQuotes' | 'regexLiterals' | 'templateLiterals'> = {},
+  state?: LexState
 ): number | null {
   const ch = text[idx]
   if (opts.tripleQuotes && (ch === '"' || ch === "'") && text.startsWith(ch.repeat(3), idx)) {
@@ -104,7 +112,7 @@ export function advanceLiteral(
   }
 
   if (ch === '`') {
-    if (opts.templateLiterals) return advanceTemplateLiteral(text, idx)
+    if (opts.templateLiterals) return advanceTemplateLiteral(text, idx, state)
     if (opts.templateLiterals === false) return null
     let i = idx + 1
     while (i < text.length) {
@@ -129,12 +137,22 @@ export function advanceLiteral(
     return text.length
   }
 
-  if (opts.regexLiterals && ch === '/' && text[idx + 1] !== '/' && text[idx + 1] !== '*' && canStartRegex(text, idx)) {
+  if (
+    opts.regexLiterals &&
+    ch === '/' &&
+    text[idx + 1] !== '/' &&
+    text[idx + 1] !== '*' &&
+    (!state || idx >= state.noRegexUntil) &&
+    canStartRegex(text, idx)
+  ) {
     let i = idx + 1
     let inClass = false
     while (i < text.length) {
       const c = text[i]
-      if (c === '\n') return null
+      if (c === '\n') {
+        if (state) state.noRegexUntil = i
+        return null
+      }
       if (c === '\\' && i + 1 < text.length) { i += 2; continue }
       if (c === '[') inClass = true
       else if (c === ']') inClass = false
@@ -145,6 +163,7 @@ export function advanceLiteral(
       }
       i++
     }
+    if (state) state.noRegexUntil = text.length
     return null
   }
 
@@ -189,25 +208,39 @@ export function extractKarateStatus(stepText: string): number | null {
  * before running `AUTH_RE` so resource path nouns never flip `hasAuth` on unauthenticated requests.
  * Preserves query strings (`?...`) so query-carried auth tokens still register.
  */
+const KY_VERB_CALL_RE = /\bky\.(?:get|post|put|patch|delete|head)\s{0,10}\(\s{0,10}$/i
+const HTTP_VERB_CALL_RE = /\.(?:get|post|put|patch|delete|head)\s{0,10}\(\s{0,10}$/i
+const RELATIVE_URL_PATH_RE = /^[A-Za-z0-9._-]+\/[^\s]*$/
+
 function stripUrlPathLiteralsForAuth(text: string): string {
   const withoutKaratePaths = text.replace(
     /^([ \t]*(?:(?:\*|Given|When|And|But)[ \t]+)?(?:path|url)[ \t]+)([^\r\n?]*)/gim,
     '$1'
   )
+  if (!withoutKaratePaths.includes("'") && !withoutKaratePaths.includes('"') && !withoutKaratePaths.includes('`')) {
+    return withoutKaratePaths
+  }
+  const lexState: LexState = { noRegexUntil: 0 }
   let out = ''
   let i = 0
   while (i < withoutKaratePaths.length) {
     const ch = withoutKaratePaths[i]
     if (ch === "'" || ch === '"' || ch === '`') {
       const end = ch === '`'
-        ? advanceTemplateLiteral(withoutKaratePaths, i)
+        ? advanceTemplateLiteral(withoutKaratePaths, i, lexState)
         : (advanceLiteral(withoutKaratePaths, i, { tripleQuotes: false, regexLiterals: false, templateLiterals: false }) ?? i + 1)
       const hasClose = end > i + 1 && withoutKaratePaths[end - 1] === ch
       const inner = withoutKaratePaths.slice(i + 1, hasClose ? end - 1 : end)
-      const looksLikeUrlPath =
+      let looksLikeUrlPath =
         inner.startsWith('/') ||
         /^https?:\/\//i.test(inner) ||
         (ch === '`' && /^\$\{[^}\r\n]{1,100}\}\//.test(inner))
+      if (!looksLikeUrlPath && i > 0) {
+        const before = withoutKaratePaths.slice(Math.max(0, i - 64), i)
+        if (KY_VERB_CALL_RE.test(before) || (HTTP_VERB_CALL_RE.test(before) && RELATIVE_URL_PATH_RE.test(inner))) {
+          looksLikeUrlPath = true
+        }
+      }
       if (looksLikeUrlPath) {
         const qIdx = inner.indexOf('?')
         out += qIdx >= 0 ? `${ch}${inner.slice(qIdx)}${ch}` : `${ch}${ch}`
@@ -228,18 +261,20 @@ function stripUrlPathLiteralsForAuth(text: string): string {
  * Defaults to JS/TS/Java (`slashComments: true`, `hashComments: false`, plus safe line-start `# ` stripping).
  */
 export function stripCommentsForClassification(text: string, opts: LexOptions = {}): string {
+  if (!text.includes('//') && !text.includes('/*') && !text.includes('#')) return text
   const slashComments = opts.slashComments ?? true
   const hashComments = opts.hashComments ?? false
   const tripleQuotes = opts.tripleQuotes ?? (hashComments && !slashComments)
   const regexLiterals = opts.regexLiterals ?? slashComments
   const templateLiterals = opts.templateLiterals ?? (slashComments && regexLiterals)
+  const lexState: LexState = { noRegexUntil: 0 }
   let out = ''
   let i = 0
   let atLineStart = true
   let prevWasSpace = true
 
   while (i < text.length) {
-    const litEnd = advanceLiteral(text, i, { tripleQuotes, regexLiterals, templateLiterals })
+    const litEnd = advanceLiteral(text, i, { tripleQuotes, regexLiterals, templateLiterals }, lexState)
     if (litEnd !== null) {
       out += text.slice(i, litEnd)
       atLineStart = litEnd > i && text[litEnd - 1] === '\n'
@@ -297,6 +332,107 @@ export function stripCommentsForClassification(text: string, opts: LexOptions = 
   }
 
   return out
+}
+
+/**
+ * Strip `/* ... *\/`, `// ...` (excluding unquoted URL `://`), and line-start `#` comments in a single
+ * linear pass while skipping regex literals (`/[/*]/`), single/double strings, `"""` text blocks, and
+ * multi-line/nested template literals, preserving 1-to-1 line numbers.
+ */
+export function stripCommentsPreservingLines(source: string): string {
+  if (!source.includes('/*') && !source.includes('//') && !source.includes('#')) {
+    return source
+  }
+
+  const lexState: LexState = { noRegexUntil: 0 }
+  const chunks: string[] = []
+  let chunkStart = 0
+  let i = 0
+  let atLineStart = true
+
+  while (i < source.length) {
+    const ch = source[i]
+
+    if (ch === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
+      const litEnd = advanceLiteral(source, i, { tripleQuotes: true, regexLiterals: false, templateLiterals: false })
+      if (litEnd !== null) {
+        atLineStart = false
+        i = litEnd
+        continue
+      }
+    }
+
+    if (ch === '`') {
+      atLineStart = false
+      i = advanceTemplateLiteral(source, i, lexState)
+      continue
+    }
+
+    if (ch === "'" || ch === '"') {
+      const litEnd = advanceLiteral(source, i, { tripleQuotes: false, regexLiterals: false, templateLiterals: false })
+      if (litEnd !== null) {
+        atLineStart = false
+        i = litEnd
+        continue
+      }
+    }
+
+    if (ch === '/') {
+      const next = source[i + 1]
+      if (next === '*') {
+        if (i > chunkStart) chunks.push(source.slice(chunkStart, i))
+        let nlCount = 0
+        i += 2
+        while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+          if (source[i] === '\n') nlCount++
+          i++
+        }
+        if (i < source.length) i += 2
+        chunks.push(nlCount > 0 ? `${'\n'.repeat(nlCount)} ` : ' ')
+        chunkStart = i
+        if (nlCount > 0) atLineStart = true
+        continue
+      }
+      if (next === '/') {
+        if (i === 0 || (source[i - 1] !== ':' && source[i - 1] !== '\\')) {
+          if (i > chunkStart) chunks.push(source.slice(chunkStart, i))
+          const nl = source.indexOf('\n', i + 2)
+          i = nl === -1 ? source.length : nl
+          chunks.push(' ')
+          chunkStart = i
+          continue
+        }
+        atLineStart = false
+        i += 2
+        continue
+      }
+      const litEnd = advanceLiteral(source, i, { tripleQuotes: false, regexLiterals: true, templateLiterals: false }, lexState)
+      if (litEnd !== null) {
+        atLineStart = false
+        i = litEnd
+        continue
+      }
+    }
+
+    if (ch === '#' && atLineStart && source[i + 1] !== '(') {
+      if (i > chunkStart) chunks.push(source.slice(chunkStart, i))
+      const nl = source.indexOf('\n', i + 1)
+      i = nl === -1 ? source.length : nl
+      chunkStart = i
+      continue
+    }
+
+    if (ch === '\n') {
+      atLineStart = true
+    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      atLineStart = false
+    }
+    i++
+  }
+
+  if (chunks.length === 0) return source
+  if (chunkStart < source.length) chunks.push(source.slice(chunkStart))
+  return chunks.join('')
 }
 
 export interface CallContext {

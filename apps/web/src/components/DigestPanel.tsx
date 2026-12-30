@@ -18,10 +18,12 @@ export function DigestPanel({ project, readOnly = false }: { project: string; re
 
   useEffect(() => {
     if (!open || !project) {
+      setDigest(null)
       setLoading(false)
       return
     }
     const controller = new AbortController()
+    setDigest(null)
     setLoading(true)
     setError(null)
     fetchDigest(project, days, controller.signal)

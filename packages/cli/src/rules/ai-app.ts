@@ -1,12 +1,13 @@
+import { stripCommentsPreservingLines } from '../security/classify.js'
 import type { Issue } from '../types.js'
-import { isCommentLine, stripBlockCommentsFromLine } from './security-hygiene.js'
+import { isCommentLine } from './security-hygiene.js'
 
 /** Strong signals that the code under test is (or talks to) an LLM. Deliberately avoids bare "prompt" and bare "completion". */
 export const LLM_SIGNAL = /\b(openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex|llm|chatbot|copilot|chat\/completions|createCompletion|textCompletion|completion\.choices|completions\.create|embeddings?)\b|system[_ ]prompt/i
 export const TOOL_SIGNAL = /\b(tool_use|tool_calls?|function_call|tools\/call|mcp|agent(ic)?|function[-_ ]calling)\b/i
 
 const LLM_SDK_IMPORT = /\b(?:from[ \t]+['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex|cohere|mistral|google\/generative-ai)[^'"\n]{0,40}['"]|require\([ \t]*['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex)[^'"\n]{0,40}['"][ \t]*\)|import[ \t]+(?:com\.openai|com\.anthropic|dev\.langchain4j|org\.springframework\.ai)\b)/i
-const LLM_APP_RUNTIME_SIGNAL = /\b(?:llm|chatbot|copilot|openaiClient|anthropicClient|llmClient|chat\/completions|api\/chat|createCompletion|textCompletion|generateText|streamText|completion\.choices|completions\.create|messages\.create)\b|system[_ ]prompt/i
+const LLM_APP_RUNTIME_SIGNAL = /\b(?:llm|chatbot|copilot|openaiClient|anthropicClient|llmClient|chat\/completions|api\/chat|createCompletion|textCompletion|generateText|streamText|completion\.choices|completions\.create|messages\.create|api\.openai\.com|api\.anthropic\.com)\b|\/v1\/(?:messages|responses)\b|system[_ ]prompt/i
 const LLM_CODE_IDENTIFIER = /\b(?:openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex)\b/i
 
 const MAX_LINE_LENGTH = 4000
@@ -60,24 +61,16 @@ function hasLlmRuntimeSignal(lines: string[]): boolean {
 }
 
 function stripCommentLines(source: string): string[] {
-  const rawLines = source.split(/\r?\n/)
-  const codeLines: string[] = new Array(rawLines.length)
-  let inBlockComment = false
-  for (let i = 0; i < rawLines.length; i++) {
-    const raw = rawLines[i]
-    if (raw.length > MAX_LINE_LENGTH) {
+  const strippedLines = stripCommentsPreservingLines(source).split(/\r?\n/)
+  const codeLines: string[] = new Array(strippedLines.length)
+  for (let i = 0; i < strippedLines.length; i++) {
+    const code = strippedLines[i]
+    if (code.length > MAX_LINE_LENGTH) {
       codeLines[i] = ''
       continue
     }
-    const rawTrimmed = raw.trim()
-    if (!inBlockComment && (rawTrimmed.startsWith('//') || rawTrimmed.startsWith('#') || (rawTrimmed.startsWith('*') && isCommentLine(rawTrimmed)))) {
-      codeLines[i] = ''
-      continue
-    }
-    const stripped = stripBlockCommentsFromLine(raw, inBlockComment)
-    inBlockComment = stripped.inBlockComment
-    const codeTrimmed = stripped.code.trim()
-    codeLines[i] = codeTrimmed.length === 0 || isCommentLine(codeTrimmed) ? '' : stripped.code
+    const codeTrimmed = code.trim()
+    codeLines[i] = codeTrimmed.length === 0 || isCommentLine(codeTrimmed) ? '' : code
   }
   return codeLines
 }
@@ -111,9 +104,10 @@ function hasLocalFloor(floors: Map<string, number[]>, subject: string, lineIndex
 }
 
 export function scanAiApp(source: string): Issue[] {
+  if (!LLM_SIGNAL.test(source)) return []
   const lines = stripCommentLines(source)
   if (!lines.some(line => line.length > 0 && LLM_SIGNAL.test(line))) return []
-  const checkExactMatch = hasLlmRuntimeSignal(lines)
+  if (!hasLlmRuntimeSignal(lines)) return []
   const issues: Issue[] = []
   const floors = collectNumericFloors(lines)
 
@@ -121,37 +115,35 @@ export function scanAiApp(source: string): Issue[] {
     const line = lines[i]
     if (line.length === 0) continue
 
-    if (checkExactMatch) {
-      let exactMatched = false
-      for (const m of line.matchAll(EXACT_LLM_STRING)) {
+    let exactMatched = false
+    for (const m of line.matchAll(EXACT_LLM_STRING)) {
+      if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
+    }
+    if (!exactMatched) {
+      for (const m of line.matchAll(CHAI_EXACT_STRING)) {
         if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
       }
-      if (!exactMatched) {
-        for (const m of line.matchAll(CHAI_EXACT_STRING)) {
-          if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
-        }
+    }
+    if (!exactMatched) {
+      for (const m of line.matchAll(KARATE_EXACT)) {
+        if (KARATE_SUBJECT.test(m[1])) { exactMatched = true; break }
       }
-      if (!exactMatched) {
-        for (const m of line.matchAll(KARATE_EXACT)) {
-          if (KARATE_SUBJECT.test(m[1])) { exactMatched = true; break }
-        }
+    }
+    if (!exactMatched) {
+      for (const m of line.matchAll(JAVA_EXACT)) {
+        const subject = m[2] ?? m[3] ?? ''
+        if (LLM_OUTPUT_SUBJECT.test(subject)) { exactMatched = true; break }
       }
-      if (!exactMatched) {
-        for (const m of line.matchAll(JAVA_EXACT)) {
-          const subject = m[2] ?? m[3] ?? ''
-          if (LLM_OUTPUT_SUBJECT.test(subject)) { exactMatched = true; break }
-        }
-      }
-      if (exactMatched) {
-        issues.push({
-          rule: 'nondeterministic-exact-match',
-          severity: 'warning',
-          message: 'Exact string match on LLM output — flaky by nature, breaks on any rephrasing',
-          line: i + 1,
-          category: 'ai-app',
-          suggestion: 'Assert structure/properties (JSON schema, required facts, regex, semantic similarity) or pin temperature=0 and mock the model'
-        })
-      }
+    }
+    if (exactMatched) {
+      issues.push({
+        rule: 'nondeterministic-exact-match',
+        severity: 'warning',
+        message: 'Exact string match on LLM output — flaky by nature, breaks on any rephrasing',
+        line: i + 1,
+        category: 'ai-app',
+        suggestion: 'Assert structure/properties (JSON schema, required facts, regex, semantic similarity) or pin temperature=0 and mock the model'
+      })
     }
 
     let weakMatched = false

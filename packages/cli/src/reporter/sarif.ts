@@ -5,6 +5,7 @@ import type { ScoreResult } from '../scoring.js'
 import type { AnalysisResult, IssueSeverity } from '../types.js'
 import type { SecurityCoverageReport, SecurityGap } from '../security/coverage.js'
 import { RULE_REGISTRY } from '../rule-registry.js'
+import { redactSecrets } from '../utils/redact.js'
 
 const DEFAULT_VERSION: string = (() => {
   try {
@@ -22,6 +23,7 @@ const LEVEL: Record<IssueSeverity, 'error' | 'warning' | 'note'> = {
 }
 
 const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/
+const WIN_UNC_RE = /^\\\\[^\\/]+[\\/][^\\/]+/
 
 function encodeUriPath(p: string): string {
   return p
@@ -31,7 +33,11 @@ function encodeUriPath(p: string): string {
 }
 
 export function toSarifUri(rootDir: string, file: string): string {
-  const isWin = WIN_DRIVE_RE.test(rootDir) || WIN_DRIVE_RE.test(file)
+  const isWin =
+    WIN_DRIVE_RE.test(rootDir) ||
+    WIN_DRIVE_RE.test(file) ||
+    WIN_UNC_RE.test(rootDir) ||
+    WIN_UNC_RE.test(file)
   const rel = (isWin ? path.win32.relative(rootDir, file) : path.relative(rootDir, file)).replace(/\\/g, '/')
 
   if (WIN_DRIVE_RE.test(rel)) {
@@ -53,10 +59,12 @@ export function toSarif(results: AnalysisResult[], rootDir: string, version = DE
     r.issues.map(issue => {
       usedRules.add(issue.rule)
       const uri = toSarifUri(rootDir, r.file)
+      const msg = redactSecrets(issue.message)
+      const sug = issue.suggestion ? redactSecrets(issue.suggestion) : undefined
       return {
         ruleId: issue.rule,
         level: LEVEL[issue.severity],
-        message: { text: issue.suggestion ? `${issue.message} — ${issue.suggestion}` : issue.message },
+        message: { text: sug ? `${msg} — ${sug}` : msg },
         locations: [{
           physicalLocation: {
             artifactLocation: { uri },
@@ -137,7 +145,7 @@ export function securityCoverageToSarif(
     return {
       ruleId: gap.check,
       level: LEVEL[gap.severity],
-      message: { text: gap.detail },
+      message: { text: redactSecrets(gap.detail) },
       locations: [{
         physicalLocation: {
           artifactLocation: { uri },
@@ -192,9 +200,14 @@ export function toJson(results: AnalysisResult[], rootDir: string, score: number
     ...(meta?.baseline ? { baseline: meta.baseline } : {}),
     files: results.map(r => ({
       file: path.relative(rootDir, r.file).replace(/\\/g, '/'),
-      issues: r.issues,
+      issues: r.issues.map(issue => ({
+        ...issue,
+        message: redactSecrets(issue.message),
+        ...(issue.suggestion ? { suggestion: redactSecrets(issue.suggestion) } : {}),
+        ...(issue.scenarioName ? { scenarioName: redactSecrets(issue.scenarioName) } : {})
+      })),
       ...(r.tests !== undefined ? { tests: r.tests } : {}),
-      ...(r.parseError ? { parseError: r.parseError } : {})
+      ...(r.parseError ? { parseError: redactSecrets(r.parseError) } : {})
     }))
   }
 }

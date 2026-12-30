@@ -6,6 +6,7 @@ import { isJsxFile } from './jsx.js'
 import { getTestCallback } from './playwright-model.js'
 import {
   type CollectedAssert,
+  SET_CONTAIN_MATCHERS,
   extractCallContext,
   matchCallStatus,
 } from './http-status-match.js'
@@ -246,7 +247,7 @@ export function hasHttpApiCall(source: string): boolean {
 
   if (!ast) {
     const stripped = stripCommentsAndStrings(source)
-    return /\bfetch\s*\(|\baxios\s*(?:\.\s*(?:get|post|put|patch|delete|head|request|create))?\s*\(|\bky\s*(?:\.\s*(?:get|post|put|patch|delete|head|create))?\s*\(|\b(?:request|supertest)\s*\.\s*agent\s*\(|\b(?:request|supertest)\s*\([^)]+\)\s*\.\s*(?:get|post|put|patch|delete|del|head)\s*\(/.test(stripped)
+    return /\bfetch\s{0,20}\(|\baxios\s{0,20}(?:\.\s{0,20}(?:get|post|put|patch|delete|head|request|create))?\s{0,20}\(|\bky\s{0,20}(?:\.\s{0,20}(?:get|post|put|patch|delete|head|create))?\s{0,20}\(|\b(?:request|supertest)\s{0,20}\.\s{0,20}agent\s{0,20}\(|\b(?:request|supertest)\s{0,20}\([^)\r\n]{1,200}\)\s{0,20}\.\s{0,20}(?:get|post|put|patch|delete|del|head)\s{0,20}\(/.test(stripped)
   }
 
   const bindings = collectHttpBindings(ast)
@@ -368,7 +369,7 @@ export function extractEndpointsFromTestBody(
   source: string,
   filePath: string,
   bindings: HttpBindings
-): { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[] } {
+): { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; statusAssertKeys: Set<string> } {
   const parents = buildParentMap(body as TSESTree.Node)
   const calls: PendingCall[] = []
   const supertestExpects: SupertestExpectInfo[] = []
@@ -592,7 +593,28 @@ export function extractEndpointsFromTestBody(
     })
   }
 
-  return { endpoints, supertestExpects }
+  const statusAssertKeys = new Set<string>()
+  const allStatusVars = calls.flatMap(c => c.statusVars)
+  if (allStatusVars.length > 0) {
+    for (const a of asserts) {
+      if (!a.node.range) continue
+      const subj = unwrapTs(a.subject)
+      const arg0 = a.args[0] ? unwrapTs(a.args[0]) : undefined
+      const matchesSubject =
+        subj.type === 'Identifier' &&
+        allStatusVars.some(sv => sv.varName === subj.name && tracker.isAssertionInWindow(sv, a.node))
+      const matchesSetArg =
+        !matchesSubject &&
+        SET_CONTAIN_MATCHERS.has(a.matcher) &&
+        arg0?.type === 'Identifier' &&
+        allStatusVars.some(sv => sv.kind === 'status' && sv.varName === arg0.name && tracker.isAssertionInWindow(sv, a.node))
+      if (matchesSubject || matchesSetArg) {
+        statusAssertKeys.add(`${a.node.range[0]}:${a.node.range[1]}`)
+      }
+    }
+  }
+
+  return { endpoints, supertestExpects, statusAssertKeys }
 }
 
 /** Extract HTTP calls made via supertest, fetch, axios, or ky in Vitest/Jest tests. */

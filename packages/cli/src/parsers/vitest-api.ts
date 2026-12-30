@@ -27,6 +27,7 @@ import {
   countTestsInAst,
   getTestTitle,
   sliceRange,
+  traverseActiveAst,
   unwrapExpectChain,
   unwrapTs,
   walkActiveTests,
@@ -46,8 +47,18 @@ function augmentTestCaseForVitest(
   callbackBody: TSESTree.BlockStatement | TSESTree.Expression,
   supertestExpects: SupertestExpectInfo[],
   endpoints: EndpointCoverage[],
+  statusAssertKeys: ReadonlySet<string>,
   source: string
 ): void {
+  // 0) Mark assertions whose subject resolves to a bound HTTP status/ok variable (e.g. `const { status: code } = await fetch(...)`)
+  if (statusAssertKeys.size > 0) {
+    for (const a of tc.asserts) {
+      if (a.rangeKey && statusAssertKeys.has(a.rangeKey)) {
+        a.isStatusSubject = true
+      }
+    }
+  }
+
   // 1) Augment with Supertest .expect(...) assertions
   for (const ex of supertestExpects) {
     if (ex.isSuccessStatus) {
@@ -135,11 +146,21 @@ export function parseVitestApi(
   const bindings = collectHttpBindings(ast)
   const testDataByNode = new Map<
     TSESTree.CallExpression,
-    { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }
+    {
+      endpoints: EndpointCoverage[]
+      supertestExpects: SupertestExpectInfo[]
+      statusAssertKeys: Set<string>
+      body: TSESTree.BlockStatement | TSESTree.Expression
+    }
   >()
   const testDataByRange = new Map<
     string,
-    { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }
+    {
+      endpoints: EndpointCoverage[]
+      supertestExpects: SupertestExpectInfo[]
+      statusAssertKeys: Set<string>
+      body: TSESTree.BlockStatement | TSESTree.Expression
+    }
   >()
   const endpoints: EndpointCoverage[] = []
   const issues: Issue[] = []
@@ -163,13 +184,11 @@ export function parseVitestApi(
     }
   })
 
-  // Per-node rules (excluding Playwright-DOM-specific rules)
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node, parent) {
-      issues.push(...tautologicalAssertion(node))
-      issues.push(...broadStatusAssertion(node))
-      issues.push(...swallowedError(node, parent as TSESTree.Node | undefined, source))
-    }
+  // Per-node rules (excluding Playwright-DOM-specific rules), pruning skipped describe suites
+  traverseActiveAst(ast, (node, parent) => {
+    issues.push(...tautologicalAssertion(node))
+    issues.push(...broadStatusAssertion(node))
+    issues.push(...swallowedError(node, parent, source))
   })
 
   // Source-level rules
@@ -180,7 +199,7 @@ export function parseVitestApi(
   for (const tc of testCases) {
     const testMeta = tc.rangeKey ? testDataByRange.get(tc.rangeKey) : undefined
     if (testMeta) {
-      augmentTestCaseForVitest(tc, testMeta.body, testMeta.supertestExpects, testMeta.endpoints, source)
+      augmentTestCaseForVitest(tc, testMeta.body, testMeta.supertestExpects, testMeta.endpoints, testMeta.statusAssertKeys, source)
     }
     issues.push(...weakAssertionOnly(tc))
     issues.push(...nameBodyMismatch(tc))

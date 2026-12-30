@@ -104,11 +104,80 @@ export function resolveDemoProjectSlug(session: SessionState | null | undefined)
 }
 
 export function initialViewForSession(session: SessionState | null | undefined): 'about' | 'dashboard' {
-  return isDemoReadOnly(session) ? 'dashboard' : 'about'
+  return isDemoReadOnly(session) || session?.authenticated === true ? 'dashboard' : 'about'
 }
 
 export function shouldShowAdminFeatures(session: SessionState | null | undefined): boolean {
   return session?.authenticated === true && !isDemoReadOnly(session)
+}
+
+export interface RequestGuard<K> {
+  readonly key: K | null
+  readonly generation: number
+  isCurrent(): boolean
+}
+
+export interface RequestScope<K = string> {
+  currentKey(): K | null
+  select(key: K | null): RequestGuard<K>
+  capture(): RequestGuard<K>
+  beginFetch(guard?: RequestGuard<K>): { controller: AbortController; isCurrent: () => boolean }
+  dispose(): void
+}
+
+/**
+ * Tracks a selected key + monotonic generation + active fetch AbortController so stale async responses
+ * and mutations targeting an earlier selection or unmounted view are ignored.
+ */
+export function createRequestScope<K = string>(): RequestScope<K> {
+  let key: K | null = null
+  let generation = 0
+  let fetchSeq = 0
+  let activeFetch: AbortController | null = null
+
+  const makeGuard = (capturedKey: K | null, capturedGen: number): RequestGuard<K> => ({
+    key: capturedKey,
+    generation: capturedGen,
+    isCurrent: () => generation === capturedGen && key === capturedKey
+  })
+
+  return {
+    currentKey: () => key,
+    select(nextKey: K | null) {
+      activeFetch?.abort()
+      activeFetch = null
+      key = nextKey
+      generation++
+      fetchSeq++
+      return makeGuard(key, generation)
+    },
+    capture() {
+      return makeGuard(key, generation)
+    },
+    beginFetch(guard) {
+      activeFetch?.abort()
+      const controller = new AbortController()
+      activeFetch = controller
+      const seq = ++fetchSeq
+      const expectedKey = guard ? guard.key : key
+      const expectedGen = guard ? guard.generation : generation
+      return {
+        controller,
+        isCurrent: () =>
+          !controller.signal.aborted &&
+          seq === fetchSeq &&
+          generation === expectedGen &&
+          key === expectedKey
+      }
+    },
+    dispose() {
+      activeFetch?.abort()
+      activeFetch = null
+      key = null
+      generation++
+      fetchSeq++
+    }
+  }
 }
 
 export async function checkSession(): Promise<SessionState> {

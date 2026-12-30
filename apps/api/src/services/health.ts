@@ -3,7 +3,7 @@ import { db } from '../db/index.js'
 import { coverageTargets, runEndpoints, scenarioRuns } from '../db/schema.js'
 import { historyRunLimit, recentRunIdsUpTo } from '../db/history.js'
 import { indexTargets } from '../path-match.js'
-import { diffScenarioStatuses, findPreviousScenarios } from './scenarios.js'
+import { diffScenarioStatuses, findPreviousScenarios, perRunScenarioStatusCte } from './scenarios.js'
 
 export interface HealthComponent {
   name: string
@@ -20,29 +20,10 @@ export function buildFlakyCountQuery(
   maxRuns = historyRunLimit()
 ) {
   return sql`
-    WITH recent_runs AS (
-      SELECT r.id
-      FROM runs r
-      WHERE r.project_id = ${projectId}
-        AND (r.created_at, r.id) <= (SELECT ref_run.created_at, ref_run.id FROM runs ref_run WHERE ref_run.id = ${runId})
-      ORDER BY r.created_at DESC, r.id DESC
-      LIMIT ${maxRuns}
-    ),
-    per_run AS (
-      SELECT
-        raw.run_id,
-        raw.suite,
-        COALESCE(raw.classname, '') AS classname_key,
-        raw.name,
-        CASE
-          WHEN bool_or(raw.status IN ('fail', 'error')) THEN 'fail'
-          WHEN bool_or(raw.status = 'pass') THEN 'pass'
-          ELSE 'skip'
-        END AS status
-      FROM scenario_runs raw
-      INNER JOIN recent_runs rr ON rr.id = raw.run_id
-      GROUP BY raw.run_id, raw.suite, COALESCE(raw.classname, ''), raw.name
-    ),
+    WITH ${perRunScenarioStatusCte(projectId, {
+      maxRuns,
+      runFilter: sql`(r.created_at, r.id) <= (SELECT ref_run.created_at, ref_run.id FROM runs ref_run WHERE ref_run.id = ${runId})`
+    })},
     grouped AS (
       SELECT
         sr.suite,

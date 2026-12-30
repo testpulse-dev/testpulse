@@ -23,7 +23,7 @@ with no findings, and findings per 100 tests. The weights (10 / 3 / 1) are a jud
 
 ```bash
 npx testpulse <path> [--min-score 60] [--fail-on critical|warning]  # analyse a directory or file
-npx testpulse rules [--framework playwright] [--format json]        # list registered static rules
+npx testpulse rules [--framework playwright] [--category <cat>] [--format json] # list registered static rules
 npx testpulse init [--baseline]                        # detect tests/OpenAPI, create config & CI YAML
 npx testpulse baseline <path> [--prune]                # snapshot or prune legacy findings baseline
 npx testpulse mcp                                      # start built-in read-only MCP server (stdio)

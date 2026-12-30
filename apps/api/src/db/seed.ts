@@ -10,6 +10,7 @@ import {
   gapSuggestions
 } from './schema.js'
 import { scoreHealthComponents } from '../services/health.js'
+import { diffScenarioStatuses, type ScenarioStatusRow } from '../services/scenarios.js'
 
 const PROJECT_SLUG = 'demo-acme-bank'
 const PROJECT_NAME = 'Acme demo data'
@@ -175,7 +176,6 @@ export const DEMO_RUNS: DemoRun[] = [
       { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
       { verb: 'POST', path: '/bookings', scenarioName: 'create booking with valid inputs' },
       { verb: 'GET', path: '/bookings/:id', scenarioName: 'retrieves booking by id' },
-      { verb: 'DELETE', path: '/bookings/:id', scenarioName: 'rejects cross-tenant booking cancellation with 403' },
       { verb: 'POST', path: '/transfers', scenarioName: 'creates transfer' },
       { verb: 'GET', path: '/transfers/:id', scenarioName: 'transfer status progresses to SETTLED' },
       { verb: 'POST', path: '/auth/login', scenarioName: 'valid login returns token' },
@@ -251,6 +251,55 @@ const GAP_SAMPLES: Record<string, Array<{ title: string; rationale: string; seve
   ]
 }
 
+function toStatusRows(scenarios: DemoScenario[]): ScenarioStatusRow[] {
+  return scenarios.map(sr => ({
+    suite: sr.suite,
+    classname: sr.classname,
+    name: sr.name,
+    status: sr.status,
+    failureMessage: sr.failureMessage ?? null
+  }))
+}
+
+export function computeDemoRunHealthScores(
+  demoRuns: DemoRun[] = DEMO_RUNS,
+  totalTargets = DEMO_TARGETS.length
+): Array<{ healthScore: number; coveragePercent: number | null; flakyCount: number; regressionCount: number }> {
+  const coveredKeys = new Set<string>()
+  const seenHistory = new Map<string, { total: number; pass: number; fail: number }>()
+  let prevScenarios: ScenarioStatusRow[] | null = null
+
+  return demoRuns.map(r => {
+    for (const e of r.endpointsCovered) coveredKeys.add(`${e.verb} ${e.path}`)
+    for (const sr of r.scenarioResults) {
+      const key = `${sr.suite}::${sr.classname ?? ''}::${sr.name}`
+      const st = seenHistory.get(key) ?? { total: 0, pass: 0, fail: 0 }
+      st.total++
+      if (sr.status === 'pass') st.pass++
+      if (sr.status === 'fail' || sr.status === 'error') st.fail++
+      seenHistory.set(key, st)
+    }
+    const flakyCount = [...seenHistory.values()].filter(s => s.total >= 3 && s.pass > 0 && s.fail > 0).length
+    const coveragePercent = totalTargets > 0
+      ? Math.round((coveredKeys.size / totalTargets) * 100)
+      : null
+    const currScenarios = toStatusRows(r.scenarioResults)
+    const regressionCount = prevScenarios
+      ? diffScenarioStatuses(prevScenarios, currScenarios).newFailures.length
+      : 0
+    prevScenarios = currScenarios
+
+    const { score: healthScore } = scoreHealthComponents({
+      staticScore: r.score,
+      coveragePercent,
+      flakyCount,
+      regressionCount,
+      criticals: r.critical
+    })
+    return { healthScore, coveragePercent, flakyCount, regressionCount }
+  })
+}
+
 export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
   await db.transaction(async (tx) => {
     if (opts.onlyIfMissing) {
@@ -291,29 +340,10 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
     console.log(`✓ ${targetRows.length} coverage targets`)
 
     console.log('⏳ seeding runs + endpoints + issues + scenarios…')
-    const coveredKeys = new Set<string>()
-    const seenHistory = new Map<string, { total: number; pass: number; fail: number }>()
-    for (const r of DEMO_RUNS) {
-      for (const e of r.endpointsCovered) coveredKeys.add(`${e.verb} ${e.path}`)
-      for (const sr of r.scenarioResults) {
-        const key = `${sr.suite}::${sr.classname ?? ''}::${sr.name}`
-        const st = seenHistory.get(key) ?? { total: 0, pass: 0, fail: 0 }
-        st.total++
-        if (sr.status === 'pass') st.pass++
-        if (sr.status === 'fail' || sr.status === 'error') st.fail++
-        seenHistory.set(key, st)
-      }
-      const flakyCount = [...seenHistory.values()].filter(s => s.total >= 3 && s.pass > 0 && s.fail > 0).length
-      const coveragePercent = DEMO_TARGETS.length > 0
-        ? Math.round((coveredKeys.size / DEMO_TARGETS.length) * 100)
-        : null
-      const { score: healthScore } = scoreHealthComponents({
-        staticScore: r.score,
-        coveragePercent,
-        flakyCount,
-        regressionCount: 0,
-        criticals: r.critical
-      })
+    const computedHealth = computeDemoRunHealthScores(DEMO_RUNS, DEMO_TARGETS.length)
+    for (let i = 0; i < DEMO_RUNS.length; i++) {
+      const r = DEMO_RUNS[i]
+      const { healthScore } = computedHealth[i]
       const createdAt = new Date(Date.now() - r.daysAgo * 24 * 60 * 60 * 1000)
       const totalIssues = r.critical + r.warning + r.info
       const [run] = await tx

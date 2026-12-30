@@ -227,7 +227,7 @@ async function handleAnalyze(args: Record<string, unknown>, workspaceRoot: strin
   let baselineSummary: { existing: number; resolved: number; total: number } | undefined
 
   if (!skipBaseline && outcome.config.baselinePath) {
-    const baseline = await readBaselineFile(outcome.config.baselinePath)
+    const baseline = await readBaselineFile(outcome.config.baselinePath, { rootBoundary: realRoot })
     if (baseline) {
       const baselineRoot = path.dirname(path.dirname(outcome.config.baselinePath))
       const targetIsFile = await stat(targetDir).then(st => st.isFile()).catch(() => false)

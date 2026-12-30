@@ -6,7 +6,11 @@ const TEST_ANNOTATIONS = new Set(['Test', 'ParameterizedTest', 'RepeatedTest', '
 const STEP_ANNOTATIONS = new Set(['Given', 'When', 'Then', 'And', 'But'])
 
 const TAUTOLOGY_RE = /\b(?:assertTrue\s{0,40}\(\s{0,40}(?:"[^"\n]{0,2000}"\s{0,40},\s{0,40})?true(?:\s{0,40},\s{0,40}"[^"\n]{0,2000}")?\s{0,40}\)|assertFalse\s{0,40}\(\s{0,40}(?:"[^"\n]{0,2000}"\s{0,40},\s{0,40})?false(?:\s{0,40},\s{0,40}"[^"\n]{0,2000}")?\s{0,40}\)|assertThat\s{0,40}\(\s{0,40}true\s{0,40}\)\s{0,40}\.\s{0,40}isTrue\s{0,40}\(\s{0,40}\)|assertThat\s{0,40}\(\s{0,40}false\s{0,40}\)\s{0,40}\.\s{0,40}isFalse\s{0,40}\(\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\1\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}"[^"\n]{0,2000}"\s{0,40},\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\2\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\3\s{0,40},\s{0,40}"[^"\n]{0,2000}"\s{0,40}\))/gu
-const LITERAL_EQUALS_RE = /\bassertEquals\s{0,40}\(\s{0,40}("[^"\n]{0,2000}"|'[^'\n]{1,10}')\s{0,40},\s{0,40}("[^"\n]{0,2000}"|'[^'\n]{1,10}')\s{0,40}\)/gd
+const JAVA_LIT_SOURCE = /(?:"[^"\n]{0,2000}"|'[^'\n]{1,10}')/.source
+const LITERAL_EQUALS_RE = new RegExp(
+  `\\bassertEquals\\s{0,40}\\(\\s{0,40}(${JAVA_LIT_SOURCE})\\s{0,40},\\s{0,40}(${JAVA_LIT_SOURCE})(?:\\s{0,40},\\s{0,40}(${JAVA_LIT_SOURCE}))?\\s{0,40}\\)`,
+  'gd'
+)
 
 function blankDisabledRanges(masked: string, ranges?: Array<[number, number]>): string {
   if (!ranges || ranges.length === 0) return masked
@@ -178,8 +182,14 @@ export function parseSeleniumJava(source: string, filePath: string, index?: Java
       const idx = t.index ?? 0
       const span1 = t.indices?.[1]
       const span2 = t.indices?.[2]
+      const span3 = t.indices?.[3]
       if (!span1 || !span2) continue
-      if (file.noComments.slice(span1[0], span1[1]) !== file.noComments.slice(span2[0], span2[1])) continue
+      const lit1 = file.noComments.slice(span1[0], span1[1])
+      const lit2 = file.noComments.slice(span2[0], span2[1])
+      const isTautology = span3
+        ? lit1 === lit2 || lit2 === file.noComments.slice(span3[0], span3[1])
+        : lit1 === lit2
+      if (!isTautology) continue
       tautologies.push({ offset: idx, expr: file.noComments.slice(idx, idx + t[0].length).replace(/\s+/g, '') })
     }
     tautologies.sort((a, b) => a.offset - b.offset)

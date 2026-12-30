@@ -34,14 +34,6 @@ export function createDirectoryScopeMatcher(scanDir: string, rootDir: string): (
   }
 }
 
-/**
- * Returns true when a baseline or ignore entry belongs to `scanDir` relative to `rootDir`.
- * Legacy entries without a `file` field are only in scope on full root scans.
- */
-export function isEntryInDirectoryScope(entryFile: string | undefined, scanDir: string, rootDir: string): boolean {
-  return createDirectoryScopeMatcher(scanDir, rootDir)(entryFile)
-}
-
 /** Collect normalized POSIX paths (relative to `rootDir`) for results that had a `parseError`. */
 export function collectFailedRelFiles(results: AnalysisResult[], rootDir: string): Set<string> {
   const canonRoot = canonicalPath(rootDir)
@@ -142,8 +134,8 @@ export async function readBaselineFile(
   let parsed: unknown
   try {
     parsed = JSON.parse(raw) as unknown
-  } catch (err) {
-    throw new Error(`Invalid baseline file at ${filePath}: invalid JSON (${err instanceof Error ? err.message : String(err)})`)
+  } catch {
+    throw new Error(`Invalid baseline file at ${filePath}: invalid JSON syntax`)
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Invalid baseline file at ${filePath}: expected a JSON object`)
@@ -186,10 +178,6 @@ export async function readBaselineFile(
 export async function writeBaselineFile(filePath: string, baseline: BaselineFile): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true })
   await writeFile(filePath, JSON.stringify(baseline, null, 2) + '\n', 'utf-8')
-}
-
-export function baselineFingerprintSet(baseline: BaselineFile): Set<string> {
-  return new Set(baseline.entries.map(e => e.fingerprint))
 }
 
 function countFingerprints(fingerprints: Iterable<string>): Map<string, number> {

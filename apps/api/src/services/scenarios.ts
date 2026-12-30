@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../db/index.js'
 import { runs, scenarioRuns } from '../db/schema.js'
 import { chunked } from '../db/chunks.js'
@@ -250,25 +250,48 @@ export function buildSlowestQuery(
   `
 }
 
-/** SQL aggregation for flaky scenarios collapsing intra-run retries/outlines per run_id before LAG() flips. */
-export function buildFlakyAggregateQuery(
+export interface PerRunCteOptions {
+  maxRuns?: number
+  /** Optional extra SQL predicate appended to the `recent_runs` WHERE clause (uses table alias `r`). */
+  runFilter?: SQL
+  /** Optional extra SQL predicate appended to the `per_run` WHERE clause (uses table alias `raw`). */
+  scenarioFilter?: SQL
+  /** Include aggregated `failure_message` (only needed when loading failure details for history). */
+  includeFailureMessage?: boolean
+}
+
+/**
+ * Shared `recent_runs` + `per_run` CTE fragment collapsing duplicate intra-run rows
+ * (JUnit retries / Karate Scenario Outlines) deterministically per `(run_id, suite, classname, name)`:
+ * any fail/error wins over pass, and pass wins over skip.
+ */
+export function perRunScenarioStatusCte(
   projectId: string,
-  minRuns: number,
-  limit: number,
-  offset = 0,
-  maxRuns = historyRunLimit()
-) {
+  opts: PerRunCteOptions = {}
+): SQL {
+  const maxRuns = opts.maxRuns ?? historyRunLimit()
+  const runWhere = opts.runFilter
+    ? sql`WHERE r.project_id = ${projectId} AND ${opts.runFilter}`
+    : sql`WHERE r.project_id = ${projectId}`
+  const scenarioWhere = opts.scenarioFilter
+    ? sql`WHERE ${opts.scenarioFilter}`
+    : sql``
+  const failureCol = opts.includeFailureMessage
+    ? sql`, MAX(raw.failure_message) FILTER (WHERE raw.status IN ('fail', 'error')) AS failure_message`
+    : sql``
+
   return sql`
-    WITH recent_runs AS (
+    recent_runs AS (
       SELECT r.id, r.created_at
       FROM runs r
-      WHERE r.project_id = ${projectId}
+      ${runWhere}
       ORDER BY r.created_at DESC, r.id DESC
       LIMIT ${maxRuns}
     ),
     per_run AS (
       SELECT
         raw.run_id,
+        rr.created_at,
         raw.suite,
         COALESCE(raw.classname, '') AS classname_key,
         MIN(raw.classname) AS classname,
@@ -278,11 +301,25 @@ export function buildFlakyAggregateQuery(
           WHEN bool_or(raw.status IN ('fail', 'error')) THEN 'fail'
           WHEN bool_or(raw.status = 'pass') THEN 'pass'
           ELSE 'skip'
-        END AS status
+        END AS status${failureCol}
       FROM scenario_runs raw
       INNER JOIN recent_runs rr ON rr.id = raw.run_id
-      GROUP BY raw.run_id, raw.suite, COALESCE(raw.classname, ''), raw.name
-    ),
+      ${scenarioWhere}
+      GROUP BY raw.run_id, rr.created_at, raw.suite, COALESCE(raw.classname, ''), raw.name
+    )
+  `
+}
+
+/** SQL aggregation for flaky scenarios collapsing intra-run retries/outlines per run_id before LAG() flips. */
+export function buildFlakyAggregateQuery(
+  projectId: string,
+  minRuns: number,
+  limit: number,
+  offset = 0,
+  maxRuns = historyRunLimit()
+) {
+  return sql`
+    WITH ${perRunScenarioStatusCte(projectId, { maxRuns })},
     stats AS (
       SELECT
         sr.suite,
@@ -363,6 +400,31 @@ export function buildTrackedScenarioCountQuery(projectId: string, maxRuns = hist
   `
 }
 
+export function buildFlakyScenarioHistoryQuery(
+  projectId: string,
+  items: ScenarioIdentity[],
+  maxRuns = historyRunLimit()
+) {
+  const tuples = items.map(item => sql`(${item.suite}, ${item.classname ?? ''}, ${item.name})`)
+  return sql`
+    WITH ${perRunScenarioStatusCte(projectId, {
+      maxRuns,
+      scenarioFilter: sql`(raw.suite, COALESCE(raw.classname, ''), raw.name) IN (${sql.join(tuples, sql`, `)})`,
+      includeFailureMessage: true
+    })}
+    SELECT
+      sr.suite,
+      sr.classname,
+      sr.name,
+      sr.created_at,
+      sr.status,
+      sr.run_id,
+      sr.failure_message
+    FROM per_run sr
+    ORDER BY sr.created_at ASC, sr.run_id ASC
+  `
+}
+
 /** Loads history only for the paginated flaky scenario subset rather than the entire run window. */
 export async function loadFlakyScenarioHistory(
   projectId: string,
@@ -373,7 +435,6 @@ export async function loadFlakyScenarioHistory(
   if (items.length === 0) return historyMap
 
   for (const batch of chunked(items, 100)) {
-    const tuples = batch.map(item => sql`(${item.suite}, ${item.classname ?? ''}, ${item.name})`)
     const res = await db.execute<{
       suite: string
       classname: string | null
@@ -382,32 +443,7 @@ export async function loadFlakyScenarioHistory(
       status: string
       run_id: string
       failure_message: string | null
-    }>(sql`
-      WITH recent_runs AS (
-        SELECT r.id, r.created_at
-        FROM runs r
-        WHERE r.project_id = ${projectId}
-        ORDER BY r.created_at DESC, r.id DESC
-        LIMIT ${maxRuns}
-      )
-      SELECT
-        sr.suite,
-        MIN(sr.classname) AS classname,
-        sr.name,
-        rr.created_at,
-        CASE
-          WHEN bool_or(sr.status IN ('fail', 'error')) THEN 'fail'
-          WHEN bool_or(sr.status = 'pass') THEN 'pass'
-          ELSE 'skip'
-        END AS status,
-        rr.id AS run_id,
-        MAX(sr.failure_message) FILTER (WHERE sr.status IN ('fail', 'error')) AS failure_message
-      FROM scenario_runs sr
-      INNER JOIN recent_runs rr ON rr.id = sr.run_id
-      WHERE (sr.suite, COALESCE(sr.classname, ''), sr.name) IN (${sql.join(tuples, sql`, `)})
-      GROUP BY rr.id, rr.created_at, sr.suite, COALESCE(sr.classname, ''), sr.name
-      ORDER BY rr.created_at ASC, rr.id ASC
-    `)
+    }>(buildFlakyScenarioHistoryQuery(projectId, batch, maxRuns))
 
     for (const row of res.rows) {
       const key = scenarioKey(row)

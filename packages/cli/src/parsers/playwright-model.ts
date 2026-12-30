@@ -1,5 +1,6 @@
 import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
+import { isBodyStatusNode, isPayloadSubject } from './http-status-match.js'
 import {
   countTestsInAst,
   getTestTitle,
@@ -15,6 +16,8 @@ export interface AssertInfo {
   matcher: string       // 'toBe', 'toMatchSnapshot', 'toBeDefined', …
   subjectExpr: string   // best-effort stringification of the expect() subject
   line: number
+  rangeKey?: string     // `${range[0]}:${range[1]}` of the enclosing CallExpression
+  isStatusSubject?: boolean // explicit override: true for resolved HTTP status vars, false for payload fields (body.status / res.data.ok)
 }
 
 export interface HelperCallInfo {
@@ -332,17 +335,20 @@ export function extractTestCases(
             const firstArg = inner.arguments[0]
             const numArg = firstArg?.type === 'Literal' && typeof firstArg.value === 'number' ? firstArg.value : undefined
             const subjectCode = bestEffortCode(subject)
+            const bodyOrPayload = isBodyStatusNode(subject) || isPayloadSubject(subject)
             if (negated || NEGATIVE_MATCHERS.has(matcher) && !(matcher === 'toHaveCount' && numArg !== 0)) tc.hasNegativeAssertion = true
-            if (!negated && (matcher === 'toBeOK' || (/status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)))) {
+            if (!negated && (matcher === 'toBeOK' || (!bodyOrPayload && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)))) {
               tc.hasSuccessStatusAssertion = true
             }
-            if (!negated && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
+            if (!negated && !bodyOrPayload && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
               tc.hasErrorStatusAssertion = true
             }
             tc.asserts.push({
               matcher,
               subjectExpr: subjectCode,
-              line: inner.loc?.start.line ?? 0
+              line: inner.loc?.start.line ?? 0,
+              ...(inner.range ? { rangeKey: `${inner.range[0]}:${inner.range[1]}` } : {}),
+              ...(bodyOrPayload ? { isStatusSubject: false } : {})
             })
             if (ERROR_MATCHERS.has(matcher)) tc.hasErrorPattern = true
           }

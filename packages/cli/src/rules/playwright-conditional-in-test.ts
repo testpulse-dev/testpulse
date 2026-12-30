@@ -1,4 +1,3 @@
-import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
 import { getTestCallback } from '../parsers/playwright-model.js'
@@ -42,17 +41,8 @@ function collectTopLevelBranches(body: TSESTree.BlockStatement | TSESTree.Expres
   return issues
 }
 
-const handledByProgram = new WeakSet<TSESTree.CallExpression>()
-
 export function playwrightConditionalInTest(node: TSESTree.Node): Issue[] {
   if (node.type === 'Program') {
-    simpleTraverse(node, {
-      enter(n) {
-        if (n.type === 'CallExpression' && isTestCall(n, { includeSpecify: false })) {
-          handledByProgram.add(n)
-        }
-      }
-    })
     const issues: Issue[] = []
     walkActiveTests(node, { includeSpecify: false }, call => {
       const fn = getTestCallback(call)
@@ -60,7 +50,7 @@ export function playwrightConditionalInTest(node: TSESTree.Node): Issue[] {
     })
     return issues
   }
-  if (node.type !== 'CallExpression' || handledByProgram.has(node)) return []
+  if (node.type !== 'CallExpression') return []
   if (!isTestCall(node, { includeSpecify: false })) return []
   const fn = getTestCallback(node)
   if (!fn) return []

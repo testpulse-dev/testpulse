@@ -33,14 +33,16 @@ export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
 /** Precompiled global copies of provider patterns for repeated `redactSecrets` calls. */
 const PROVIDER_SECRET_GLOBAL_PATTERNS: RegExp[] = PROVIDER_SECRET_PATTERNS.map(({ re }) => new RegExp(re.source, re.flags.includes('i') ? 'gi' : 'g'))
 
-const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,20000}?-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/g
+const PEM_BEGIN_STICKY = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/y
+const PEM_END_STICKY = /-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/y
+const MAX_PEM_BLOCK_BODY = 20_000
 // a header without a footer (truncated file): take the base64 / armor header lines that follow it
 const PEM_OPEN = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{16,}|(?:\s|\\[nr])+[A-Za-z][A-Za-z0-9-]{0,30}:[ \t][^\r\n]{1,120})*/g
 
 /** `scheme://user:password@host` */
-const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^/\s'"`]{1,200})@/gi
+const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^/\s'"`]{1,1024})@/gi
 /** `https://<token>@host` (single credential token in HTTP(S) authority userinfo without `:`) */
-const URL_TOKEN_CREDENTIAL = /\b(https?:\/\/)([^\s/?#@:'"`]{1,200})@/gi
+const URL_TOKEN_CREDENTIAL = /\b(https?:\/\/)([^\s/?#@:'"`]{1,1024})@/gi
 
 /** `Bearer …`, `Basic …`: the value must look random, so prose such as "Basic authentication" is left alone. */
 const AUTH_SCHEME = /\b(Bearer|Basic|ApiKey|Token)([ \t]+)([A-Za-z0-9._~+/=-]{12,})/gi
@@ -64,20 +66,20 @@ const QUOTED_ASSIGNMENT = new RegExp(
   'gi'
 )
 /** `.env` and `.properties` lines: `API_KEY=…`, `spring.datasource.password=…`. Repetitions are bounded: this runs on large client input. */
-const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY|AUTHORIZATION|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|ACCESS_?KEY|COOKIE)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie))[ \t]*[=:][ \t]*)(?![ \t'"`<{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
+const ENV_ASSIGNMENT = /^([ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]{0,60}(?:PASSWORD|PASSWD|SECRET|API_?KEY|TOKEN|PRIVATE_KEY|AUTHORIZATION|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|ACCESS_?KEY|COOKIE)[A-Z0-9_]{0,60}|[\w-]{1,60}(?:\.[\w-]{1,60}){0,10}\.(?:password|secret|token|api[_-]?key|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie))[ \t]*[=:][ \t]*)(?![ \t'"`{[]|\$\{|#\()([^\s;,()]{6,})[ \t]*$/gm
 /** Unquoted YAML/config pairs such as `password: MyRealProdPassword123` or `api_key: s3cr3tValu3`. */
 const YAML_ASSIGNMENT = new RegExp(
-  `^([ \\t]*(?:-[ \\t]+)?[\\w.-]{0,40}${SECRET_KEY}[\\w.-]{0,20}[ \\t]*:[ \\t]*)(?![ \\t'"\`<{[|>*&]|\\$\\{|#\\(|#(?:\\s|$))([^\\s;,()]{6,})([ \\t]+#[^\\r\\n]*|[ \\t]*)$`,
+  `^([ \\t]*(?:-[ \\t]+)?[\\w.-]{0,40}${SECRET_KEY}[\\w.-]{0,20}[ \\t]*:[ \\t]*)(?![ \\t'"\`{[|>*&]|\\$\\{|#\\(|#(?:\\s|$))([^\\s;,()]{6,})([ \\t]+#[^\\r\\n]*|[ \\t]*)$`,
   'gim'
 )
 /** Tight `key=value` pairs inside logs or failure messages (e.g. `password=MySecret123`). */
 const TIGHT_SECRET_EQ = new RegExp(
-  `((?<![A-Za-z0-9])${SECRET_KEY}=)(?![\\s'"\`<{[]|\\$\\{|#\\()([^\\s&,;()'"\`]{6,})`,
+  `((?<![A-Za-z0-9])${SECRET_KEY}=)(?![\\s'"\`{[]|\\$\\{|#\\()([^\\s&,;()'"\`]{6,})`,
   'gi'
 )
 
 /** Values that point at a secret kept elsewhere, or are plainly not one. Leading `/` only exempts path-like strings. */
-const NOT_A_SECRET = /^(?:\$\{|#\(|<|\{\{|process\.env|\/[\w./-]+$|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i
+const NOT_A_SECRET = /^(?:\$\{|#\(|<[^>\s]{1,60}>$|\{\{|process\.env|\/[\w./-]+$|https?:\/\/(?![^/]*@)|\*{3,}|\[REDACTED\])/i
 const YAML_NON_SECRET = /^(?:string|number|boolean|unknown|object|symbol|bigint|undefined|never|void|null|true|false|required|optional|readonly|default|nullable|auto|none|empty|changeme|placeholder|example|dummy|sample|mock|todo|tbd|env\.[A-Za-z0-9_]+|this\.[A-Za-z0-9_.-]+|(?:req|res|ctx|cfg|config|opts|options|props|args|params|input|data|body|user|payload|response|request|settings|secret|secrets)\.[A-Za-z0-9_.-]+)$/i
 
 function isNonSecretValue(value: string): boolean {
@@ -89,8 +91,69 @@ function isNonSecretValue(value: string): boolean {
 /** Replacement that keeps the line count, so line numbers still point at the right place. */
 const hidden = (match: string) => REDACTED + '\n'.repeat(match.split('\n').length - 1)
 
+/** Linear-time PEM block redactor (avoids O(N^2) regex backtracking on repeated BEGIN headers). */
+function redactPemBlocks(text: string): string {
+  if (!text.includes('-----BEGIN ')) return text
+  let out = text
+  let nextEndIdx = text.indexOf('-----END ', 0)
+  if (nextEndIdx !== -1) {
+    const chunks: string[] = []
+    let lastEmit = 0
+    let cursor = 0
+    while (cursor < text.length && nextEndIdx !== -1) {
+      const beginIdx = text.indexOf('-----BEGIN ', cursor)
+      if (beginIdx === -1) break
+      PEM_BEGIN_STICKY.lastIndex = beginIdx
+      const beginMatch = PEM_BEGIN_STICKY.exec(text)
+      if (!beginMatch) {
+        cursor = beginIdx + 11
+        continue
+      }
+      const afterBegin = beginIdx + beginMatch[0].length
+      if (nextEndIdx < afterBegin) {
+        nextEndIdx = text.indexOf('-----END ', afterBegin)
+        if (nextEndIdx === -1) break
+      }
+      const nextBeginIdx = text.indexOf('-----BEGIN ', afterBegin)
+      if (nextBeginIdx !== -1 && nextBeginIdx < nextEndIdx) {
+        cursor = nextBeginIdx
+        continue
+      }
+      const searchEndLimit = Math.min(
+        nextBeginIdx === -1 ? text.length : nextBeginIdx,
+        afterBegin + MAX_PEM_BLOCK_BODY
+      )
+      let endIdx = nextEndIdx
+      let matchedEnd = -1
+      while (endIdx !== -1 && endIdx <= searchEndLimit) {
+        PEM_END_STICKY.lastIndex = endIdx
+        const endMatch = PEM_END_STICKY.exec(text)
+        if (endMatch) {
+          matchedEnd = endIdx + endMatch[0].length
+          break
+        }
+        endIdx = text.indexOf('-----END ', endIdx + 9)
+      }
+      if (matchedEnd !== -1) {
+        chunks.push(text.slice(lastEmit, beginIdx), hidden(text.slice(beginIdx, matchedEnd)))
+        lastEmit = matchedEnd
+        cursor = matchedEnd
+      } else {
+        if (endIdx === -1) break
+        nextEndIdx = endIdx
+        cursor = nextBeginIdx !== -1 && nextBeginIdx < nextEndIdx ? nextBeginIdx : afterBegin
+      }
+    }
+    if (chunks.length > 0) {
+      chunks.push(text.slice(lastEmit))
+      out = chunks.join('')
+    }
+  }
+  return out.includes('-----BEGIN ') ? out.replace(PEM_OPEN, hidden) : out
+}
+
 export function redactSecrets(text: string): string {
-  let out = text.replace(PEM_BLOCK, hidden).replace(PEM_OPEN, hidden)
+  let out = redactPemBlocks(text)
   for (const re of PROVIDER_SECRET_GLOBAL_PATTERNS) out = out.replace(re, REDACTED)
   return out
     .replace(URL_CREDENTIALS, (_m, scheme: string) => `${scheme}${REDACTED}@`)

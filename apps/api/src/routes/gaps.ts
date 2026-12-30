@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto'
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm'
 import Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { db } from '../db/index.js'
@@ -96,18 +96,24 @@ const codebaseOutputSchema = z.object({
   })).max(200).default([])
 })
 
-export const MAX_GAP_DOCS = 200
+export const MAX_GAP_DOCS = 50
 export const MAX_GAP_DOC_CHUNKS = 2000
 export const MAX_GAP_DOC_BYTES = 10 * 1024 * 1024
 
 export type DocChunk = { index: number; heading: string | null; text: string }
 
+export interface IndexedDocChunk {
+  chunk: DocChunk
+  searchable: string
+}
+
 export function buildGapDocsQuery(projectId: string, limit = MAX_GAP_DOCS) {
+  const adminPriority = sql`CASE WHEN lower(btrim(${projectDocs.source})) IN ('admin', 'manual', 'repo-scan', 'codebase-scan-extract') THEN 0 ELSE 1 END`
   return db
     .select({ chunks: projectDocs.chunks, filename: projectDocs.filename })
     .from(projectDocs)
     .where(eq(projectDocs.projectId, projectId))
-    .orderBy(desc(projectDocs.createdAt), projectDocs.filename)
+    .orderBy(asc(adminPriority), desc(projectDocs.createdAt), asc(projectDocs.filename))
     .limit(limit)
 }
 
@@ -131,6 +137,51 @@ export function collectBoundedDocChunks(
     }
   }
   return allChunks
+}
+
+export function indexDocChunks(chunks: Array<{ filename: string; chunk: DocChunk }>): IndexedDocChunk[] {
+  return chunks.map(({ filename, chunk }) => ({
+    chunk,
+    searchable: `${chunk.text} ${chunk.heading ?? ''} ${filename}`.toLowerCase()
+  }))
+}
+
+export function findRelevantDocContext(
+  indexedChunks: IndexedDocChunk[],
+  target: { verb: string; path: string; domain: string | null; summary: string | null; operationId?: string | null }
+): string | undefined {
+  if (indexedChunks.length === 0) return undefined
+  const pathSegments = target.path.split('/').filter(s => s && !s.startsWith(':') && !s.startsWith('{') && s.length > 2)
+  const keywords = [
+    ...pathSegments,
+    target.domain,
+    target.summary,
+    target.operationId
+  ].filter((s): s is string => !!s).map(s => s.toLowerCase())
+
+  if (keywords.length === 0) return undefined
+
+  const top: Array<{ chunk: DocChunk; score: number }> = []
+  for (const entry of indexedChunks) {
+    let score = 0
+    for (const kw of keywords) {
+      if (entry.searchable.includes(kw)) score += 1
+    }
+    if (score === 0) continue
+    if (top.length < 3) {
+      top.push({ chunk: entry.chunk, score })
+      top.sort((a, b) => b.score - a.score)
+    } else if (score > top[2].score) {
+      top[2] = { chunk: entry.chunk, score }
+      top.sort((a, b) => b.score - a.score)
+    }
+  }
+
+  if (top.length === 0) return undefined
+  return top.map(s => {
+    const heading = s.chunk.heading ? `[${s.chunk.heading}] ` : ''
+    return heading + s.chunk.text.slice(0, 800)
+  }).join('\n---\n')
 }
 
 export function buildGapSystemPrompt(nonce: string): string {
@@ -237,16 +288,9 @@ export function endpointHash(ctx: EndpointCtx): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 16)
 }
 
-const UNTRUSTED_MARKER_RE = /<<<(?:END_)?UNTRUSTED_/gi
-
-function stripBoundaryMarkers(content: string): string {
-  let out = content
-  let prev = ''
-  while (out !== prev) {
-    prev = out
-    out = out.replace(UNTRUSTED_MARKER_RE, '')
-  }
-  return out
+/** Single-pass linear neutralization of any `<<<` run so untrusted data can never forge boundary markers. */
+export function stripBoundaryMarkers(content: string): string {
+  return content.replace(/<{3,}/g, m => `${'< '.repeat(m.length - 1)}<`)
 }
 
 function wrapUntrusted(content: string, boundaryNonce: string): string {
@@ -501,39 +545,14 @@ export async function gapsRoutes(app: FastifyInstance) {
       }
     }
 
-    const docs = await buildGapDocsQuery(project.id)
-    const allChunks = collectBoundedDocChunks(docs)
+    const allowedTargets = targets.filter(t => !isBlocked(t.path))
+    const skippedByBlock = targets.length - allowedTargets.length
 
-    function findRelevantDocContext(target: { verb: string; path: string; domain: string | null; summary: string | null; operationId?: string | null }): string | undefined {
-      if (allChunks.length === 0) return undefined
-      const pathSegments = target.path.split('/').filter(s => s && !s.startsWith(':') && !s.startsWith('{') && s.length > 2)
-      const keywords = [
-        ...pathSegments,
-        target.domain,
-        target.summary,
-        target.operationId
-      ].filter((s): s is string => !!s).map(s => s.toLowerCase())
+    const indexedChunks = allowedTargets.length > 0
+      ? indexDocChunks(collectBoundedDocChunks(await buildGapDocsQuery(project.id)))
+      : []
 
-      if (keywords.length === 0) return undefined
-
-      const scored = allChunks.map(({ filename, chunk }) => {
-        const lc = (chunk.text + ' ' + (chunk.heading ?? '') + ' ' + filename).toLowerCase()
-        let score = 0
-        for (const kw of keywords) {
-          if (lc.includes(kw)) score += 1
-        }
-        return { chunk, score }
-      }).filter(s => s.score > 0).sort((a, b) => b.score - a.score)
-
-      if (scored.length === 0) return undefined
-      const top = scored.slice(0, 3)
-      return top.map(s => {
-        const heading = s.chunk.heading ? `[${s.chunk.heading}] ` : ''
-        return heading + s.chunk.text.slice(0, 800)
-      }).join('\n---\n')
-    }
-
-    const allCtxs: EndpointCtx[] = targets.map(t => ({
+    const ctxs: EndpointCtx[] = allowedTargets.map(t => ({
       targetId: t.id,
       verb: t.verb,
       path: t.path,
@@ -541,11 +560,8 @@ export async function gapsRoutes(app: FastifyInstance) {
       operationId: t.operationId,
       domain: t.domain,
       existingScenarios: Array.from(scenariosByTarget.get(t.id) ?? []).sort().slice(0, 8),
-      docContext: findRelevantDocContext(t)
+      docContext: findRelevantDocContext(indexedChunks, t)
     }))
-
-    const ctxs = allCtxs.filter(c => !isBlocked(c.path))
-    const skippedByBlock = allCtxs.length - ctxs.length
 
     const existingSuggestions = await db
       .select({ targetId: gapSuggestions.targetId, endpointHash: gapSuggestions.endpointHash, createdAt: gapSuggestions.createdAt })

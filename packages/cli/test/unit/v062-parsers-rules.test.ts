@@ -5,16 +5,21 @@ import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import {
   countTestsInAst,
   createVarScopeTracker,
+  extractMemberPropName,
   isDescribeBlockCall,
   isSkippedDescribeCall,
+  traverseActiveAst,
   walkActiveTests,
+  walkValueIdentifiers,
 } from '../../src/parsers/ts-ast-utils.js'
+import { createVarScopeTracker as createVarScopeTrackerDirect } from '../../src/parsers/ts-var-scope.js'
 import { extractPlaywrightEndpoints } from '../../src/parsers/playwright-api.js'
 import { countPlaywrightTests, extractTestCases } from '../../src/parsers/playwright-model.js'
 import { parsePlaywright, parsePlaywrightDetailed } from '../../src/parsers/playwright.js'
 import { extractVitestEndpoints, hasHttpApiCall, parseVitestApi } from '../../src/parsers/vitest-api.js'
 import { countCypressTests, extractCypressEndpoints, looksLikeCypress, parseCypressDetailed } from '../../src/parsers/cypress.js'
 import { noAssertion } from '../../src/rules/no-assertion.js'
+import { playwrightConditionalInTest } from '../../src/rules/playwright-conditional-in-test.js'
 import { commentedOutAssertion } from '../../src/rules/commented-out-assertion.js'
 import { scanAiApp } from '../../src/rules/ai-app.js'
 
@@ -649,37 +654,48 @@ test('WS3B #6: no-assertion skips test.describe.skip via both parsePlaywright an
   assert.match(viaPw[0].message, /active empty/)
 })
 
-test('WS3B #6: missing-await suppresses non-Playwright goto/isVisible/textContent/screenshot/tap while keeping Playwright receivers critical', () => {
+test('WS3B #6: missing-await suppresses non-Playwright goto/tap while catching Playwright-unique methods on stored locators and newPage() vars', () => {
   const src = `
     import { test, expect } from '@playwright/test'
-    test('non-playwright sync methods', async ({ page }) => {
+    test('non-playwright ambiguous sync methods stay suppressed', async ({ page }) => {
       stateMachine.goto('ready')
       mockRouter.goto('/x')
-      widget.isVisible()
-      widget.isHidden()
-      widget.isEnabled()
-      widget.isDisabled()
-      widget.isChecked()
-      el.textContent()
-      el.innerText()
-      el.innerHTML()
-      canvas.screenshot()
-      dropdown.selectOption('a')
-      uploader.setInputFiles('f.txt')
       gesture.tap()
+      input.focus()
+      el?.click()
       await expect(page.getByRole('main')).toBeVisible()
     })
-    test('real playwright missing awaits', async ({ page }) => {
+    test('real playwright missing awaits incl. stored locators and newPage()', async ({ page, context }) => {
       page.goto('/x')
       locator.isVisible()
       this.page.goto('/y')
       page.getByRole('button').textContent()
       page.screenshot()
+      uploader.setInputFiles('f.txt')
+      dropdown.selectOption('a')
+      card.screenshot()
+      btn.isVisible()
+      btn.isHidden()
+      btn.isEnabled()
+      btn.isDisabled()
+      cb.isChecked()
+      titleEl.textContent()
+      titleEl.innerText()
+      titleEl.innerHTML()
+      const tab = await context.newPage()
+      tab.goto('/checkout')
+      const submitBtn = page.getByRole('button', { name: 'Submit' })
+      submitBtn.click()
+      const emailInput = page.locator('#email')
+      emailInput.fill('qa@example.com')
       await expect(page.getByRole('main')).toBeVisible()
     })
   `
   const hits = parsePlaywright(src, 'missing-await.spec.ts').filter(i => i.rule === 'missing-await')
-  assert.deepEqual(hits.map(h => h.line), [21, 22, 23, 24, 25])
+  assert.deepEqual(
+    hits.map(h => h.line),
+    [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29, 31, 33]
+  )
   assert.ok(hits.every(h => h.severity === 'critical'))
 })
 
@@ -861,4 +877,273 @@ test('WS3B #7: CRLF (\\r\\n) parity across Playwright, Cypress, and Vitest', () 
       ['DELETE', '/api/orders/1', 204],
     ]
   )
+})
+
+// ── 8. R2 Audit Remediation Regression Tests ────────────────────────────────
+
+test('R2 #1: ts-var-scope extraction, shared AST helpers, and skipped-suite AST rule pruning in Vitest and Cypress', () => {
+  assert.equal(createVarScopeTracker, createVarScopeTrackerDirect)
+  const mem = firstStmtExpr("obj['status']") as TSESTree.MemberExpression
+  assert.equal(extractMemberPropName(mem), 'status')
+  const ids: string[] = []
+  walkValueIdentifiers(parseTs('const x = a.b + c({ k: d })'), id => { ids.push(id.name) })
+  assert.deepEqual(ids, ['x', 'a', 'c', 'd'])
+
+  let visitedSkipped = false
+  traverseActiveAst(parseTs("describe.skip('s', () => { expect(true).toBe(true) })"), node => {
+    if (node.type === 'Identifier' && node.name === 'expect') visitedSkipped = true
+  })
+  assert.equal(visitedSkipped, false)
+
+  // Vitest describe.skip must NOT leak per-node AST rules
+  const vitestSkipped = `
+    import { describe, it, expect } from 'vitest'
+    describe.skip('skipped suite', () => {
+      it('leaks nothing', async () => {
+        expect(true).toBe(true)
+        const res = await fetch('/api/skip')
+        expect(res.status).toBeLessThan(500)
+        try { expect(1).toBe(1) } catch {}
+      })
+    })
+    describe('active suite', () => {
+      it('clean', async () => {
+        const res = await fetch('/api/ok')
+        expect(res.status).toBe(200)
+        expect(await res.json()).toEqual({ id: 1 })
+      })
+    })
+  `
+  const vRes = parseVitestApi(vitestSkipped, 'skip-ast.api.test.ts', 'api')
+  assert.deepEqual(vRes.issues, [], `Vitest describe.skip leaked issues: ${JSON.stringify(vRes.issues)}`)
+
+  // Cypress context.skip / describe.skip must NOT leak per-node AST rules (cy.wait, tautology, broad-status, swallowed-error)
+  const cySkipped = `
+    context.skip('skipped context', () => {
+      it('leaks nothing', () => {
+        cy.wait(2000)
+        expect(true).toBe(true)
+        cy.request('/api/skip').then((res) => {
+          expect(res.status).to.be.below(500)
+        })
+        try { expect(1).to.eq(1) } catch {}
+      })
+    })
+    describe('active', () => {
+      it('clean', () => {
+        cy.visit('/')
+        cy.get('h1').should('be.visible')
+      })
+    })
+  `
+  const cyRes = parseCypressDetailed(cySkipped, 'skip-ast.cy.ts')
+  assert.deepEqual(cyRes.issues, [], `Cypress context.skip leaked issues: ${JSON.stringify(cyRes.issues)}`)
+})
+
+test('R2 #2: noAssertion and playwrightConditionalInTest are 100% pure/stateless across repeated Program and CallExpression calls', () => {
+  const src = `
+    import { test } from '@playwright/test'
+    test('branchy empty', async ({ page }) => {
+      if (Math.random() > 0.5) { await page.goto('/a') }
+    })
+  `
+  const ast = parseTs(src)
+  const testCall = (ast.body[1] as TSESTree.ExpressionStatement).expression as TSESTree.CallExpression
+
+  assert.equal(noAssertion(ast).length, 1)
+  assert.equal(noAssertion(testCall).length, 1, 'noAssertion(CallExpression) must remain stateless after noAssertion(Program)')
+  assert.equal(noAssertion(ast).length, 1)
+
+  assert.equal(playwrightConditionalInTest(ast).length, 1)
+  assert.equal(playwrightConditionalInTest(testCall).length, 1, 'playwrightConditionalInTest(CallExpression) must remain stateless after Program call')
+  assert.equal(playwrightConditionalInTest(ast).length, 1)
+})
+
+test('R2 #3: hasHttpApiCall fallback regex is linear-time (no ReDoS on 15,000 unclosed request() tokens)', () => {
+  const payload = 'request('.repeat(15_000)
+  const t0 = performance.now()
+  const result = hasHttpApiCall(payload)
+  const elapsed = performance.now() - t0
+  assert.equal(result, false)
+  assert.ok(elapsed < 50, `hasHttpApiCall took ${elapsed.toFixed(1)}ms on 15k unclosed request( (expected < 50ms)`)
+  assert.equal(hasHttpApiCall("const broken = ; request(app).get('/users')"), true)
+})
+
+test('R2 #4: extractCallContext lexical scoping, Headers.set/property mutations, inline-login reqOpts, and status-only-success precision', () => {
+  // 4a. Lexical block scope: inner shadowed const opts = {} in step 1 must NOT override outer opts in step 2
+  const scopedSrc = `
+    import { test, expect } from '@playwright/test'
+    test('other user cannot access order across steps', async ({ request }) => {
+      const opts = { headers: { Authorization: 'Bearer userB-token' } }
+      await test.step('step 1 without auth', async () => {
+        const opts = {}
+        const r1 = await request.get('/api/orders/1', opts)
+        expect(r1.status()).toBe(401)
+      })
+      await test.step('step 2 other user', async () => {
+        const r2 = await request.get('/api/orders/2', opts)
+        expect(r2.status()).toBe(404)
+      })
+    })
+  `
+  const scopedEps = extractPlaywrightEndpoints(scopedSrc, 'scoped.spec.ts')
+  assert.deepEqual(
+    scopedEps.map(e => [e.path, e.status, e.kinds]),
+    [
+      ['/api/orders/1', 401, ['unauth']],
+      ['/api/orders/2', 404, ['cross-user']],
+    ]
+  )
+
+  // 4b. Headers.set('Authorization', ...) and headers.Authorization = ... tracked in multi-call tests
+  const mutSrc = `
+    import { it, expect } from 'vitest'
+    it('other user cannot read via Headers.set or property mutation', async () => {
+      const created = await fetch('/api/orders', { method: 'POST', headers: { Authorization: 'Bearer userA' } })
+      expect(created.status).toBe(201)
+
+      const h1 = new Headers()
+      h1.set('Authorization', 'Bearer userB')
+      const r1 = await fetch('/api/orders/1', { headers: h1 })
+      expect(r1.status).toBe(404)
+
+      const h2: Record<string, string> = {}
+      h2.Authorization = 'Bearer userC'
+      const r2 = await fetch('/api/orders/2', { headers: h2 })
+      expect(r2.status).toBe(404)
+    })
+  `
+  const mutEps = extractVitestEndpoints(mutSrc, 'mut.api.test.ts')
+  assert.deepEqual(
+    mutEps.map(e => [e.path, e.status, e.kinds]),
+    [
+      ['/api/orders', 201, ['happy']],
+      ['/api/orders/1', 404, ['cross-user']],
+      ['/api/orders/2', 404, ['cross-user']],
+    ]
+  )
+
+  // 4c. Options variable with inline login HTTP call keeps its explicit Authorization header
+  const inlineLoginSrc = `
+    import { test, expect } from '@playwright/test'
+    test('other user cannot access order with inline login reqOpts', async ({ request }) => {
+      const created = await request.post('/api/orders', {
+        headers: { Authorization: 'Bearer userA' },
+        data: { sku: 'BOOK' }
+      })
+      expect(created.status()).toBe(201)
+      const { id } = await created.json()
+
+      const reqOpts = {
+        headers: {
+          Authorization: \`Bearer \${(await (await request.post('/api/login', { data: { user: 'userB' } })).json()).token}\`
+        }
+      }
+      const res = await request.get(\`/api/orders/\${id}\`, reqOpts)
+      expect(res.status()).toBe(404)
+    })
+  `
+  const inlineEps = extractPlaywrightEndpoints(inlineLoginSrc, 'inline-login.spec.ts')
+  const getEp = inlineEps.find(e => e.verb === 'GET' && e.path === '/api/orders/:id')
+  assert.deepEqual(getEp?.kinds, ['cross-user'], `expected cross-user BOLA, got ${JSON.stringify(getEp)}`)
+
+  // 4d. Renamed destructured status triggers status-only-success in Vitest
+  const renamedDestructSrc = `
+    import { it, expect } from 'vitest'
+    it('creates order checking only renamed status', async () => {
+      const { status: code } = await fetch('/api/orders', { method: 'POST' })
+      expect(code).toBe(201)
+    })
+    it('creates order checking renamed status AND body', async () => {
+      const res = await fetch('/api/orders', { method: 'POST' })
+      const { status: code } = res
+      expect(code).toBe(201)
+      expect((await res.json()).id).toBe(42)
+    })
+  `
+  const renamedParsed = parseVitestApi(renamedDestructSrc, 'renamed-status.api.test.ts', 'api')
+  const statusOnlyHits = renamedParsed.issues.filter(i => i.rule === 'status-only-success')
+  assert.equal(statusOnlyHits.length, 1, `expected 1 status-only-success, got: ${JSON.stringify(statusOnlyHits)}`)
+  assert.match(statusOnlyHits[0].message, /only renamed status/)
+
+  // 4e. expect(body.status).toBe(200) must NOT false-positive status-only-success in Playwright
+  const bodyStatusPw = `
+    import { test, expect } from '@playwright/test'
+    test('verifies payload status field only', async ({ request }) => {
+      const res = await request.get('/api/jobs/1')
+      const body = await res.json()
+      expect(body.status).toBe(200)
+    })
+    test('verifies HTTP status AND payload status field', async ({ request }) => {
+      const res = await request.get('/api/jobs/2')
+      expect(res.status()).toBe(200)
+      const body = await res.json()
+      expect(body.status).toBe('completed')
+    })
+  `
+  const bodyStatusOut = parsePlaywrightDetailed(bodyStatusPw, 'body-status.spec.ts')
+  assert.deepEqual(
+    bodyStatusOut.issues.filter(i => i.rule === 'status-only-success'),
+    [],
+    'body.status must not trigger status-only-success'
+  )
+})
+
+test('R2 #5: Cypress dynamic-URL cy.request no-assertion precision & non-terminal cy.contains/cy.findBy* action chains', () => {
+  const src = `
+    describe('cypress R2 precision', () => {
+      it('dynamic url cy.request defaults failOnStatusCode true', () => {
+        const url = getOrdersUrl()
+        cy.request(url)
+      })
+      it('dynamic url options object cy.request defaults failOnStatusCode true', () => {
+        const url = getOrdersUrl()
+        cy.request({ method: 'GET', url })
+      })
+      it('dynamic url cy.request with failOnStatusCode false and no assert stays critical', () => {
+        const url = getOrdersUrl()
+        cy.request({ method: 'GET', url, failOnStatusCode: false })
+      })
+      it('non-terminal cy.contains().click() stays critical no-assertion', () => {
+        cy.visit('/form')
+        cy.contains('Submit').click()
+      })
+      it('non-terminal cy.findByRole().type() stays critical no-assertion', () => {
+        cy.visit('/form')
+        cy.findByRole('textbox').type('hello')
+      })
+      it('terminal cy.contains() and cy.findByRole() still satisfy no-assertion', () => {
+        cy.visit('/form')
+        cy.contains('Submit').click()
+        cy.contains('Saved')
+        cy.findByRole('status')
+      })
+    })
+  `
+  const out = parseCypressDetailed(src, 'r2-cy.cy.ts')
+  const noAsserts = out.issues.filter(i => i.rule === 'no-assertion')
+  assert.equal(
+    noAsserts.length,
+    3,
+    `expected 3 no-assertion findings, got: ${noAsserts.map(i => `${i.severity}:${i.message}`).join(' | ')}`
+  )
+  assert.match(noAsserts[0].message, /failOnStatusCode false/)
+  assert.match(noAsserts[1].message, /cy\.contains\(\)\.click\(\)/)
+  assert.equal(noAsserts[1].severity, 'critical')
+  assert.match(noAsserts[2].message, /cy\.findByRole\(\)\.type\(\)/)
+  assert.equal(noAsserts[2].severity, 'critical')
+})
+
+test('R2 #6: swallowed-error keeps expect(deleteOrder(1)).resolves.toBe(true).catch(() => {}) critical while allowing cleanup .catch', () => {
+  const src = `
+    import { test, expect } from '@playwright/test'
+    test('swallowed assertion wrapping delete call stays critical', async () => {
+      await deleteOrder(1).catch(() => {})
+      await expect(deleteOrder(1)).resolves.toBe(true).catch(() => {})
+    })
+  `
+  const hits = parsePlaywright(src, 'swallow-delete.spec.ts').filter(i => i.rule === 'swallowed-error')
+  assert.equal(hits.length, 1, `expected 1 critical swallowed-error, got: ${JSON.stringify(hits)}`)
+  assert.equal(hits[0].severity, 'critical')
+  assert.equal(hits[0].line, 5)
 })

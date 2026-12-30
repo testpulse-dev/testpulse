@@ -72,8 +72,8 @@ async function readJson<T>(filePath: string): Promise<T> {
   }
   try {
     return JSON.parse(raw) as T
-  } catch (err) {
-    throw new Error(`Invalid JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  } catch {
+    throw new Error(`Invalid JSON in ${filePath}: invalid JSON syntax`)
   }
 }
 

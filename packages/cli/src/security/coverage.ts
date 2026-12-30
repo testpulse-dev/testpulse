@@ -161,7 +161,7 @@ export function computeSecurityCoverage(targets: OpenApiTarget[], endpoints: End
     check('invalid-input', {
       check: 'missing-input-validation-test',
       severity: 'warning',
-      detail: `${label} declares input constraints (${(t.constrainedInputs ?? []).slice(0, 3).join(', ')}) but no test sends invalid data and asserts 400/422`
+      detail: `${label} declares input constraints (${(t.constrainedInputs ?? []).slice(0, 3).map(redactSecrets).join(', ')}) but no test sends invalid data and asserts 400/422`
     })
 
     rows.push({

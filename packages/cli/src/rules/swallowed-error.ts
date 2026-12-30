@@ -76,9 +76,9 @@ export function swallowedError(node: TSESTree.Node, parent: TSESTree.Node | unde
     ) {
       if (/\/\/|\/\*/.test(text(arg.body as TSESTree.Node, source))) return []
       const receiverNode = node.callee.object as TSESTree.Node
-      const receiver = text(receiverNode, source)
-      if (CLEANUP_CALL.test(receiver)) return []
       const guardsAssertion = containsAssertionCall(receiverNode)
+      const receiver = text(receiverNode, source)
+      if (!guardsAssertion && CLEANUP_CALL.test(receiver)) return []
       return [{
         rule: 'swallowed-error',
         severity: guardsAssertion ? 'critical' : 'warning',

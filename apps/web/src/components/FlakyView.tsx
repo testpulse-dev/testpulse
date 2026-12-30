@@ -34,18 +34,30 @@ export function FlakyView({ project }: { project: string }) {
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
-    if (!project) return
-    let cancelled = false
+    if (!project) {
+      setReport(null)
+      setSlowest([])
+      setLoading(false)
+      setError(null)
+      return
+    }
+    const controller = new AbortController()
+    setReport(null)
+    setSlowest([])
     setLoading(true)
     setError(null)
     Promise.all([
-      fetchFlaky(project),
-      fetchSlowest(project).then(r => r.slowest).catch(() => [] as SlowScenario[])
+      fetchFlaky(project, controller.signal),
+      fetchSlowest(project, controller.signal).then(r => r.slowest).catch(() => [] as SlowScenario[])
     ])
-      .then(([r, s]) => { if (cancelled) return; setReport(r); setSlowest(s) })
-      .catch(e => { if (!cancelled) setError(String(e)) })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+      .then(([r, s]) => {
+        if (controller.signal.aborted) return
+        setReport(r)
+        setSlowest(s)
+      })
+      .catch(e => { if (!controller.signal.aborted) setError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
   }, [project])
 
   if (loading && !report) return <div className="empty">Loading flaky analysis…</div>

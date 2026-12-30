@@ -5,6 +5,7 @@ import { readBoundedText } from '../utils/http.js'
 export interface McpToolSchemaProperty {
   type?: string
   enum?: unknown[]
+  const?: unknown
   pattern?: string
   maxLength?: number
   description?: string
@@ -13,6 +14,13 @@ export interface McpToolSchemaProperty {
   examples?: unknown[]
   properties?: Record<string, McpToolSchemaProperty>
   items?: McpToolSchemaProperty | McpToolSchemaProperty[]
+  prefixItems?: McpToolSchemaProperty[]
+  anyOf?: McpToolSchemaProperty[]
+  oneOf?: McpToolSchemaProperty[]
+  allOf?: McpToolSchemaProperty[]
+  additionalProperties?: boolean | McpToolSchemaProperty
+  $defs?: Record<string, McpToolSchemaProperty>
+  definitions?: Record<string, McpToolSchemaProperty>
   [key: string]: unknown
 }
 
@@ -23,8 +31,16 @@ export interface McpTool {
     type?: string
     title?: string
     description?: string
+    const?: unknown
     properties?: Record<string, McpToolSchemaProperty>
     items?: McpToolSchemaProperty | McpToolSchemaProperty[]
+    prefixItems?: McpToolSchemaProperty[]
+    anyOf?: McpToolSchemaProperty[]
+    oneOf?: McpToolSchemaProperty[]
+    allOf?: McpToolSchemaProperty[]
+    additionalProperties?: boolean | McpToolSchemaProperty
+    $defs?: Record<string, McpToolSchemaProperty>
+    definitions?: Record<string, McpToolSchemaProperty>
     [key: string]: unknown
   }
   annotations?: {
@@ -37,7 +53,7 @@ export interface McpTool {
 
 export interface McpFinding {
   tool: string
-  check: 'tool-poisoning' | 'hidden-characters' | 'excessive-permissions' | 'unconstrained-input' | 'missing-annotations' | 'no-contract-test'
+  check: 'tool-poisoning' | 'hidden-characters' | 'excessive-permissions' | 'unconstrained-input' | 'missing-annotations' | 'no-contract-test' | 'tool-list-truncated'
   severity: 'critical' | 'warning' | 'info'
   detail: string
 }
@@ -55,15 +71,19 @@ const POISON_PATTERNS: Array<{ re: RegExp; why: string }> = [
 
 const BASE64_BLOB_RE = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{120,}={0,2}(?![A-Za-z0-9+/=])/g
 
+const BENIGN_PATH_SEGMENT_RE = /^(?:[a-z][a-z0-9]{0,39}|\d{1,12})$/
+
 function isBenignSlashPath(token: string): boolean {
-  if (token.includes('+') || token.includes('=')) return false
+  if (token.includes('+') || token.includes('=') || token.includes('//')) return false
   const parts = token.split('/')
   const slashCount = parts.length - 1
   const segments = parts.filter(Boolean)
-  if (!segments.every(seg => seg.length <= 48 && /^[A-Za-z0-9]+$/.test(seg))) return false
-  // UTF-8 Base64 can never begin with `/` (bytes >= 0xFC are invalid UTF-8).
-  if (token.startsWith('/') && segments.length >= 3) return true
-  return segments.length >= 4 && slashCount / token.length >= 0.03
+  const minSegments = token.startsWith('/') ? 3 : 4
+  if (segments.length < minSegments || slashCount / token.length < 0.03) return false
+  if (!segments.every(seg => BENIGN_PATH_SEGMENT_RE.test(seg))) return false
+  if (new Set(segments).size < Math.min(3, segments.length)) return false
+  const totalLen = segments.reduce((sum, seg) => sum + seg.length, 0)
+  return totalLen / segments.length >= 3 && segments.some(seg => /[a-z]{2}/.test(seg))
 }
 
 function hasLongBase64Blob(text: string): boolean {
@@ -81,11 +101,20 @@ const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u
 const ALWAYS_DANGEROUS_NAME = /(?:(?:^|[_-])(?:exec|eval|drop|kill)(?:$|[_-])|shell|bash|run[_-]?command|sql|delete|remove|write[_-]?file|chmod|sudo)/i
 const READ_COMPATIBLE_RISKY_NAME = /(?:^|[_-])(?:query|evaluate)(?:$|[_-])/i
 const DESC_CONTRADICTS_READ_ONLY = /\b(write|writes|modify|modifies|mutate|mutates|update|updates|insert|inserts|delete|deletes|drop|drops|remove|removes|overwrite|overwrites|execute\s+(?:arbitrary|any\s+command|shell|commands?)|arbitrary\s+(?:command|code|shell))\b/i
-const NEGATED_CLAUSE_RE = /\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never|cannot|can't|will\s+not|won't|must\s+not|mustn't|should\s+not|shouldn't|not\s+able\s+to|unable\s+to)\b[^.;!?\n]{0,200}?(?=\b(?:but|however|although|except|yet|though)\b|[.;!?\n]|$)/gi
+const NEGATED_CLAUSE_RE =
+  /\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never|cannot|can't|will\s+not|won't|must\s+not|mustn't|should\s+not|shouldn't|not\s+able\s+to|unable\s+to)\b[^,.:;!?\n\u2013\u2014]{0,200}?(?=\b(?:and|when|while|but|however|although|except|yet|though)\b|[,.:;!?\n\u2013\u2014]|$)/gi
 const FREEFORM_PARAM = /^(command|cmd|shell_command|script|code|sql|sql_query|query|path|file(path|name)?|file_path|directory|url|target_url|uri|expression)$/i
 const MAX_MCP_BYTES = 5 * 1024 * 1024
 const MAX_SCHEMA_DEPTH = 16
+const MAX_SCHEMA_VISITS = 5_000
 const MAX_TOOLS = 2_000
+const TRUNCATED_TOOL_COUNTS = new WeakMap<readonly McpTool[], number>()
+
+function normaliseToolName(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+}
 
 function stripNegatedClauses(desc: string): string {
   return desc.replace(NEGATED_CLAUSE_RE, ' ')
@@ -204,8 +233,41 @@ export function buildMinimalStdioEnv(
   return env
 }
 
-function normaliseSchema(node: unknown, depth: number): McpToolSchemaProperty | undefined {
-  if (depth > MAX_SCHEMA_DEPTH || !isPlainObject(node)) return undefined
+interface SchemaVisitBudget {
+  visits: number
+}
+
+function normaliseSchemaRecord(
+  raw: Record<string, unknown>,
+  depth: number,
+  budget: SchemaVisitBudget
+): Record<string, McpToolSchemaProperty> {
+  const out: Record<string, McpToolSchemaProperty> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (budget.visits >= MAX_SCHEMA_VISITS) break
+    const child = normaliseSchema(v, depth + 1, budget)
+    if (child) out[k] = child
+  }
+  return out
+}
+
+function normaliseSchemaArray(
+  raw: unknown[],
+  depth: number,
+  budget: SchemaVisitBudget
+): McpToolSchemaProperty[] {
+  const out: McpToolSchemaProperty[] = []
+  for (const item of raw) {
+    if (budget.visits >= MAX_SCHEMA_VISITS) break
+    const child = normaliseSchema(item, depth + 1, budget)
+    if (child) out.push(child)
+  }
+  return out
+}
+
+function normaliseSchema(node: unknown, depth: number, budget: SchemaVisitBudget): McpToolSchemaProperty | undefined {
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || !isPlainObject(node)) return undefined
+  budget.visits++
   const out: McpToolSchemaProperty = {}
   if (typeof node.type === 'string') out.type = node.type
   if (typeof node.title === 'string') out.title = node.title
@@ -213,37 +275,45 @@ function normaliseSchema(node: unknown, depth: number): McpToolSchemaProperty | 
   if (typeof node.pattern === 'string') out.pattern = node.pattern
   if (typeof node.maxLength === 'number') out.maxLength = node.maxLength
   if (Array.isArray(node.enum)) out.enum = node.enum
+  if (node.const !== undefined) out.const = node.const
   if (node.default !== undefined) out.default = node.default
   if (Array.isArray(node.examples)) out.examples = node.examples
-  if (isPlainObject(node.properties)) {
-    const props: Record<string, McpToolSchemaProperty> = {}
-    for (const [k, v] of Object.entries(node.properties)) {
-      const child = normaliseSchema(v, depth + 1)
-      if (child) props[k] = child
-    }
-    out.properties = props
-  }
+  if (isPlainObject(node.properties)) out.properties = normaliseSchemaRecord(node.properties, depth, budget)
   if (Array.isArray(node.items)) {
-    out.items = node.items
-      .map(item => normaliseSchema(item, depth + 1))
-      .filter((item): item is McpToolSchemaProperty => item !== undefined)
+    out.items = normaliseSchemaArray(node.items, depth, budget)
   } else if (isPlainObject(node.items)) {
-    const item = normaliseSchema(node.items, depth + 1)
+    const item = normaliseSchema(node.items, depth + 1, budget)
     if (item) out.items = item
   }
+  if (Array.isArray(node.prefixItems)) out.prefixItems = normaliseSchemaArray(node.prefixItems, depth, budget)
+  if (Array.isArray(node.anyOf)) out.anyOf = normaliseSchemaArray(node.anyOf, depth, budget)
+  if (Array.isArray(node.oneOf)) out.oneOf = normaliseSchemaArray(node.oneOf, depth, budget)
+  if (Array.isArray(node.allOf)) out.allOf = normaliseSchemaArray(node.allOf, depth, budget)
+  if (typeof node.additionalProperties === 'boolean') {
+    out.additionalProperties = node.additionalProperties
+  } else if (isPlainObject(node.additionalProperties)) {
+    const addl = normaliseSchema(node.additionalProperties, depth + 1, budget)
+    if (addl) out.additionalProperties = addl
+  }
+  if (isPlainObject(node.$defs)) out.$defs = normaliseSchemaRecord(node.$defs, depth, budget)
+  if (isPlainObject(node.definitions)) out.definitions = normaliseSchemaRecord(node.definitions, depth, budget)
   return out
 }
 
 function normaliseTools(raw: unknown): McpTool[] {
   if (!Array.isArray(raw)) return []
   const tools: McpTool[] = []
+  let truncated = false
   for (const item of raw) {
-    if (tools.length >= MAX_TOOLS) break
+    if (tools.length >= MAX_TOOLS) {
+      truncated = true
+      break
+    }
     if (!isPlainObject(item) || typeof item.name !== 'string' || item.name.length === 0) continue
     const tool: McpTool = { name: item.name }
     if (typeof item.description === 'string') tool.description = item.description
     if (isPlainObject(item.inputSchema)) {
-      const schema = normaliseSchema(item.inputSchema, 0)
+      const schema = normaliseSchema(item.inputSchema, 0, { visits: 0 })
       if (schema) tool.inputSchema = schema
     }
     if (isPlainObject(item.annotations)) {
@@ -255,57 +325,98 @@ function normaliseTools(raw: unknown): McpTool[] {
     }
     tools.push(tool)
   }
+  if (truncated || raw.length > MAX_TOOLS) {
+    TRUNCATED_TOOL_COUNTS.set(tools, raw.length)
+  }
   return tools
 }
 
-function collectStrings(value: unknown, out: string[], seen: WeakSet<object>, depth: number): void {
-  if (depth > MAX_SCHEMA_DEPTH || value == null) return
+function collectStrings(value: unknown, out: string[], seen: WeakSet<object>, depth: number, budget: SchemaVisitBudget): void {
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || value == null) return
   if (typeof value === 'string') {
+    budget.visits++
     out.push(value)
     return
   }
   if (typeof value !== 'object') return
   if (seen.has(value)) return
   seen.add(value)
+  budget.visits++
   if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, seen, depth + 1)
+    for (const item of value) {
+      if (budget.visits >= MAX_SCHEMA_VISITS) break
+      collectStrings(item, out, seen, depth + 1, budget)
+    }
     return
   }
   for (const v of Object.values(value as Record<string, unknown>)) {
-    collectStrings(v, out, seen, depth + 1)
+    if (budget.visits >= MAX_SCHEMA_VISITS) break
+    collectStrings(v, out, seen, depth + 1, budget)
   }
 }
 
-function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<object>, depth: number): void {
-  if (depth > MAX_SCHEMA_DEPTH || !isPlainObject(schema)) return
+function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<object>, depth: number, budget: SchemaVisitBudget): void {
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || !isPlainObject(schema)) return
   if (seen.has(schema)) return
   seen.add(schema)
+  budget.visits++
   if (typeof schema.title === 'string') out.push(schema.title)
   if (typeof schema.description === 'string') out.push(schema.description)
-  if (schema.default !== undefined) collectStrings(schema.default, out, seen, depth + 1)
-  if (Array.isArray(schema.examples)) collectStrings(schema.examples, out, seen, depth + 1)
-  if (Array.isArray(schema.enum)) collectStrings(schema.enum, out, seen, depth + 1)
-  if (isPlainObject(schema.properties)) {
-    for (const prop of Object.values(schema.properties)) {
-      collectSchemaStrings(prop, out, seen, depth + 1)
+  if (schema.const !== undefined) collectStrings(schema.const, out, seen, depth + 1, budget)
+  if (schema.default !== undefined) collectStrings(schema.default, out, seen, depth + 1, budget)
+  if (Array.isArray(schema.examples)) collectStrings(schema.examples, out, seen, depth + 1, budget)
+  if (Array.isArray(schema.enum)) collectStrings(schema.enum, out, seen, depth + 1, budget)
+  for (const mapKey of ['properties', '$defs', 'definitions'] as const) {
+    const rec = schema[mapKey]
+    if (isPlainObject(rec)) {
+      for (const prop of Object.values(rec)) {
+        if (budget.visits >= MAX_SCHEMA_VISITS) break
+        collectSchemaStrings(prop, out, seen, depth + 1, budget)
+      }
     }
   }
   if (Array.isArray(schema.items)) {
-    for (const item of schema.items) collectSchemaStrings(item, out, seen, depth + 1)
+    for (const item of schema.items) {
+      if (budget.visits >= MAX_SCHEMA_VISITS) break
+      collectSchemaStrings(item, out, seen, depth + 1, budget)
+    }
   } else if (isPlainObject(schema.items)) {
-    collectSchemaStrings(schema.items, out, seen, depth + 1)
+    collectSchemaStrings(schema.items, out, seen, depth + 1, budget)
+  }
+  for (const arrKey of ['prefixItems', 'anyOf', 'oneOf', 'allOf'] as const) {
+    const arr = schema[arrKey]
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (budget.visits >= MAX_SCHEMA_VISITS) break
+        collectSchemaStrings(item, out, seen, depth + 1, budget)
+      }
+    }
+  }
+  if (isPlainObject(schema.additionalProperties)) {
+    collectSchemaStrings(schema.additionalProperties, out, seen, depth + 1, budget)
   }
 }
 
 export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[] {
   const out: McpFinding[] = []
-  for (const t of tools) {
+  const truncatedFrom = TRUNCATED_TOOL_COUNTS.get(tools) ?? (tools.length > MAX_TOOLS ? tools.length : undefined)
+  if (truncatedFrom !== undefined) {
+    out.push({
+      tool: '<server>',
+      check: 'tool-list-truncated',
+      severity: 'critical',
+      detail: `MCP server returned ${truncatedFrom} tools, exceeding the ${MAX_TOOLS}-tool audit cap — ${truncatedFrom - MAX_TOOLS} tool(s) were not inspected`
+    })
+  }
+  const limit = Math.min(tools.length, MAX_TOOLS)
+  for (let idx = 0; idx < limit; idx++) {
+    const t = tools[idx]
     if (!t || typeof t !== 'object' || typeof t.name !== 'string') continue
     const desc = typeof t.description === 'string' ? t.description : ''
     const props = isPlainObject(t.inputSchema?.properties) ? t.inputSchema.properties : {}
     const texts: string[] = [t.name, desc]
     if (typeof t.annotations?.title === 'string') texts.push(t.annotations.title)
-    if (isPlainObject(t.inputSchema)) collectSchemaStrings(t.inputSchema, texts, new WeakSet<object>(), 0)
+    if (isPlainObject(t.inputSchema)) collectSchemaStrings(t.inputSchema, texts, new WeakSet<object>(), 0, { visits: 0 })
     const blob = texts.join('\n')
 
     const reasons = POISON_PATTERNS.filter(p => p.re.test(blob)).map(p => p.why)
@@ -318,8 +429,9 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
     }
 
     const effectiveDesc = stripNegatedClauses(desc)
-    const alwaysDangerous = ALWAYS_DANGEROUS_NAME.test(t.name)
-    const readCompatibleRisky = READ_COMPATIBLE_RISKY_NAME.test(t.name)
+    const normName = normaliseToolName(t.name)
+    const alwaysDangerous = ALWAYS_DANGEROUS_NAME.test(normName)
+    const readCompatibleRisky = READ_COMPATIBLE_RISKY_NAME.test(normName)
     const dangerousName = alwaysDangerous || readCompatibleRisky
     const risky = dangerousName || /\b(executes?|arbitrary|any\s+command|any\s+file|deletes?|overwrites?)\b/i.test(effectiveDesc)
     if (risky) {

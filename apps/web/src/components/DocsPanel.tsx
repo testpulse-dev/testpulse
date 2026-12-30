@@ -4,7 +4,7 @@ import { fetchProjectDocs, deleteProjectDoc, type ProjectDoc } from '../api.js'
 export function DocsPanel({ project, readOnly = false }: { project: string; readOnly?: boolean }) {
   const [docs, setDocs] = useState<ProjectDoc[]>([])
   const [error, setError] = useState<string | null>(null)
-  const removeAbortRef = useRef<AbortController | null>(null)
+  const removeControllersRef = useRef(new Set<AbortController>())
   const activeProjectRef = useRef(project)
 
   useEffect(() => {
@@ -15,6 +15,7 @@ export function DocsPanel({ project, readOnly = false }: { project: string; read
       return
     }
     const controller = new AbortController()
+    setDocs([])
     setError(null)
     fetchProjectDocs(project, controller.signal)
       .then(list => { if (!controller.signal.aborted) setDocs(list) })
@@ -23,16 +24,16 @@ export function DocsPanel({ project, readOnly = false }: { project: string; read
       })
     return () => {
       controller.abort()
-      removeAbortRef.current?.abort()
+      for (const c of removeControllersRef.current) c.abort()
+      removeControllersRef.current.clear()
     }
   }, [project])
 
   async function remove(id: string) {
     if (readOnly) return
     const targetProject = project
-    removeAbortRef.current?.abort()
     const controller = new AbortController()
-    removeAbortRef.current = controller
+    removeControllersRef.current.add(controller)
     setError(null)
     try {
       await deleteProjectDoc(targetProject, id, controller.signal)
@@ -42,6 +43,8 @@ export function DocsPanel({ project, readOnly = false }: { project: string; read
       if (!controller.signal.aborted && activeProjectRef.current === targetProject) {
         setError(`Could not remove the document: ${String(e)}`)
       }
+    } finally {
+      removeControllersRef.current.delete(controller)
     }
   }
 

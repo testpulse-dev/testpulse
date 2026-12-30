@@ -1,3 +1,4 @@
+import { stripCommentsPreservingLines } from '../security/classify.js'
 import type { Issue } from '../types.js'
 import { PROVIDER_SECRET_PATTERNS, redactSecrets } from '../utils/redact.js'
 
@@ -27,111 +28,81 @@ export function isCommentLine(trimmed: string): boolean {
   return trimmed.startsWith('*') && !KARATE_STEP.test(trimmed)
 }
 
-/**
- * Strip `/* ... *\/` block comments from a single line while tracking multi-line comment state.
- * Quotes (`'`, `"`, `` ` ``) are respected on-line so string literals like `'https://a/*b'` do not
- * open a block comment, and `//` outside strings/URLs stops scanning for `/*` on the remainder of the line.
- */
-export function stripBlockCommentsFromLine(line: string, inBlockComment: boolean): { code: string; inBlockComment: boolean } {
-  let out = ''
-  let inBlock = inBlockComment
-  let quote: "'" | '"' | '`' | null = null
-  let i = 0
-
-  while (i < line.length) {
-    if (inBlock) {
-      const end = line.indexOf('*/', i)
-      if (end === -1) return { code: out, inBlockComment: true }
-      inBlock = false
-      out += ' '
-      i = end + 2
-      continue
-    }
-    const ch = line[i]
-    if (quote !== null) {
-      out += ch
-      if (ch === '\\' && i + 1 < line.length) {
-        out += line[i + 1]
-        i += 2
-        continue
-      }
-      if (ch === quote) quote = null
-      i++
-      continue
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch
-      out += ch
-      i++
-      continue
-    }
-    if (ch === '/' && line[i + 1] === '/' && (i === 0 || (line[i - 1] !== ':' && line[i - 1] !== '\\'))) {
-      out += line.slice(i)
-      break
-    }
-    if (ch === '/' && line[i + 1] === '*') {
-      inBlock = true
-      out += ' '
-      i += 2
-      continue
-    }
-    out += ch
-    i++
-  }
-
-  return { code: out, inBlockComment: inBlock }
-}
-
 // ── hardcoded-secret ────────────────────────────────────────────────────────
 
-const PEM_BEGIN_RE = /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/
-const PEM_END_RE = /-----END[^-\r\n]*PRIVATE KEY-----/
-const PEM_STUB_MARKER = /(?:^|[^A-Za-z0-9+/=])(?:stub|test|mock|dummy|fake|placeholder|example)(?:[^A-Za-z0-9+/=]|$)/i
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/
+const PEM_END_RE = /-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/
+const EXPLICIT_PEM_STUB_RE =
+  /(?:stub|test|mock|dummy|fake|placeholder|example)[_-][A-Za-z0-9_-]+|[A-Za-z0-9_-]+[_-](?:stub|test|mock|dummy|fake|placeholder|example)|\b(?:stub|test|mock|dummy|fake|placeholder|example)[ \t]+(?:key|pem|private|cert|secret|data|body|value|only|stub|mock|fake)\b/i
 
 const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   ...PROVIDER_SECRET_PATTERNS,
   { name: 'private key block', re: PEM_BEGIN_RE },
 ]
+const SECRET_GLOBAL_PATTERNS: Array<{ name: string; re: RegExp }> = SECRET_PATTERNS.map(({ name, re }) => ({
+  name,
+  re: new RegExp(re.source, re.flags.includes('i') ? 'gi' : 'g')
+}))
+const SECRET_CUE_RE =
+  /-----BEGIN |(?:AKIA|ASIA)[0-9A-Z]|(?:gh[pousr]|github_pat|whsec|dop_v1|npm|hf)_|(?:sk|rk)_live_|xox[abprs]-|AIza|sk-|SG\.|pypi-|glpat-|tps?_|hooks\.slack|discord(?:app)?\.com\/api\/webhooks\/|eyJ/i
+const MAX_LONG_LINE_SCAN = 65_536
+
+const PROVIDER_PREFIX_RE =
+  /^(?:AKIA|ASIA|(?:gh[pousr]|github_pat|sk_live|rk_live|whsec|dop_v1|npm|hf|tps)_|(?:sk-ant|sk-proj|sk-svcacct|sk|xox[abprs]|pypi|glpat)-|AIza|SG\.|tp_[a-z0-9_-]{1,100}_)/i
+const SYNTHETIC_ZERO_X_RE = /^(?:0{10,}|x{10,}|(?:0+|x+)(?:[-_](?:0+|x+))+)$/i
+const SYNTHETIC_REPEAT_WORD_RE = /^(?:fake|dummy|mock|test|sample|example|placeholder|xxxx|0000)+$/i
+const SYNTHETIC_PHRASE_RE =
+  /^(?:fake|dummy|mock|sample|example|placeholder|test|not)(?:[-_](?:fake|dummy|mock|sample|example|placeholder|token|key|secret|for|testing|test|only|value|not|real|0+|x+))+$/i
+
+function isSyntheticProviderSecret(raw: string): boolean {
+  const body = raw.replace(PROVIDER_PREFIX_RE, '')
+  if (!body || body === raw) return false
+  return SYNTHETIC_ZERO_X_RE.test(body) || SYNTHETIC_REPEAT_WORD_RE.test(body) || SYNTHETIC_PHRASE_RE.test(body)
+}
 
 function isStubPemBody(body: string): boolean {
   const cleaned = body.replace(/\\n|\\r/g, '')
-  if (PEM_STUB_MARKER.test(cleaned)) return true
   const b64Chars = cleaned.replace(/[^A-Za-z0-9+/=]/g, '')
-  return b64Chars.length < 60
+  if (b64Chars.length < 60) return true
+  return EXPLICIT_PEM_STUB_RE.test(cleaned)
 }
 
-function isStubPemAtLine(line: string, lineIdx: number, allLines?: readonly string[]): boolean {
-  const begin = PEM_BEGIN_RE.exec(line)
-  if (!begin) return false
-  const afterBegin = line.slice(begin.index + begin[0].length)
-  const sameLineEnd = PEM_END_RE.exec(afterBegin)
-  if (sameLineEnd) return isStubPemBody(afterBegin.slice(0, sameLineEnd.index))
+function isStubPemAtLine(line: string, beginEnd: number, lineIdx: number, allLines?: readonly string[]): boolean {
+  const sameLineEndIdx = line.indexOf('-----END ', beginEnd)
+  const sameLineNextBegin = line.indexOf('-----BEGIN ', beginEnd)
+  if (sameLineEndIdx !== -1 && (sameLineNextBegin === -1 || sameLineEndIdx < sameLineNextBegin)) {
+    if (PEM_END_RE.test(line.slice(sameLineEndIdx, sameLineEndIdx + 80))) {
+      return isStubPemBody(line.slice(beginEnd, sameLineEndIdx))
+    }
+  }
+  if (sameLineNextBegin !== -1) return false
   if (!allLines) return false
-  let body = afterBegin
+  let body = line.slice(beginEnd)
   const limit = Math.min(allLines.length, lineIdx + 100)
   for (let j = lineIdx + 1; j < limit; j++) {
     const nextLine = allLines[j]
-    if (PEM_BEGIN_RE.test(nextLine)) return false
+    if (nextLine.includes('-----BEGIN ') && PEM_BEGIN_RE.test(nextLine)) return false
     const endMatch = PEM_END_RE.exec(nextLine)
     if (endMatch) {
-      body += '\n' + nextLine.slice(0, endMatch.index)
+      body += `\n${nextLine.slice(0, endMatch.index)}`
       return isStubPemBody(body)
     }
-    body += '\n' + nextLine
+    body += `\n${nextLine}`
     if (body.length > 8192) return false
   }
   return false
 }
 
 // the key may be quoted (JSON) and the declaration typed (`const password: string = '…'`)
-const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b["']?\s{0,5}(?::\s{0,5}string\s{0,5})?[:=]\s*(['"])([^'"\s]{8,})\2/i
+const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b["']?\s{0,5}(?::\s{0,5}string\s{0,5})?[:=]\s*(['"])([^'"\s]{8,})\2/gi
 /** `Basic <base64 of user:password>` */
 const BASIC_CREDENTIAL = /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})(?![A-Za-z0-9+/=])/g
 /** Obvious stand-ins: a value that says it is fake, or a trivial sequence, is not a leaked credential. */
 const FAKE_WORD = /fake|dummy|mock|sample|example|placeholder|invalid|not[-_ ]?real|testing|\btest/i
 const TRIVIAL_VALUE = /^(?:0?1234567890?|0123456789|(\d)\1+|abcdefgh\w*|qwerty\w*|asdf\w*)$/i
 /** Common password-policy dummy test fixtures (e.g. `P@ssw0rd123!`, `Str0ngP@ss99!`, `Admin@2026!`, `Test@1234!`). */
-const DUMMY_POLICY_PASSWORD = /(?:p[@a4]ssw[0o]rd|str[0o]ngp[@a4]ss)|^(?:admin|test|user|demo|guest|welcome|qwerty)[@!#$%._-]?\d{2,6}[!@#$%*?]?$/i
+const DUMMY_POLICY_PASSWORD =
+  /^(?:(?:my_?)?p[@a4]ssw[0o]rd|str[0o]ngp[@a4]ss)[!@#$%^&*\d]{0,6}$|^(?:admin|test|user|demo|guest|welcome|qwerty)[@!#$%._-]?\d{2,6}[!@#$%*?]?$/i
 const PLACEHOLDER_PARTS = new Set([
   'password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'key', 'hash', 'hashed',
   'unused', 'used', 'none', 'null', 'empty', 'old', 'new', 'fake', 'dummy',
@@ -217,40 +188,54 @@ export function isBasicAuthCredential(b64: string): boolean {
   return /^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !isPlaceholderCredential(`Basic ${b64}`)
 }
 
-export const hardcodedSecret: LineRule = (line, lineNo, _opts, ctx) => {
-  if (isCommentLine(line.trim())) return []
-  for (const { name, re } of SECRET_PATTERNS) {
-    const m = re.exec(line)
-    if (m) {
-      if (FAKE_WORD.test(m[0])) continue // `xoxb-fake-token-for-testing`
-      if (name === 'private key block' && isStubPemAtLine(line, ctx?.lineIndex ?? lineNo - 1, ctx?.lines)) {
-        continue // single-line or multi-line stub key like "\nTEST_MOCK_KEY\n", not a real private key
+function scanProviderSecretsInLine(
+  line: string,
+  lineNo: number,
+  ctx?: { lines: readonly string[]; lineIndex: number }
+): Issue | null {
+  if (!SECRET_CUE_RE.test(line)) return null
+  for (const { name, re } of SECRET_GLOBAL_PATTERNS) {
+    re.lastIndex = 0
+    for (const m of line.matchAll(re)) {
+      if (name === 'private key block') {
+        const beginEnd = (m.index ?? 0) + m[0].length
+        if (isStubPemAtLine(line, beginEnd, ctx?.lineIndex ?? lineNo - 1, ctx?.lines)) continue
+      } else if (isSyntheticProviderSecret(m[0])) {
+        continue
       }
-      return [{
+      return {
         rule: 'hardcoded-secret',
         severity: 'critical',
         message: `Hardcoded ${name} in test code: ${mask(m[0], true)}`,
         line: lineNo,
         category: 'security-hygiene',
         suggestion: 'Move the credential to an env var / secret store and rotate it — it is now in git history'
-      }]
+      }
     }
   }
-  for (const basic of line.matchAll(BASIC_CREDENTIAL)) {
-    // only a printable non-placeholder `user:password` pair counts; prose/other base64 after "Basic" is not a credential
-    if (isBasicAuthCredential(basic[1])) {
-      return [{
-        rule: 'hardcoded-secret',
-        severity: 'critical',
-        message: `Hardcoded Basic auth credential in test code (${basic[1].length} chars)`,
-        line: lineNo,
-        category: 'security-hygiene',
-        suggestion: 'Move the credential to an env var / secret store and rotate it — it is now in git history'
-      }]
+  return null
+}
+
+export const hardcodedSecret: LineRule = (line, lineNo, _opts, ctx) => {
+  if (isCommentLine(line.trim())) return []
+  const providerHit = scanProviderSecretsInLine(line, lineNo, ctx)
+  if (providerHit) return [providerHit]
+  if (line.includes('Basic')) {
+    for (const basic of line.matchAll(BASIC_CREDENTIAL)) {
+      // only a printable non-placeholder `user:password` pair counts; prose/other base64 after "Basic" is not a credential
+      if (isBasicAuthCredential(basic[1])) {
+        return [{
+          rule: 'hardcoded-secret',
+          severity: 'critical',
+          message: `Hardcoded Basic auth credential in test code (${basic[1].length} chars)`,
+          line: lineNo,
+          category: 'security-hygiene',
+          suggestion: 'Move the credential to an env var / secret store and rotate it — it is now in git history'
+        }]
+      }
     }
   }
-  const pw = PASSWORD_ASSIGN.exec(line)
-  if (pw) {
+  for (const pw of line.matchAll(PASSWORD_ASSIGN)) {
     const value = pw[3]
     if (!PLACEHOLDER.test(value) && !isPlaceholderValue(value) && !/test|dummy|example|fake|sample|demo|mock|local|wrong|invalid|short|weak|correct|valid/i.test(value) && !/^[a-z0-9]+([-_ ][a-z0-9]+){2,}$/i.test(value) && shannon(value) >= 3) {
       return [{
@@ -414,23 +399,17 @@ export const realLookingPii: LineRule = (line, lineNo) => {
 
 // ── secret-in-test-output ───────────────────────────────────────────────────
 
-const OUTPUT_CALL_OPEN = /\b(?:console\.(?:log|info|debug|warn)|print|System\.out\.println|testInfo\.attach|karate\.log)\s*\(/
+const OUTPUT_CALL_OPEN = /\b(?:console\.(?:log|info|debug|warn|error)|print|System\.out\.println|testInfo\.attach|karate\.log)\s*\(/g
 const KARATE_PRINT_PREFIX = /^\*\s+print\b/i
-const SENSITIVE_WORD = /\b(?:token|authorization|bearer|password|passwd|secret|api(?:\s*|[_-])key|cookie)\b/i
+const SENSITIVE_WORD = /\b(?:token|authorization|auth(?:\s*|[_-])headers?|bearer|password|passwd|secret|api(?:\s*|[_-])key|cookie)\b/i
 const SENSITIVE_LABEL = /^\s*(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]?\s*$/i
 const SENSITIVE_PREFIX_LABEL = /\b(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]\s*$/i
 const DIAGNOSTIC_PREFIX = /\b(?:invalid|missing|expired|wrong|bad|no|empty|unknown|absent|unexpected|failed|rejected|revoked)\s+(?:[\w-]+\s+){0,2}(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\b/i
-const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:Count|Length|Len|Size|Exists|Present|Valid|Required|Header|Error|Status|Code|Input|Field|Button|Btn|Label|Locator|Element|Selector|Form|Modal|Toggle|Icon|Placeholder|Endpoint|Url|URL|Uri|URI|Path|Route|Name|Type|Expiry|ExpiresAt|Ttl|TTL)$/
-const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|header|error|status|code|input|field|button|btn|label|locator|element|selector|form|modal|toggle|icon|placeholder|endpoint|url|uri|path|route|name|type|expiry|expires_at|ttl)$/i
+const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:Count|Length|Len|Size|Exists|Present|Valid|Required|Error|Status|Code|Input|Field|Button|Btn|Label|Locator|Element|Selector|Form|Modal|Toggle|Icon|Placeholder|Endpoint|Url|URL|Uri|URI|Path|Route|Name|Type|Expiry|ExpiresAt|Ttl|TTL)$/
+const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|error|status|code|input|field|button|btn|label|locator|element|selector|form|modal|toggle|icon|placeholder|endpoint|url|uri|path|route|name|type|expiry|expires_at|ttl)$/i
 const NON_DYNAMIC_KEYWORDS = /\b(?:true|false|null|undefined|await|typeof|void|new)\b/g
 
-function extractOutputArgs(line: string, trimmed: string): string | null {
-  if (KARATE_PRINT_PREFIX.test(trimmed)) {
-    return trimmed.replace(KARATE_PRINT_PREFIX, '').trim()
-  }
-  const m = OUTPUT_CALL_OPEN.exec(line)
-  if (!m) return null
-  const start = m.index + m[0].length
+function extractParenArgs(line: string, start: number): string {
   let depth = 1
   let quote: string | null = null
   let i = start
@@ -455,6 +434,19 @@ function extractOutputArgs(line: string, trimmed: string): string | null {
     i++
   }
   return line.slice(start)
+}
+
+function extractAllOutputArgs(line: string, trimmed: string): string[] {
+  if (KARATE_PRINT_PREFIX.test(trimmed)) {
+    return [trimmed.replace(KARATE_PRINT_PREFIX, '').trim()]
+  }
+  const calls: string[] = []
+  OUTPUT_CALL_OPEN.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = OUTPUT_CALL_OPEN.exec(line)) !== null) {
+    calls.push(extractParenArgs(line, m.index + m[0].length))
+  }
+  return calls
 }
 
 function analyzeOutputArgs(args: string): { nonLiteral: string; literals: string[]; hasInterpolation: boolean } {
@@ -559,22 +551,22 @@ function isSensitiveLiteralLabel(lit: string): boolean {
 export const secretInTestOutput: LineRule = (line, lineNo) => {
   const trimmed = line.trim()
   if (isCommentLine(trimmed)) return []
-  const args = extractOutputArgs(line, trimmed)
-  if (args === null) return []
-  const { nonLiteral, literals, hasInterpolation } = analyzeOutputArgs(args)
-  const hasDynamicExpr = hasInterpolation || /[A-Za-z_$][\w$]*/.test(nonLiteral.replace(NON_DYNAMIC_KEYWORDS, ' '))
-  if (!hasDynamicExpr) return []
-  if (!hasSensitiveIdentifier(nonLiteral) && !literals.some(isSensitiveLiteralLabel)) {
-    return []
+  const argList = extractAllOutputArgs(line, trimmed)
+  for (const args of argList) {
+    const { nonLiteral, literals, hasInterpolation } = analyzeOutputArgs(args)
+    const hasDynamicExpr = hasInterpolation || /[A-Za-z_$][\w$]*/.test(nonLiteral.replace(NON_DYNAMIC_KEYWORDS, ' '))
+    if (!hasDynamicExpr) continue
+    if (!hasSensitiveIdentifier(nonLiteral) && !literals.some(isSensitiveLiteralLabel)) continue
+    return [{
+      rule: 'secret-in-test-output',
+      severity: 'warning',
+      message: 'Test output prints a token / credential — it will land in CI logs and reports',
+      line: lineNo,
+      category: 'security-hygiene',
+      suggestion: 'Remove the log, or redact the value before printing'
+    }]
   }
-  return [{
-    rule: 'secret-in-test-output',
-    severity: 'warning',
-    message: 'Test output prints a token / credential — it will land in CI logs and reports',
-    line: lineNo,
-    category: 'security-hygiene',
-    suggestion: 'Remove the log, or redact the value before printing'
-  }]
+  return []
 }
 
 // ── insecure-http ───────────────────────────────────────────────────────────
@@ -604,39 +596,35 @@ export const insecureHttp: LineRule = (line, lineNo) => {
 
 // ── entry point ─────────────────────────────────────────────────────────────
 
-const LINE_RULES: LineRule[] = [
-  hardcodedSecret,
-  tlsVerificationDisabled,
-  productionTarget,
-  realLookingPii,
-  secretInTestOutput,
-  insecureHttp,
-]
-
 export function scanSecurityHygiene(source: string, opts: HygieneOptions = {}): Issue[] {
   const issues: Issue[] = []
-  const lines = source.split(/\r?\n/)
-  let inBlockComment = false
+  const stripped = stripCommentsPreservingLines(source)
+  const lines = stripped.split(/\r?\n/)
+  const hasProdDomains = (opts.productionDomains?.length ?? 0) > 0
+  const ctx = { lines, lineIndex: 0 }
+
   for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]
-    if (raw.length > 2000) {
-      // Keep multi-line block-comment state synchronized without scanning minified/generated blobs.
-      if (inBlockComment || raw.includes('/*')) {
-        inBlockComment = stripBlockCommentsFromLine(raw, inBlockComment).inBlockComment
+    const code = lines[i]
+    if (code.length < 6) continue
+    if (code.length > 2000) {
+      if (SECRET_CUE_RE.test(code)) {
+        ctx.lineIndex = i
+        const sample = code.length > MAX_LONG_LINE_SCAN ? code.slice(0, MAX_LONG_LINE_SCAN) : code
+        const hit = scanProviderSecretsInLine(sample, i + 1, ctx)
+        if (hit) issues.push(hit)
       }
       continue
     }
-    const rawTrimmed = raw.trim()
-    if (!inBlockComment && (rawTrimmed.startsWith('//') || rawTrimmed.startsWith('#') || (rawTrimmed.startsWith('*') && !KARATE_STEP.test(rawTrimmed)))) {
-      continue
-    }
-    const stripped = stripBlockCommentsFromLine(raw, inBlockComment)
-    inBlockComment = stripped.inBlockComment
-    const code = stripped.code
     const codeTrimmed = code.trim()
-    if (codeTrimmed.length === 0 || isCommentLine(codeTrimmed)) continue
-    const ctx = { lines, lineIndex: i }
-    for (const rule of LINE_RULES) issues.push(...rule(code, i + 1, opts, ctx))
+    if (codeTrimmed.length < 6 || isCommentLine(codeTrimmed)) continue
+    ctx.lineIndex = i
+    const lineNo = i + 1
+    issues.push(...hardcodedSecret(code, lineNo, opts, ctx))
+    issues.push(...tlsVerificationDisabled(code, lineNo, opts, ctx))
+    if (hasProdDomains) issues.push(...productionTarget(code, lineNo, opts, ctx))
+    issues.push(...realLookingPii(code, lineNo, opts, ctx))
+    issues.push(...secretInTestOutput(code, lineNo, opts, ctx))
+    if (code.includes('http://')) issues.push(...insecureHttp(code, lineNo, opts, ctx))
   }
   return issues
 }

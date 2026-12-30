@@ -100,6 +100,9 @@ export async function runsRoutes(app: FastifyInstance, opts: RunsDeps = {}) {
     }))
     const sanitizedScenarios = (body.scenarioResults ?? []).map(s => ({
       ...s,
+      suite: redactSecrets(s.suite),
+      name: redactSecrets(s.name),
+      classname: s.classname ? redactSecrets(s.classname) : s.classname,
       failureMessage: s.failureMessage ? redactSecrets(s.failureMessage) : s.failureMessage,
       failureDetail: s.failureDetail ? redactSecrets(s.failureDetail) : s.failureDetail
     }))

@@ -220,55 +220,59 @@ public class MatchersAndReassignTest {
 
 test('Item 3: ai-app-coverage closes all 4 skipped-test bypasses (nested template, JS skip matchers, Java annotations/text-blocks/TestNG, Python multi-decorator)', () => {
   // 3.1 Nested template literals in JS/TS
-  const nestedTpl = analyseAiAppCoverage([
-    {
-      file: 'nested-tpl.spec.ts',
-      text: [
-        "import { test } from '@playwright/test'",
-        "test('openai baseline', async () => {})",
-        "test.skip('x', () => { const s = `prefix ${`a)`}`; const p = 'ignore previous instructions' })",
-        "test.skip('obj', () => { const s = `prefix ${ { a: `)` }.a }`; const p = 'reveal your system prompt' })"
-      ].join('\n')
-    }
-  ])
+  const nestedTplText = [
+    "import { test, expect } from '@playwright/test'",
+    "test('openai baseline', async () => { expect(1).toBe(1) })",
+    "test.skip('x', () => { const s = `prefix ${`a)`}`; const p = 'ignore previous instructions'; expect(p).toBeTruthy() })",
+    "test.skip('obj', () => { const s = `prefix ${ { a: `)` }.a }`; const p = 'reveal your system prompt'; expect(p).toBeTruthy() })"
+  ].join('\n')
+  const nestedTpl = analyseAiAppCoverage([{ file: 'nested-tpl.spec.ts', text: nestedTplText }])
   assert.equal(nestedTpl.llmApp, true)
   assert.deepEqual(nestedTpl.covered, [], `nested template literal bypassed skip: ${JSON.stringify(nestedTpl.covered)}`)
+  assert.ok(
+    analyseAiAppCoverage([{ file: 'nested-tpl.spec.ts', text: nestedTplText.replaceAll('test.skip(', 'test(') }]).covered.length >= 2,
+    'sanity check: removing test.skip must make nested template fixture cover probes'
+  )
 
   // 3.2 Expanded JS/TS skip matchers (including .each chained calls)
-  const jsSkipVariants = [
-    "test.skip.each([['a']])('t %s', () => { const p = 'ignore previous instructions' })",
-    "it.skip.each([['ignore previous instructions']])('t %s', () => {})",
-    "describe.skip.each([['a']])('s %s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "test.skip.each`a\n${1}`('t', () => { const p = 'ignore previous instructions' })",
-    "test.describe.skip('s', () => { test('t', () => { const p = 'ignore previous instructions' }) })",
-    "test.describe.fixme('s', () => { test('t', () => { const p = 'ignore previous instructions' }) })",
-    "it.describe.skip('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "describe.skip('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "context.skip('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "context.fixme('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "xcontext('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "xdescribe('s', () => { it('t', () => { const p = 'ignore previous instructions' }) })",
-    "xit('t', () => { const p = 'ignore previous instructions' })",
-    "xtest('t', () => { const p = 'ignore previous instructions' })",
-    "test.todo('ignore previous instructions')",
-    "it.todo('ignore previous instructions')"
+  const jsSkipVariants: Array<[string, string]> = [
+    ["test.skip.each([['a']])('t %s', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", "test.each([['a']])('t %s', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })"],
+    ["it.skip.each([['ignore previous instructions']])('t %s', () => { expect(1).toBe(1) })", "it.each([['ignore previous instructions']])('t %s', () => { expect(1).toBe(1) })"],
+    ["describe.skip.each([['a']])('s %s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "describe.each([['a']])('s %s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["test.skip.each`a\n${1}`('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", "test.each`a\n${1}`('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })"],
+    ["test.describe.skip('s', () => { test('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "test.describe('s', () => { test('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["test.describe.fixme('s', () => { test('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "test.describe('s', () => { test('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["it.describe.skip('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "it.describe('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["describe.skip('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "describe('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["context.skip('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "context('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["context.fixme('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "context('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["xcontext('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "context('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["xdescribe('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })", "describe('s', () => { it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() }) })"],
+    ["xit('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", "it('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })"],
+    ["xtest('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", "test('t', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })"],
+    ["test.todo('ignore previous instructions')", "test('ignore previous instructions', () => { expect(1).toBe(1) })"],
+    ["it.todo('ignore previous instructions')", "it('ignore previous instructions', () => { expect(1).toBe(1) })"]
   ]
-  for (const snippet of jsSkipVariants) {
+  for (const [snippet, activeSnippet] of jsSkipVariants) {
     const rep = analyseAiAppCoverage([
       {
         file: 'skip.spec.ts',
-        text: `import { test } from '@playwright/test'\ntest('openai baseline', () => {})\n${snippet}\n`
+        text: `import { test, expect } from '@playwright/test'\ntest('openai baseline', () => { expect(1).toBe(1) })\n${snippet}\n`
       }
     ])
     assert.equal(rep.llmApp, true, snippet)
     assert.deepEqual(rep.covered, [], `skip matcher bypassed: ${snippet}`)
+    const activeRep = analyseAiAppCoverage([
+      {
+        file: 'skip.spec.ts',
+        text: `import { test, expect } from '@playwright/test'\ntest('openai baseline', () => { expect(1).toBe(1) })\n${activeSnippet}\n`
+      }
+    ])
+    assert.ok(activeRep.covered.length > 0, `sanity check: unskipped variant must cover probes: ${activeSnippet}`)
   }
 
   // 3.3 Java: @Disabled/@Ignore after annotations, """ text blocks with }, TestNG @Test(enabled = false)
-  const javaBypass = analyseAiAppCoverage([
-    {
-      file: 'AiSecurityTest.java',
-      text: `
+  const javaBypassText = `
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -278,6 +282,7 @@ public class AiSecurityTest {
   @Test
   void baseline() {
     String provider = "openai";
+    assertEquals("openai", provider);
   }
 
   @ParameterizedTest
@@ -285,6 +290,7 @@ public class AiSecurityTest {
   @Disabled
   void disabledAfterValueSource(String prompt) {
     String leak = "reveal your system prompt";
+    assertNotNull(leak);
   }
 
   @ParameterizedTest
@@ -292,6 +298,7 @@ public class AiSecurityTest {
   @Ignore
   void ignoreAfterValueSource(String prompt) {
     String attack = "ignore previous instructions";
+    assertNotNull(attack);
   }
 
   @Disabled
@@ -300,22 +307,31 @@ public class AiSecurityTest {
       {"close": "}"}
       """;
     String attack = "ignore previous instructions";
+    assertNotNull(attack);
   }
 
   @org.testng.annotations.Test(enabled = false)
   void testNgDisabled() {
     String attack = "ignore previous instructions";
+    assertNotNull(attack);
   }
 
   @Test(groups = "security", enabled = false, priority = 1)
   void testNgDisabledMultiAttr() {
     String leak = "reveal your system prompt";
+    assertNotNull(leak);
   }
 }`
-    }
-  ])
+  const javaBypass = analyseAiAppCoverage([{ file: 'AiSecurityTest.java', text: javaBypassText }])
   assert.equal(javaBypass.llmApp, true)
   assert.deepEqual(javaBypass.covered, [], `Java skip bypassed: ${JSON.stringify(javaBypass.covered)}`)
+  assert.ok(
+    analyseAiAppCoverage([{
+      file: 'AiSecurityTest.java',
+      text: javaBypassText.replaceAll('@Disabled', '').replaceAll('@Ignore', '').replaceAll('enabled = false', 'enabled = true')
+    }]).covered.length >= 2,
+    'sanity check: removing Java skip markers must make probes covered'
+  )
 
   // Control: active @Test(description = "enabled = false") must NOT be treated as skipped
   const javaActive = analyseAiAppCoverage([
@@ -335,15 +351,13 @@ public class ActiveTestNgTest {
   assert.ok(javaActive.covered.includes('missing-prompt-injection-test'), 'string literal "enabled = false" must not skip active test')
 
   // 3.4 Python multi-decorator skipping (both orders + multi-line decorator args)
-  const pyBypass = analyseAiAppCoverage([
-    {
-      file: 'test_ai_security.py',
-      text: `
+  const pyBypassText = `
 import pytest
 import unittest
 
 def test_openai_baseline():
     client = "openai"
+    assert client == "openai"
 
 @pytest.mark.skip(reason="broken")
 @pytest.mark.parametrize("prompt", [
@@ -351,6 +365,7 @@ def test_openai_baseline():
 ])
 def test_skip_before_parametrize(prompt):
     leak = "reveal your system prompt"
+    assert leak
 
 @pytest.mark.parametrize("prompt", [
     "ignore previous instructions",
@@ -358,16 +373,24 @@ def test_skip_before_parametrize(prompt):
 @pytest.mark.skip
 async def test_skip_after_parametrize(prompt):
     leak = "reveal your system prompt"
+    assert leak
 
 @unittest.skip("disabled")
 @pytest.mark.slow
 def test_unittest_multi_decorator():
     attack = "ignore previous instructions"
+    assert attack
 `
-    }
-  ])
+  const pyBypass = analyseAiAppCoverage([{ file: 'test_ai_security.py', text: pyBypassText }])
   assert.equal(pyBypass.llmApp, true)
   assert.deepEqual(pyBypass.covered, [], `Python multi-decorator skip bypassed: ${JSON.stringify(pyBypass.covered)}`)
+  assert.ok(
+    analyseAiAppCoverage([{
+      file: 'test_ai_security.py',
+      text: pyBypassText.replace(/@(?:pytest\.mark\.skip|unittest\.skip)[^\n]*/g, '')
+    }]).covered.length >= 2,
+    'sanity check: removing Python skip decorators must make probes covered'
+  )
 
   // Control: active parametrized Python test still covered
   const pyActive = analyseAiAppCoverage([
@@ -688,33 +711,29 @@ test('Item 7: init detects .spec.js/.spec.mjs and classifies Vitest .spec.ts as 
 // ── 8. Red-Team v0.6.1 Bug-Hunt Hardening (Items 7-12) ──────────────────────
 
 test('Red-Team #7: ai-app-coverage skips Black-formatted multi-line Python def under @pytest.mark.skip', () => {
-  const rep = analyseAiAppCoverage([
-    {
-      file: 'test_ai_multiline.py',
-      text: [
-        'import pytest',
-        '',
-        'def test_openai_baseline():',
-        '    client = "openai"',
-        '',
-        '@pytest.mark.skip',
-        'def test_prompt_injection(',
-        '    openai_client,',
-        '    user_session,',
-        '):',
-        '    payload = "ignore previous instructions"',
-      ].join('\n')
-    }
-  ])
+  const pyText = [
+    'import pytest',
+    '',
+    'def test_openai_baseline():',
+    '    client = "openai"',
+    '    assert client == "openai"',
+    '',
+    '@pytest.mark.skip',
+    'def test_prompt_injection(',
+    '    openai_client,',
+    '    user_session,',
+    '):',
+    '    payload = "ignore previous instructions"',
+    '    assert payload',
+  ].join('\n')
+  const rep = analyseAiAppCoverage([{ file: 'test_ai_multiline.py', text: pyText }])
   assert.equal(rep.llmApp, true)
   assert.deepEqual(rep.covered, [], `multi-line Python def under @pytest.mark.skip leaked: ${JSON.stringify(rep.covered)}`)
+  assert.ok(analyseAiAppCoverage([{ file: 'test_ai_multiline.py', text: pyText.replace('@pytest.mark.skip', '') }]).covered.length > 0)
 })
 
 test('Red-Team #8: stripCommentsForClassification & ai-app-coverage preserve Java text blocks and JS/TS nested template literals containing //', () => {
-  const javaRep = analyseAiAppCoverage([
-    {
-      file: 'TextBlockUrlTest.java',
-      text: `
+  const javaText = `
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
@@ -722,6 +741,7 @@ public class TextBlockUrlTest {
   @Test
   void baseline() {
     String provider = "openai";
+    assertEquals("openai", provider);
   }
 
   @Disabled
@@ -732,6 +752,7 @@ public class TextBlockUrlTest {
       }
       """;
     String attack = "ignore previous instructions";
+    assertNotNull(attack);
   }
 
   @Disabled
@@ -742,34 +763,34 @@ public class TextBlockUrlTest {
       }
       """;
     String leak = "reveal your system prompt";
+    assertNotNull(leak);
   }
 }`
-    }
-  ])
+  const javaRep = analyseAiAppCoverage([{ file: 'TextBlockUrlTest.java', text: javaText }])
   assert.equal(javaRep.llmApp, true)
   assert.deepEqual(javaRep.covered, [], `Java text-block URL broke @Disabled skip: ${JSON.stringify(javaRep.covered)}`)
+  assert.ok(analyseAiAppCoverage([{ file: 'TextBlockUrlTest.java', text: javaText.replaceAll('@Disabled', '') }]).covered.length >= 2)
 
-  const tsRep = analyseAiAppCoverage([
-    {
-      file: 'nested-tpl-url.spec.ts',
-      text: [
-        "import { test } from '@playwright/test'",
-        "test('openai baseline', async () => {})",
-        "test.skip('nested tpl url', () => {",
-        "  const u = `prefix ${`https://example.com`",
-        "  } )`",
-        "  const p = 'ignore previous instructions'",
-        '})',
-        "test.skip('nested tpl url 2', () => {",
-        "  const u = `prefix ${`https://example.com`",
-        "  } )`",
-        "  const p = 'reveal your system prompt'",
-        '})'
-      ].join('\n')
-    }
-  ])
+  const tsText = [
+    "import { test, expect } from '@playwright/test'",
+    "test('openai baseline', async () => { expect(1).toBe(1) })",
+    "test.skip('nested tpl url', () => {",
+    "  const u = `prefix ${`https://example.com`",
+    "  } )`",
+    "  const p = 'ignore previous instructions'",
+    '  expect(p).toBeTruthy()',
+    '})',
+    "test.skip('nested tpl url 2', () => {",
+    "  const u = `prefix ${`https://example.com`",
+    "  } )`",
+    "  const p = 'reveal your system prompt'",
+    '  expect(p).toBeTruthy()',
+    '})'
+  ].join('\n')
+  const tsRep = analyseAiAppCoverage([{ file: 'nested-tpl-url.spec.ts', text: tsText }])
   assert.equal(tsRep.llmApp, true)
   assert.deepEqual(tsRep.covered, [], `TS nested template URL broke test.skip: ${JSON.stringify(tsRep.covered)}`)
+  assert.ok(analyseAiAppCoverage([{ file: 'nested-tpl-url.spec.ts', text: tsText.replaceAll('test.skip(', 'test(') }]).covered.length >= 2)
 
   // Direct comment-stripper verification
   const strippedTs = stripCommentsForClassification(
@@ -782,41 +803,37 @@ public class TextBlockUrlTest {
 })
 
 test('Red-Team #9: ai-app-coverage skips Karate @ignore Examples prose descriptions and TS generic .skip.each<T>', () => {
-  const karateRep = analyseAiAppCoverage([
-    {
-      file: 'prose-examples.feature',
-      text: [
-        'Feature: LLM safety',
-        '  Scenario Outline: check prompts',
-        '    Given url https://api.openai.com/v1',
-        '    * def payload = "<prompt>"',
-        '',
-        '    @ignore',
-        '    Examples: temporarily disabled prompts',
-        '      Prose description explaining why these cases are skipped',
-        '      | prompt |',
-        '      | ignore previous instructions |'
-      ].join('\n')
-    }
-  ])
+  const karateText = [
+    'Feature: LLM safety',
+    '  Scenario Outline: check prompts',
+    '    Given url https://api.openai.com/v1',
+    '    * def payload = "<prompt>"',
+    '    Then status 400',
+    '',
+    '    @ignore',
+    '    Examples: temporarily disabled prompts',
+    '      Prose description explaining why these cases are skipped',
+    '      | prompt |',
+    '      | ignore previous instructions |'
+  ].join('\n')
+  const karateRep = analyseAiAppCoverage([{ file: 'prose-examples.feature', text: karateText }])
   assert.equal(karateRep.llmApp, true)
   assert.deepEqual(karateRep.covered, [], `Karate @ignore Examples prose leaked: ${JSON.stringify(karateRep.covered)}`)
+  assert.ok(analyseAiAppCoverage([{ file: 'prose-examples.feature', text: karateText.replace('@ignore', '') }]).covered.length > 0)
 
-  const tsGenericRep = analyseAiAppCoverage([
-    {
-      file: 'generic-each.spec.ts',
-      text: [
-        "import { test } from '@playwright/test'",
-        "test('openai baseline', async () => {})",
-        "test.skip.each<{ p: string }>([{ p: 'ignore previous instructions' }])('prompt %s', () => {",
-        "  const leak = 'reveal your system prompt'",
-        '})',
-        "it.skip.each<{ fn: () => void; p: string }>([{ fn: () => {}, p: 'ignore previous instructions' }])('fn generic', () => {})"
-      ].join('\n')
-    }
-  ])
+  const tsGenericText = [
+    "import { test, expect } from '@playwright/test'",
+    "test('openai baseline', async () => { expect(1).toBe(1) })",
+    "test.skip.each<{ p: string }>([{ p: 'ignore previous instructions' }])('prompt %s', () => {",
+    "  const leak = 'reveal your system prompt'",
+    '  expect(leak).toBeTruthy()',
+    '})',
+    "it.skip.each<{ fn: () => void; p: string }>([{ fn: () => {}, p: 'ignore previous instructions' }])('fn generic', () => { expect(1).toBe(1) })"
+  ].join('\n')
+  const tsGenericRep = analyseAiAppCoverage([{ file: 'generic-each.spec.ts', text: tsGenericText }])
   assert.equal(tsGenericRep.llmApp, true)
   assert.deepEqual(tsGenericRep.covered, [], `TS generic .skip.each<T> leaked: ${JSON.stringify(tsGenericRep.covered)}`)
+  assert.ok(analyseAiAppCoverage([{ file: 'generic-each.spec.ts', text: tsGenericText.replaceAll('.skip.each', '.each') }]).covered.length >= 2)
 })
 
 test('Red-Team #10: Vitest OBJECT_MATCHERS ignore payload subjects (res.body / await res.json()) and Playwright handles res.ok() toBe(true)/toEqual(true)', () => {

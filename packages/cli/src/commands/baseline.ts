@@ -5,7 +5,7 @@ import { collectFailedRelFiles, createBaselineFile, createDirectoryScopeMatcher,
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { isInsideBoundary } from '../utils/walk.js'
-import { canonical, gitRoot, parseStrictArgs } from './shared.js'
+import { canonical, gitRoot, parseStrictArgs, resolveDefaultTargetPath } from './shared.js'
 
 const USAGE = `Usage: testpulse baseline [path] [options]
 
@@ -34,7 +34,7 @@ export async function runBaseline(argv: string[]): Promise<void> {
     process.exit(2)
   }
 
-  const targetArg = positionals[0] ?? './e2e'
+  const targetArg = positionals[0] ?? resolveDefaultTargetPath()
   const absolutePath = canonical(path.resolve(process.cwd(), targetArg))
   const targetIsFile = (() => {
     try { return statSync(absolutePath).isFile() } catch { return false }

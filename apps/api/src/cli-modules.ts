@@ -1,7 +1,11 @@
 /**
- * The repo-scan route reuses the CLI engine via explicit typed subpath exports (`testpulse/*`).
+ * All `testpulse/*` subpath imports live strictly in this boundary module.
  * The CLI must be built before the API typechecks or runs (`pnpm --filter testpulse run build`).
  */
+import { redactSecrets } from 'testpulse/utils/redact'
+
+export { redactSecrets }
+
 export interface CliEngine {
   analyzeDirectory: (dir: string, opts?: { skipIgnores?: boolean; rootBoundary?: string; maxFiles?: number }) => Promise<{
     results: Array<{ file: string; tests?: number; parseError?: string; issues: Array<{ line: number; rule: string; severity: string; message: string; fingerprint?: string; scenarioName?: string }> }>
@@ -20,11 +24,10 @@ export interface CliEngine {
 
 export async function loadCli(): Promise<CliEngine> {
   try {
-    const [a, c, j, r, s] = await Promise.all([
+    const [a, c, j, s] = await Promise.all([
       import('testpulse/analyzer'),
       import('testpulse/codebase'),
       import('testpulse/junit'),
-      import('testpulse/utils/redact'),
       import('testpulse/scoring')
     ])
     return {
@@ -33,7 +36,7 @@ export async function loadCli(): Promise<CliEngine> {
       loadJunitResults: j.loadJunitResults,
       findJunitFiles: j.findJunitFiles,
       parseJunitFile: j.parseJunitFile,
-      redactSecrets: r.redactSecrets,
+      redactSecrets,
       computeScore: s.computeScore
     }
   } catch (err) {

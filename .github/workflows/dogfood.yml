@@ -32,8 +32,9 @@ jobs:
           fail-on-critical: 'false'
 
   published-action:
-    # The Action users run: installs the published CLI from npm. fail-on-critical is on, so examples/ must
-    # make it fail; the step is expected to fail and the job asserts that (an Action that never fails is useless).
+    # The Action users run: installs the published CLI from npm (pinned to `latest` here so pre-publish PRs
+    # and master commits test the published npm package while `analyze` tests the unreleased checkout).
+    # fail-on-critical is on, so examples/ must make it fail; the step is expected to fail and the job asserts that.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -50,6 +51,7 @@ jobs:
         with:
           path: examples
           comment-on-pr: 'false'
+          testpulse-version: latest
 
       - name: The Action must have failed on the critical issues and reported a score
         env:

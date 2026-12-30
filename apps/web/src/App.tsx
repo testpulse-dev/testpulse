@@ -92,11 +92,9 @@ export function App() {
     checkSession().then(s => {
       if (cancelled) return
       setSession(s)
+      setView(initialViewForSession(s))
       if (isDemoReadOnly(s)) {
-        setView(initialViewForSession(s))
         setProject(resolveDemoProjectSlug(s))
-      } else if (s.authenticated) {
-        setView('dashboard')
       }
     })
     const onExpired = () => {

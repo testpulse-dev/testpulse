@@ -5,6 +5,7 @@ const UUID_LITERAL = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 const MATCHER_CONTEXT = /#(uuid|regex|string|notnull|null|present|notpresent)/i
 const DEF_CONSTANT = /^(?:def|set)\s+([\w.$]+)\s*=\s*['"][^'"]*['"]\s*$/i
 const REQUEST_STEP = /^request\b/i
+const REQUEST_PREFIX = /^request[ \t]+/i
 
 function isProbeId(uuid: string): boolean {
   return /^(0{8}-0{4}-0{4}-0{4}-0{12}|(\w)\2{7}-(\2{4}-){3}\2{12})$/i.test(uuid) // nil / same-digit probe id
@@ -26,7 +27,7 @@ export function karateHardcodedUuid(scenario: KarateScenario): Issue[] {
     line
   })
 
-  const sentText = scenario.steps.map(s => s.text).filter(t => REQUEST_STEP.test(t) || /#\(/.test(t)).join('\n')
+  const sentSteps = scenario.steps.map(s => s.text.trim()).filter(t => REQUEST_STEP.test(t) || t.includes('#('))
 
   for (const step of scenario.steps) {
     const text = step.text.trim()
@@ -38,7 +39,13 @@ export function karateHardcodedUuid(scenario: KarateScenario): Issue[] {
     const def = DEF_CONSTANT.exec(text)
     if (def) {
       const name = def[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const sent = new RegExp(`#\\(\\s*${name}\\b|\\brequest\\s+[^\\n]*\\b${name}\\b`).test(sentText)
+      const interpRe = new RegExp(`#\\([ \\t]*${name}\\b`)
+      const wordRe = new RegExp(`\\b${name}\\b`)
+      const sent = sentSteps.some(line => {
+        if (line.includes('#(') && interpRe.test(line)) return true
+        const req = REQUEST_PREFIX.exec(line)
+        return Boolean(req && wordRe.test(line.slice(req[0].length)))
+      })
       if (sent) flag(m[0], step.line)
     }
   }

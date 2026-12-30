@@ -86,18 +86,21 @@ function skipJavaString(text: string, i: number): number {
   return i
 }
 
-/** Single-pass map of matching `{}` offsets, skipping Java string and text-block contents. */
-function buildBraceMap(text: string): Map<number, number> {
-  const open: number[] = []
+/** Single-pass map of matching `{}`, `()`, and `[]` offsets, skipping Java string and text-block contents. */
+function buildDelimMap(text: string): Map<number, number> {
+  const braces: number[] = []
+  const parens: number[] = []
+  const brackets: number[] = []
   const map = new Map<number, number>()
   for (let i = 0; i < text.length; ) {
     const c = text[i]
     if (c === '"' || c === "'") { i = skipJavaString(text, i); continue }
-    if (c === '{') open.push(i)
-    else if (c === '}') {
-      const o = open.pop()
-      if (o !== undefined) map.set(o, i)
-    }
+    if (c === '{') braces.push(i)
+    else if (c === '}') { const o = braces.pop(); if (o !== undefined) map.set(o, i) }
+    else if (c === '(') parens.push(i)
+    else if (c === ')') { const o = parens.pop(); if (o !== undefined) map.set(o, i) }
+    else if (c === '[') brackets.push(i)
+    else if (c === ']') { const o = brackets.pop(); if (o !== undefined) map.set(o, i) }
     i++
   }
   return map
@@ -118,13 +121,13 @@ function isControlBlockHeader(text: string, start: number, end: number): boolean
 /**
  * Split a comment-blanked Java method body into leaf statements, recursing into control-flow blocks
  * (`try`, `catch`, `finally`, `if`, `else`, `for`, `while`, `do`, `switch`, `synchronized`) via index ranges
- * and a precomputed brace map so unclosed `{` never triggers rescanning.
+ * and a precomputed delimiter map so unclosed `{` never triggers rescanning.
  */
 function splitStatements(
   rawBody: string,
   rangeStart = 0,
   rangeEnd = rawBody.length,
-  braces: Map<number, number> = buildBraceMap(rawBody)
+  delims: Map<number, number> = buildDelimMap(rawBody)
 ): JavaStatement[] {
   const out: JavaStatement[] = []
   let start = rangeStart
@@ -140,10 +143,10 @@ function splitStatements(
     if (c === '(' || c === '[') parenDepth++
     else if ((c === ')' || c === ']') && parenDepth > 0) parenDepth--
     else if (c === '{' && parenDepth === 0) {
-      const closeIdx = braces.get(i)
+      const closeIdx = delims.get(i)
       if (closeIdx !== undefined && closeIdx < rangeEnd) {
         if (isControlBlockHeader(rawBody, start, i)) {
-          out.push(...splitStatements(rawBody, i + 1, closeIdx, braces))
+          out.push(...splitStatements(rawBody, i + 1, closeIdx, delims))
           i = closeIdx + 1
           start = i
           continue
@@ -165,36 +168,51 @@ function splitStatements(
   return out
 }
 
-/** Extract comma-separated top-level arguments starting at the `(` index. */
-function extractCallArgs(text: string, openParenIdx: number): { args: string[]; endIdx: number } | null {
+/**
+ * Extract comma-separated top-level arguments starting at the `(` index.
+ * Uses a precomputed delimiter map so unclosed `(` resolves in O(1) and nested `()`/`[]`/`{}` jump in O(1).
+ */
+function extractCallArgs(
+  text: string,
+  openParenIdx: number,
+  delims?: Map<number, number>,
+  baseOffset = 0
+): { args: string[]; endIdx: number } | null {
   if (text[openParenIdx] !== '(') return null
-  const args: string[] = []
-  let depth = 0
-  let argStart = openParenIdx + 1
-  let i = openParenIdx
+  const map = delims ?? buildDelimMap(text)
+  const absClose = map.get(baseOffset + openParenIdx)
+  if (absClose === undefined) return null
+  const closeIdx = absClose - baseOffset
+  if (closeIdx <= openParenIdx || closeIdx >= text.length || text[closeIdx] !== ')') return null
 
-  while (i < text.length) {
+  const args: string[] = []
+  let argStart = openParenIdx + 1
+  let i = openParenIdx + 1
+
+  while (i < closeIdx) {
     const c = text[i]
     if (c === '"' || c === "'") {
       i = skipJavaString(text, i)
       continue
     }
     if (c === '(' || c === '[' || c === '{') {
-      depth++
-    } else if (c === ')' || c === ']' || c === '}') {
-      depth--
-      if (depth === 0 && c === ')') {
-        const last = text.slice(argStart, i).trim()
-        if (last || args.length > 0) args.push(last)
-        return { args, endIdx: i }
+      const expectedClose = c === '(' ? ')' : c === '[' ? ']' : '}'
+      const absJump = map.get(baseOffset + i)
+      const relJump = absJump !== undefined ? absJump - baseOffset : -1
+      if (relJump > i && relJump < closeIdx && text[relJump] === expectedClose) {
+        i = relJump + 1
+        continue
       }
-    } else if (c === ',' && depth === 1) {
+    } else if (c === ',') {
       args.push(text.slice(argStart, i).trim())
       argStart = i + 1
     }
     i++
   }
-  return null
+
+  const last = text.slice(argStart, closeIdx).trim()
+  if (last || args.length > 0) args.push(last)
+  return { args, endIdx: closeIdx }
 }
 
 function unquoteJavaString(raw: string): string | null {
@@ -234,7 +252,7 @@ function splitPlusTerms(expr: string): string[] {
 
 function normaliseJavaPathExpr(expr: string): string | null {
   const trimmed = expr.trim()
-  if (!trimmed) return null
+  if (!trimmed || trimmed.length > 2000) return null
   const literal = unquoteJavaString(trimmed)
   if (literal !== null) {
     return literal.replace(/\{[^}]+\}/g, ':id')
@@ -314,11 +332,11 @@ function extractStatusFromMatcherExpr(expr: string): number | null {
   return normalizeHomogeneousStatusSet(codes)
 }
 
-function extractStatusFromStatement(stmt: string): number | null {
+function extractStatusFromStatement(stmt: string, delims?: Map<number, number>, baseOffset = 0): number | null {
   // .statusCode(...)
   for (const m of stmt.matchAll(/\.statusCode\s*\(/g)) {
     const openIdx = (m.index ?? 0) + m[0].length - 1
-    const extracted = extractCallArgs(stmt, openIdx)
+    const extracted = extractCallArgs(stmt, openIdx, delims, baseOffset)
     if (extracted && extracted.args.length > 0) {
       const s = extractStatusFromMatcherExpr(extracted.args.join(','))
       if (s !== null) return s
@@ -331,7 +349,8 @@ function extractVarStatusFromMethod(
   stmts: JavaStatement[],
   startIdx: number,
   varName: string,
-  maskedBody?: string
+  maskedBody?: string,
+  delims?: Map<number, number>
 ): number | null {
   const escVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const reassignRe = new RegExp(`(?:^|[;\\s])${escVar}\\s*=\\s*(?!=)`)
@@ -345,14 +364,15 @@ function extractVarStatusFromMethod(
   for (let i = startIdx + 1; i < stmts.length; i++) {
     const s = stmts[i].text
     const masked = maskedBody ? maskedBody.slice(stmts[i].offset, stmts[i].end) : s
+    const stmtOffset = stmts[i].offset
     if (reassignRe.test(masked)) break
     if (thenRe.test(masked)) {
-      const status = extractStatusFromStatement(masked)
+      const status = extractStatusFromStatement(masked, delims, stmtOffset)
       if (status !== null) return status
     }
     for (const eqM of masked.matchAll(/\bassertEquals\s*\(/g)) {
       const openIdx = (eqM.index ?? 0) + eqM[0].length - 1
-      const extracted = extractCallArgs(masked, openIdx)
+      const extracted = extractCallArgs(masked, openIdx, delims, stmtOffset)
       if (!extracted) continue
       const statusIdx = extracted.args.findIndex(arg => statusCallRe.test(arg))
       if (statusIdx === -1) continue
@@ -364,7 +384,7 @@ function extractVarStatusFromMethod(
     }
     for (const atM of masked.matchAll(/\bassertThat\s*\(/g)) {
       const openIdx = (atM.index ?? 0) + atM[0].length - 1
-      const extracted = extractCallArgs(masked, openIdx)
+      const extracted = extractCallArgs(masked, openIdx, delims, stmtOffset)
       if (!extracted) continue
       if (extracted.args.length === 2 && statusCallRe.test(extracted.args[0])) {
         const code = extractStatusFromMatcherExpr(extracted.args[1])
@@ -377,7 +397,7 @@ function extractVarStatusFromMethod(
     assertJRe.lastIndex = 0
     for (const ajM of masked.matchAll(assertJRe)) {
       const openIdx = (ajM.index ?? 0) + ajM[0].length - 1
-      const extracted = extractCallArgs(masked, openIdx)
+      const extracted = extractCallArgs(masked, openIdx, delims, stmtOffset)
       if (!extracted || extracted.args.length === 0) continue
       const code = extractStatusFromMatcherExpr(extracted.args.join(','))
       if (code !== null) return code
@@ -414,7 +434,7 @@ function parenDepthAtOffsets(text: string): Int32Array {
 }
 
 function isRestAssuredReceiverBeforeDot(stmt: string, dotIndex: number, specVars: Set<string>): boolean {
-  const before = stmt.slice(0, dotIndex).trimEnd()
+  const before = stmt.slice(Math.max(0, dotIndex - 128), dotIndex).trimEnd()
   if (/\bRestAssured$/.test(before)) return true
   if (/\b(?:given|when|with)\s*\(\s*\)$/.test(before)) return true
   if (specVars.size > 0) {
@@ -461,7 +481,9 @@ function extractRestCallFromStatement(
   maskedStmt: string,
   basePrefix: string,
   staticVerbs: Set<string>,
-  specVars: Set<string>
+  specVars: Set<string>,
+  delims?: Map<number, number>,
+  baseOffset = 0
 ): { verb: string; path: string; matchOffset: number } | null {
   const staticMatches = matchStaticVerbCalls(maskedStmt, staticVerbs)
   const hasRestSignal =
@@ -493,7 +515,8 @@ function extractRestCallFromStatement(
   const candidates: CandidateCall[] = []
   const pushCandidate = (methodName: string, matchOffset: number, openIdx: number, explicitRestReceiver: boolean) => {
     const depth = depths[matchOffset] ?? 0
-    const extracted = extractCallArgs(stmt, openIdx)
+    if (depth > 0 && !explicitRestReceiver) return
+    const extracted = extractCallArgs(stmt, openIdx, delims, baseOffset)
     if (!extracted) return
 
     let verb = methodName.toUpperCase()
@@ -562,10 +585,17 @@ function extractRestCallFromStatement(
   return null
 }
 
+const AUTH_DSL_RE = /\.auth\s*\(\s*\)\s*\.\s*(?:oauth2|basic|digest|preemptive)\s*\(/
+
+function restAuthMarker(maskedStmt: string): string {
+  return AUTH_DSL_RE.test(maskedStmt) ? '\nAuthorization' : ''
+}
+
 function extractFileLevelContext(file: JavaFile): {
   basePrefix: string
   specVars: Set<string>
   specPrefixes: Map<string, string>
+  specSetupTexts: Map<string, string>
 } {
   let uriPrefix = ''
   const uriAssign = /\bRestAssured\s*\.\s*baseURI\s*=\s*"([^"]*)"/.exec(file.noComments)
@@ -584,6 +614,7 @@ function extractFileLevelContext(file: JavaFile): {
   // Class-level RequestSpecification fields (brace depth 1 only so method locals never bleed across tests).
   const specVars = new Set<string>()
   const specPrefixes = new Map<string, string>()
+  const specSetupTexts = new Map<string, string>()
   const masked = file.masked
   let depth = 0
   let fieldStart = 0
@@ -599,9 +630,11 @@ function extractFileLevelContext(file: JavaFile): {
       const maskedField = masked.slice(fieldStart, i + 1)
       const decl = /\bRequestSpecification\s+(\w+)\s*(?:=|;)/.exec(maskedField)
       if (decl) {
+        const rawField = file.noComments.slice(fieldStart, i + 1)
         specVars.add(decl[1])
-        const p = extractBasePrefix(file.noComments.slice(fieldStart, i + 1))
+        const p = extractBasePrefix(rawField)
         if (p) specPrefixes.set(decl[1], p)
+        if (maskedField.includes('=')) specSetupTexts.set(decl[1], `${rawField}${restAuthMarker(maskedField)}`)
       }
       fieldStart = i + 1
     }
@@ -612,14 +645,15 @@ function extractFileLevelContext(file: JavaFile): {
     if (!m.annotations.some(a => /^(?:Before|BeforeEach|BeforeAll|BeforeClass)$/.test(a))) continue
     const rawBody = m.rawBody ?? m.body
     const maskedBody = m.body.length === rawBody.length ? m.body : rawBody
-    for (const stmt of splitStatements(rawBody)) {
+    const delims = buildDelimMap(rawBody)
+    for (const stmt of splitStatements(rawBody, 0, rawBody.length, delims)) {
       const maskedStmt = maskedBody.slice(stmt.offset, stmt.end)
       const stmtPrefix = extractBasePrefix(stmt.text)
-      if (!stmtPrefix) continue
       const fieldAssign = /^\s*(?:this\s*\.\s*)?(\w+)\s*=(?!=)/.exec(maskedStmt)
       if (fieldAssign && specVars.has(fieldAssign[1])) {
-        specPrefixes.set(fieldAssign[1], stmtPrefix)
-      } else if (!uriPrefix && !basePath && !setupPrefix) {
+        if (stmtPrefix) specPrefixes.set(fieldAssign[1], stmtPrefix)
+        specSetupTexts.set(fieldAssign[1], `${stmt.text}${restAuthMarker(maskedStmt)}`)
+      } else if (stmtPrefix && !uriPrefix && !basePath && !setupPrefix) {
         setupPrefix = stmtPrefix
       }
     }
@@ -628,11 +662,47 @@ function extractFileLevelContext(file: JavaFile): {
   return {
     basePrefix: `${uriPrefix}${basePath}` || setupPrefix,
     specVars,
-    specPrefixes
+    specPrefixes,
+    specSetupTexts
   }
 }
 
 const DIRECT_VERB_OR_THEN_RE = /\.\s*(?:get|post|put|patch|delete|head|request|then)\s*\(/
+const LOCAL_ASSIGN_VAR_RE = /^\s*(?:final\s+)?(?:[\w.$<>[\],\s]{1,80}\s+)?(\w+)\s*=(?!=)/
+
+function extractJavaAssignedVar(maskedStmt: string): string | null {
+  const m = LOCAL_ASSIGN_VAR_RE.exec(maskedStmt)
+  if (!m) return null
+  const name = m[1]
+  if (name === 'return' || name === 'throw' || name === 'assert') return null
+  return name
+}
+
+function buildIsolatedRestContext(
+  stmtText: string,
+  maskedStmt: string,
+  authMarker: string,
+  setupByVar: ReadonlyMap<string, { raw: string; masked: string }>
+): string {
+  const chunks = [`${stmtText}${authMarker}`]
+  const queue: string[] = []
+  for (const m of maskedStmt.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) queue.push(m[1])
+  const visited = new Set<string>()
+  let expansions = 0
+  while (queue.length > 0 && expansions < 12) {
+    const name = queue.shift()
+    if (!name || visited.has(name)) continue
+    visited.add(name)
+    const entry = setupByVar.get(name)
+    if (!entry) continue
+    expansions++
+    chunks.push(entry.raw)
+    for (const m of entry.masked.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
+      if (!visited.has(m[1])) queue.push(m[1])
+    }
+  }
+  return chunks.join('\n')
+}
 
 /** Extract REST Assured HTTP calls and expected status outcomes from a Java test file. */
 export function extractRestAssuredEndpoints(source: string, filePath: string, parsed?: JavaFile): EndpointCoverage[] {
@@ -647,16 +717,32 @@ export function extractRestAssuredEndpoints(source: string, filePath: string, pa
 
     const rawBody = m.rawBody ?? m.body
     const maskedBody = m.body.length === rawBody.length ? m.body : rawBody
-    const stmts = splitStatements(rawBody)
+    const delims = buildDelimMap(rawBody)
+    const stmts = splitStatements(rawBody, 0, rawBody.length, delims)
     const lineAtBody = lineIndex(rawBody)
     const specVars = new Set<string>(fileCtx.specVars)
     const specPrefixes = new Map<string, string>(fileCtx.specPrefixes)
+    const setupByVar = new Map<string, { raw: string; masked: string }>()
+    for (const [k, raw] of fileCtx.specSetupTexts) {
+      setupByVar.set(k, { raw, masked: raw })
+    }
+
+    interface MethodCallEntry {
+      stmt: JavaStatement
+      maskedStmt: string
+      authMarker: string
+      call: { verb: string; path: string; matchOffset: number }
+      status: number | null
+      setupSnapshot: Map<string, { raw: string; masked: string }>
+    }
+
+    const methodCalls: MethodCallEntry[] = []
 
     for (let i = 0; i < stmts.length; i++) {
       const stmt = stmts[i]
       const maskedStmt = maskedBody.slice(stmt.offset, stmt.end)
       const stmtBasePrefix = extractBasePrefix(stmt.text)
-      const explicitSpec = /\bRequestSpecification\s+(\w+)\s*=/.exec(maskedStmt)
+      const explicitSpec = /\bRequestSpecification\s+(\w+)\s*(?:=|;)/.exec(maskedStmt)
       const varSpec = !explicitSpec && !DIRECT_VERB_OR_THEN_RE.test(maskedStmt)
         ? /\bvar\s+(\w+)\s*=\s*(?:(?:RestAssured\s*\.\s*)?(?:given|with)\s*\(|new\s+RequestSpecBuilder\b)/.exec(maskedStmt)
         : null
@@ -679,43 +765,64 @@ export function extractRestAssuredEndpoints(source: string, filePath: string, pa
         (/\.then\s*\(\s*\)/.test(maskedStmt) && /\.statusCode\s*\(/.test(maskedStmt)) ||
         directSpecVar !== null ||
         matchStaticVerbCalls(maskedStmt, staticVerbs).length > 0
-      if (!hasChainCue) continue
 
-      const scopedPrefix = stmtBasePrefix || resolveSpecPrefix(maskedStmt, specPrefixes, directSpecVar) || fileCtx.basePrefix
-      const call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs, specVars)
-      if (!call) continue
+      let call: { verb: string; path: string; matchOffset: number } | null = null
+      if (hasChainCue) {
+        const scopedPrefix = stmtBasePrefix || resolveSpecPrefix(maskedStmt, specPrefixes, directSpecVar) || fileCtx.basePrefix
+        call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs, specVars, delims, stmt.offset)
+      }
 
-      let status = extractStatusFromStatement(maskedStmt)
+      const authMarker = restAuthMarker(maskedStmt)
+      if (!call) {
+        const assignedVar = extractJavaAssignedVar(maskedStmt)
+        if (assignedVar) {
+          setupByVar.set(assignedVar, { raw: `${stmt.text}${authMarker}`, masked: maskedStmt })
+        }
+        continue
+      }
+
+      let status = extractStatusFromStatement(maskedStmt, delims, stmt.offset)
       if (status === null) {
         const assignM = /(?:Response|ValidatableResponse|var)\s+(\w+)\s*=|^\s*(\w+)\s*=/.exec(maskedStmt)
         const varName = assignM?.[1] ?? assignM?.[2]
         if (varName) {
-          status = extractVarStatusFromMethod(stmts, i, varName, maskedBody)
+          status = extractVarStatusFromMethod(stmts, i, varName, maskedBody, delims)
         }
       }
 
-      const authMarker = /\.auth\s*\(\s*\)\s*\.\s*(?:oauth2|basic|digest|preemptive)\s*\(/.test(maskedStmt)
-        ? '\nAuthorization'
-        : ''
-      const contextText = `${stmt.text}${authMarker}\n${rawBody}`
-      const kinds = classifyOutcome({
+      methodCalls.push({
+        stmt,
+        maskedStmt,
+        authMarker,
+        call,
         status,
+        setupSnapshot: new Map(setupByVar)
+      })
+    }
+
+    const multiCall = methodCalls.length > 1
+    for (const entry of methodCalls) {
+      const contextText = multiCall
+        ? buildIsolatedRestContext(entry.stmt.text, entry.maskedStmt, entry.authMarker, entry.setupSnapshot)
+        : `${entry.stmt.text}${entry.authMarker}\n${rawBody}`
+      const kinds = classifyOutcome({
+        status: entry.status,
         scenarioName: m.name,
         contextText
       })
 
-      const absOffset = stmt.offset + call.matchOffset
+      const absOffset = entry.stmt.offset + entry.call.matchOffset
       const line = m.bodyLine + lineAtBody(absOffset) - 1
 
       out.push({
-        verb: call.verb,
-        path: call.path,
+        verb: entry.call.verb,
+        path: entry.call.path,
         file: filePath,
         line,
         scenarioName: m.name,
         via: 'direct',
         kinds,
-        status
+        status: entry.status
       })
     }
   }

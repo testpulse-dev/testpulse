@@ -1,7 +1,7 @@
 import { readFile } from 'fs/promises'
 import { LLM_SIGNAL, TOOL_SIGNAL } from '../rules/ai-app.js'
 import { walkFiles } from '../utils/walk.js'
-import { advanceLiteral, advanceTemplateLiteral, stripCommentsForClassification } from './classify.js'
+import { advanceLiteral, advanceTemplateLiteral, type LexState, stripCommentsForClassification } from './classify.js'
 
 export interface AiAppGap {
   check: string
@@ -22,15 +22,16 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024
 const TEST_FILE = /\.(?:spec|test|cy|e2e)\.[cm]?[tj]sx?$|\.feature$|(?:Test|Tests|Steps|IT)\.java$|(?:^|[\\/])test_[^\\/]*\.py$|_test\.py$/
 
 const FEATURE_ASSERT_RE = /^[ \t]*(?:Then[ \t]+\S|(?:Given|When|And|But|\*)[ \t]+(?:status[ \t]+\d{3}|match\b|assert\b))/im
-const PY_ASSERT_RE = /\b(?:assert\b|pytest\.raises\s*\(|self\.assert[A-Z]\w*\s*\()/
-const JAVA_ASSERT_RE = /\b(?:assert[A-Z]\w*\s*\(|assert\s+|(?:Assertions|Assert|MatcherAssert|SoftAssertions)\.\w+\s*\(|verify\s*\()|\.(?:statusCode|body|assertThat|isEqualTo|contains|doesNotContain)\s*\(/
-const JS_ASSERT_RE = /\b(?:expect|assert)\s*(?:\(|\.[A-Za-z_$])|\.(?:should|toBe|toEqual|toContain|toMatch|toThrow|toHaveText|toBeVisible|toBeTruthy|toBeFalsy|toBeDefined|toBeGreaterThan|toBeLessThan)\s*\(|\b(?:assert|verify)[A-Z]\w*\s*\(/
+const PY_ASSERT_RE = /\b(?:assert\b|pytest\.raises\s*\(|self\.assert[A-Z]\w*\s*\()|\.\s*assert_[a-z]\w*\s*\(/
+const JAVA_ASSERT_RE = /\b(?:assert[A-Z]\w*\s*\(|assert\s+|(?:Assertions|Assert|MatcherAssert|SoftAssertions)\.\w+\s*\(|verify\s*\()|\.(?:statusCode|body|assertThat|isEqualTo|contains|doesNotContain|andExpect|expectStatus|expectBody)\s*\(/
+const JS_ASSERT_RE = /\b(?:expect|assert)\s*(?:\(|\.[A-Za-z_$])|\.(?:should|toBe|toEqual|toContain|toMatch|toThrow|toHaveText|toBeVisible|toBeTruthy|toBeFalsy|toBeDefined|toBeGreaterThan|toBeLessThan)\s*\(|\b(?:assert|verify)[A-Z]\w*\s*\(|\bcy\.contains\s*\(|\bcy\.find(?:All)?By[A-Z]\w*\s*\(/
 
 function stripCodeLiterals(text: string, opts: CodeLiteralOpts): string {
+  const lexState: LexState = { noRegexUntil: 0 }
   let out = ''
   let i = 0
   while (i < text.length) {
-    const litEnd = advanceCodeLiteral(text, i, opts)
+    const litEnd = advanceCodeLiteral(text, i, opts, lexState)
     if (litEnd !== null) {
       out += ' '
       i = litEnd
@@ -94,18 +95,18 @@ interface CodeLiteralOpts {
 const JS_LITERAL_OPTS: CodeLiteralOpts = { tripleQuotes: false, regexLiterals: true, templateLiterals: true }
 const JAVA_LITERAL_OPTS: CodeLiteralOpts = { tripleQuotes: true, regexLiterals: false, templateLiterals: false }
 const JS_SKIP_MARKER_RE =
-  /(?<![.\w$])(?:(?:(?:test|it)\.)?(?:describe|context)\.(?:skip|fixme)|(?:test|it|specify)\.(?:skip|fixme|todo)|xdescribe|xcontext|xit|xtest)(?:\.each\s*(?=[(<`])|\s*(?=\())/y
+  /(?<![.\w$])(?:(?:(?:test|it)\.)?(?:describe|context)(?:\.(?:serial|parallel|concurrent))?\.(?:skip|fixme|todo)|(?:test|it|specify)(?:\.concurrent)?\.(?:skip|fixme|todo)|xdescribe|xcontext|xit|xtest|xspecify)(?:\.concurrent)?(?:\.each\s*(?=[(<`])|\s*(?=\())/y
 const JAVA_ANNOTATION_NAME_RE = /@([A-Za-z_$][\w$.]*)/y
 
-function advanceCodeLiteral(text: string, idx: number, opts: CodeLiteralOpts): number | null {
-  return advanceLiteral(text, idx, opts)
+function advanceCodeLiteral(text: string, idx: number, opts: CodeLiteralOpts, state?: LexState): number | null {
+  return advanceLiteral(text, idx, opts, state)
 }
 
-function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeCh: string, opts: CodeLiteralOpts): number {
+function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeCh: string, opts: CodeLiteralOpts, state?: LexState): number {
   let depth = 0
   let i = openIdx
   while (i < text.length) {
-    const litEnd = advanceCodeLiteral(text, i, opts)
+    const litEnd = advanceCodeLiteral(text, i, opts, state)
     if (litEnd !== null) { i = litEnd; continue }
     const ch = text[i]
     if (ch === openCh) depth++
@@ -119,10 +120,11 @@ function skipBalancedBlock(text: string, openIdx: number, openCh: string, closeC
 }
 
 function stripJsSkippedBlocks(text: string): string {
+  const lexState: LexState = { noRegexUntil: 0 }
   let out = ''
   let i = 0
   while (i < text.length) {
-    const litEnd = advanceCodeLiteral(text, i, JS_LITERAL_OPTS)
+    const litEnd = advanceCodeLiteral(text, i, JS_LITERAL_OPTS, lexState)
     if (litEnd !== null) {
       out += text.slice(i, litEnd)
       i = litEnd
@@ -135,15 +137,15 @@ function stripJsSkippedBlocks(text: string): string {
       let pos = m.index + m[0].length
       if (isEach) {
         if (text[pos] === '<') {
-          pos = skipBalancedBlock(text, pos, '<', '>', JS_LITERAL_OPTS)
+          pos = skipBalancedBlock(text, pos, '<', '>', JS_LITERAL_OPTS, lexState)
           while (pos < text.length && /\s/.test(text[pos])) pos++
         }
-        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
-        else if (text[pos] === '`') pos = advanceTemplateLiteral(text, pos)
+        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS, lexState)
+        else if (text[pos] === '`') pos = advanceTemplateLiteral(text, pos, lexState)
         while (pos < text.length && /\s/.test(text[pos])) pos++
-        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
+        if (text[pos] === '(') pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS, lexState)
       } else if (text[pos] === '(') {
-        pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS)
+        pos = skipBalancedBlock(text, pos, '(', ')', JS_LITERAL_OPTS, lexState)
       }
       out += '\n'
       i = pos
@@ -362,6 +364,7 @@ function stripSkippedTests(text: string, filePath: string): string {
     const lines = text.split(/\r?\n/)
     const out: string[] = []
     let pendingIgnore = false
+    let skippingRule = false
     let skippingScenario = false
     let skippingExamples = false
     for (const line of lines) {
@@ -370,18 +373,35 @@ function stripSkippedTests(text: string, filePath: string): string {
         const hasIgnore = trimmed.split(/\s+/).some(t => t.toLowerCase() === '@ignore')
         skippingExamples = false
         pendingIgnore = pendingIgnore || hasIgnore
-        if (!pendingIgnore && !skippingScenario) out.push(line)
+        if (!pendingIgnore && !skippingScenario && !skippingRule) out.push(line)
         continue
       }
       if (/^Feature:/i.test(trimmed)) {
         if (pendingIgnore) return ''
+        skippingRule = false
         skippingScenario = false
         skippingExamples = false
         out.push(line)
         continue
       }
-      if (/^Scenario(?: Outline| Template)?:/i.test(trimmed)) {
+      if (/^Rule:/i.test(trimmed)) {
+        skippingScenario = false
         skippingExamples = false
+        if (pendingIgnore) {
+          skippingRule = true
+          pendingIgnore = false
+          continue
+        }
+        skippingRule = false
+        out.push(line)
+        continue
+      }
+      if (/^(?:Scenario(?: Outline| Template)?|Example):/i.test(trimmed)) {
+        skippingExamples = false
+        if (skippingRule) {
+          pendingIgnore = false
+          continue
+        }
         if (pendingIgnore) {
           skippingScenario = true
           pendingIgnore = false
@@ -392,7 +412,7 @@ function stripSkippedTests(text: string, filePath: string): string {
         continue
       }
       if (/^Examples:/i.test(trimmed)) {
-        if (pendingIgnore || skippingScenario) {
+        if (skippingRule || pendingIgnore || skippingScenario) {
           skippingExamples = true
           pendingIgnore = false
           continue
@@ -405,10 +425,11 @@ function stripSkippedTests(text: string, filePath: string): string {
         pendingIgnore = false
         skippingScenario = false
         skippingExamples = false
+        if (skippingRule) continue
         out.push(line)
         continue
       }
-      if (skippingExamples) continue
+      if (skippingRule || skippingExamples) continue
       if (!skippingScenario) out.push(line)
     }
     return out.join('\n')

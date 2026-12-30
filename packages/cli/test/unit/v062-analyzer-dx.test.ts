@@ -1,20 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { analyzeDirectory } from '../../src/analyzer.js'
+import { runAnalyse } from '../../src/commands/analyse.js'
 import { runJudge } from '../../src/commands/judge.js'
+import { resolveDefaultTargetPath } from '../../src/commands/shared.js'
+import { parseJunitFile } from '../../src/junit.js'
 import { parsePlaywrightDetailed } from '../../src/parsers/playwright.js'
 import { analyzeSourceForPlayground } from '../../src/playground-engine.js'
-import { securityCoverageToSarif, toSarif } from '../../src/reporter/sarif.js'
+import { securityCoverageToSarif, toJson, toSarif, toSarifUri } from '../../src/reporter/sarif.js'
 import { RULE_REGISTRY } from '../../src/rule-registry.js'
 import { readBaselineFile } from '../../src/utils/baseline.js'
 import { loadConfig } from '../../src/utils/config.js'
 import { cliRoot } from './helpers.js'
 
 const bin = path.join(cliRoot, 'dist', 'index.js')
+const srcBin = path.join(cliRoot, 'src', 'index.ts')
+const tsxLoader = import.meta.resolve('tsx')
 
 function runCli(
   args: string[],
@@ -22,6 +27,20 @@ function runCli(
   env: NodeJS.ProcessEnv = {}
 ): { code: number | null; out: string; err: string } {
   const r = spawnSync(process.execPath, [bin, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    timeout: 60_000,
+    env: { ...process.env, ANTHROPIC_API_KEY: '', ...env }
+  })
+  return { code: r.status, out: r.stdout, err: r.stderr }
+}
+
+function runSrcCli(
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv = {}
+): { code: number | null; out: string; err: string } {
+  const r = spawnSync(process.execPath, ['--import', tsxLoader, srcBin, ...args], {
     cwd,
     encoding: 'utf-8',
     timeout: 60_000,
@@ -587,4 +606,239 @@ test('WS4 #7b: playground-engine populates issue.category from RULE_REGISTRY and
     assert.ok(!issue.scenarioName!.includes(ghToken), `scenarioName leaked secret: ${issue.scenarioName}`)
     assert.ok(issue.scenarioName!.includes('[REDACTED]'), `expected [REDACTED] in scenarioName: ${issue.scenarioName}`)
   }
+})
+
+// ── 8. R2 Audit Remediation: analyzer, CLI DX, SARIF, JUnit, strip-dist-comments ─
+
+test('R2 #8a: pickFramework recognizes @playwright/experimental-ct-*, POM fixtures, chained modifiers, broken e2e/pw/spec.js, and avoids Jest-globals FPs', async () => {
+  await withTempProject({
+    'fixtures.ts': [
+      "import { test as base } from '@playwright/test'",
+      'export const test = base.extend<{ checkoutPage: { open(): Promise<void> } }>({})',
+      "export { expect } from '@playwright/test'"
+    ].join('\n'),
+    'e2e/ct.spec.tsx': [
+      "import { test, expect } from '@playwright/experimental-ct-react'",
+      "test('mounts button', async ({ mount }) => {",
+      '  const c = await mount(<button>Go</button>)',
+      '  await expect(c).toBeVisible()',
+      '})'
+    ].join('\n'),
+    'e2e/checkout.spec.ts': [
+      "import { test, expect } from '../fixtures'",
+      "test('POM fixture only', async ({ checkoutPage }) => {",
+      '  await checkoutPage.open()',
+      '  await expect(checkoutPage).toBeDefined()',
+      '})'
+    ].join('\n'),
+    'e2e/serial-suite.ts': [
+      "import { test, expect } from '@playwright/test'",
+      "test.describe.serial('ordered', () => {",
+      "  test.concurrent('step', async ({ page }) => { await page.goto('/'); expect(1).toBe(1) })",
+      '})'
+    ].join('\n'),
+    'e2e/broken.e2e.ts': "test('broken e2e', async () => { const x = \n",
+    'e2e/broken.spec.js': "test('broken spec js', async () => { const x = \n",
+    'e2e/broken.pw.ts': "test('broken pw', async () => { const x = \n",
+    'src/paginate.spec.ts': [
+      '// checks browser compatibility',
+      "describe('paginate', () => {",
+      "  it('computes next page', () => {",
+      '    const page = paginate()',
+      '    if (page.hasNext) expect(page.items).toHaveLength(2)',
+      '  })',
+      '})'
+    ].join('\n'),
+    'src/rtl-globals.spec.tsx': [
+      "describe('Modal', () => {",
+      "  it('renders close button', () => {",
+      "    expect(screen.getByRole('button')).toBeDefined()",
+      '  })',
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const byName = new Map(out.results.map(r => [path.basename(r.file), r]))
+
+    assert.ok(byName.has('ct.spec.tsx'), '@playwright/experimental-ct-react must be recognized')
+    assert.ok(byName.has('checkout.spec.ts'), 'custom POM fixture spec must be recognized')
+    assert.ok(byName.has('serial-suite.ts'), 'non-test-suffix file with test.describe.serial must be recognized')
+    for (const broken of ['broken.e2e.ts', 'broken.spec.js', 'broken.pw.ts']) {
+      assert.ok(byName.get(broken)?.parseError, `${broken} must surface as parseError instead of silent null`)
+    }
+    assert.ok(!byName.has('paginate.spec.ts'), 'Jest-globals pagination + browser comment must NOT misclassify as Playwright')
+    assert.ok(!byName.has('rtl-globals.spec.tsx'), 'Jest-globals screen.getByRole must NOT misclassify as Playwright')
+  })
+})
+
+test('R2 #8b: maxFiles sets truncated=true, prevents false staleIgnoreFingerprints, and caps onlyFiles', async () => {
+  const badSpec = "import { test } from '@playwright/test'\ntest('empty', async () => {})\n"
+  await withTempProject({
+    '.testpulse/ignores.json': JSON.stringify({
+      ignores: [{ fingerprint: 'deadbeef1234', rule: 'no-assertion', file: 'z.spec.ts', reason: 'legacy' }]
+    }),
+    'a.spec.ts': badSpec,
+    'b.spec.ts': badSpec,
+    'c.spec.ts': badSpec,
+    'd.spec.ts': badSpec
+  }, async (dir) => {
+    const capped = await analyzeDirectory(dir, { maxFiles: 2 })
+    assert.equal(capped.truncated, true)
+    assert.deepEqual(capped.staleIgnoreFingerprints, [], 'truncated scan must NOT emit false staleIgnoreFingerprints')
+
+    const full = await analyzeDirectory(dir, { maxFiles: 20 })
+    assert.equal(full.truncated, false)
+    assert.deepEqual(full.staleIgnoreFingerprints, ['deadbeef1234'])
+
+    const onlyCapped = await analyzeDirectory(dir, {
+      onlyFiles: ['a.spec.ts', 'b.spec.ts', 'c.spec.ts'].map(f => path.join(dir, f)),
+      maxFiles: 2
+    })
+    assert.equal(onlyCapped.results.length, 2)
+    assert.equal(onlyCapped.truncated, true)
+  })
+})
+
+test('R2 #8c: auto-discovered .testpulse/baseline.json rejects escaping symlinks fail-closed while explicit --baseline still works', async () => {
+  await withTempProject({
+    'outside/baseline.json': JSON.stringify({
+      version: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      count: 0,
+      entries: []
+    }),
+    'repo/e2e/a.spec.ts': "import { test, expect } from '@playwright/test'\ntest('ok', async () => { expect(1 + 1).toBe(2) })\n"
+  }, async (dir) => {
+    const repoDir = path.join(dir, 'repo')
+    const outsideFile = path.join(dir, 'outside', 'baseline.json')
+    const linkDir = path.join(repoDir, '.testpulse')
+    const linkFile = path.join(linkDir, 'baseline.json')
+    await mkdir(linkDir, { recursive: true })
+    await symlink(outsideFile, linkFile)
+
+    const autoRes = runSrcCli(['e2e'], repoDir)
+    assert.equal(autoRes.code, 2, `auto-discovered symlink baseline must exit 2, got ${autoRes.code}: ${autoRes.out} ${autoRes.err}`)
+
+    const explicitRes = runSrcCli(['e2e', '--baseline', linkFile], repoDir)
+    assert.equal(explicitRes.code, 0, `explicit --baseline must remain allowed: ${explicitRes.out} ${explicitRes.err}`)
+  })
+})
+
+test('R2 #9: analyse -v/--version, resolveDefaultTargetPath, rules category list, SARIF UNC & redaction, JUnit clamp, and strip-dist-comments.mjs', async () => {
+  const pkg = JSON.parse(await readFile(path.join(cliRoot, 'package.json'), 'utf-8')) as { version: string }
+
+  // 1. runAnalyse supports -v / --version
+  const logged: string[] = []
+  const origLog = console.log
+  try {
+    console.log = (...args: unknown[]) => { logged.push(args.join(' ')) }
+    await runAnalyse(['--version'])
+    await runAnalyse(['-v'])
+  } finally {
+    console.log = origLog
+  }
+  assert.deepEqual(logged, [pkg.version, pkg.version])
+
+  const posVer = runSrcCli(['./e2e', '--version'], cliRoot)
+  assert.equal(posVer.code, 0, posVer.err)
+  assert.equal(posVer.out.trim(), pkg.version)
+
+  // 2. resolveDefaultTargetPath checks directory (not file) and falls back to '.'
+  await withTempProject({ 'e2e/a.spec.ts': '' }, async (dir) => {
+    assert.equal(resolveDefaultTargetPath(dir), './e2e')
+  })
+  await withTempProject({ 'e2e': 'not a directory' }, async (dir) => {
+    assert.equal(resolveDefaultTargetPath(dir), '.')
+  })
+  await withTempProject({ 'tests/a.spec.ts': '' }, async (dir) => {
+    assert.equal(resolveDefaultTargetPath(dir), '.')
+  })
+
+  // 3. `testpulse rules --category security-coverage` rejected with exit 2
+  const badCat = runSrcCli(['rules', '--category', 'security-coverage'], cliRoot)
+  assert.equal(badCat.code, 2, `security-coverage category should exit 2, got ${badCat.code}: ${badCat.out}`)
+
+  // 4. SARIF Windows UNC paths & defense-in-depth redaction
+  assert.equal(
+    toSarifUri('\\\\server\\share\\repo', '\\\\server\\share\\repo\\e2e\\login.spec.ts'),
+    'e2e/login.spec.ts'
+  )
+  assert.equal(
+    toSarifUri('C:\\repo', '\\\\server\\share\\specs\\my test.spec.ts'),
+    'file://server/share/specs/my%20test.spec.ts'
+  )
+  assert.equal(
+    toSarifUri('\\\\serverA\\share\\repo', '\\\\serverB\\share\\a.spec.ts'),
+    'file://serverB/share/a.spec.ts'
+  )
+
+  const ghToken = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+  const rawResults = [{
+    file: '/repo/e2e/a.spec.ts',
+    issues: [{
+      rule: 'no-assertion',
+      severity: 'critical' as const,
+      message: `leaked ${ghToken}`,
+      suggestion: `remove ${ghToken}`,
+      scenarioName: `scenario ${ghToken}`,
+      line: 3
+    }],
+    parseError: `syntax fail near ${ghToken}`
+  }]
+  const sarifJson = JSON.stringify(toSarif(rawResults, '/repo'))
+  assert.ok(!sarifJson.includes(ghToken), 'toSarif must redact secrets defense-in-depth')
+  assert.ok(sarifJson.includes('[REDACTED]'))
+
+  const jsonDocStr = JSON.stringify(toJson(rawResults, '/repo', 50))
+  assert.ok(!jsonDocStr.includes(ghToken), 'toJson must redact secrets defense-in-depth across message/suggestion/scenarioName/parseError')
+
+  // 5. JUnit clamps negative durationMs to 0
+  await withTempProject({
+    'junit.xml': '<testsuite name="s"><testcase name="clock skew" time="-1.25"/></testsuite>'
+  }, async (dir) => {
+    const parsed = await parseJunitFile(path.join(dir, 'junit.xml'))
+    assert.equal(parsed.length, 1)
+    assert.equal(parsed[0].durationMs, 0)
+  })
+
+  // 6. strip-dist-comments.mjs strips comments & sourceMappingURL, preserves shebang, regexes, strings, templates, and ignores .d.ts
+  await withTempProject({
+    'index.js': [
+      '#!/usr/bin/env node',
+      '// leading comment',
+      '/* block comment */',
+      'export const re1 = /\\/\\* not a comment \\*\\//g;',
+      'export const re2 = /https?:\\/\\//i;',
+      'export const str = "http://example.com /* keep */";',
+      'export const tpl = `// keep ${/* strip */ 1 + 2} /* keep */\n\n\n  trailing   \n`;',
+      'export const div = 10 / 2; // trailing',
+      '//# sourceMappingURL=index.js.map'
+    ].join('\n'),
+    'analyzer.d.ts': '/** JSDoc must stay untouched */\nexport declare function f(): void;\n'
+  }, async (dir) => {
+    const scriptPath = path.join(cliRoot, 'scripts', 'strip-dist-comments.mjs')
+    const r = spawnSync(process.execPath, [scriptPath, dir], { encoding: 'utf-8', shell: false })
+    assert.equal(r.status, 0, r.stderr)
+
+    const strippedJs = await readFile(path.join(dir, 'index.js'), 'utf-8')
+    const untouchedDts = await readFile(path.join(dir, 'analyzer.d.ts'), 'utf-8')
+
+    assert.ok(strippedJs.startsWith('#!/usr/bin/env node\n'), 'shebang must be preserved')
+    assert.ok(!strippedJs.includes('leading comment'))
+    assert.ok(!strippedJs.includes('block comment'))
+    assert.ok(!strippedJs.includes('// trailing'))
+    assert.ok(!strippedJs.includes('/* strip */'))
+    assert.ok(!strippedJs.includes('sourceMappingURL'))
+    assert.ok(strippedJs.includes('/\\/\\* not a comment \\*\\//g'), 'regex with /* */ must stay intact')
+    assert.ok(strippedJs.includes('/https?:\\/\\//i'), 'regex with // must stay intact')
+    assert.ok(strippedJs.includes('"http://example.com /* keep */"'), 'string literal must stay intact')
+    assert.ok(strippedJs.includes('// keep ${'), 'template text must stay intact')
+    assert.ok(strippedJs.includes('/* keep */\n\n\n  trailing   \n`'), 'multi-line template literal whitespace and blank lines must stay byte-for-byte intact')
+    assert.ok(untouchedDts.includes('/** JSDoc must stay untouched */'), '.d.ts files must not be modified')
+
+    // Verify valid JS syntax via node --check
+    const checkSyntax = spawnSync(process.execPath, ['--check', path.join(dir, 'index.js')], { encoding: 'utf-8', shell: false })
+    assert.equal(checkSyntax.status, 0, `stripped JS syntax invalid: ${checkSyntax.stderr}\n${strippedJs}`)
+  })
 })
