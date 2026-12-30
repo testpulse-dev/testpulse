@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFile, stat } from 'fs/promises'
 import path from 'path'
 import { isHelperNamespace } from '../helper-names.js'
@@ -87,8 +88,23 @@ function normaliseForDataVariation(text: string): string {
     .replace(/\b\d+(?:\.\d+)?\b/g, '%NUM%')
 }
 
-function scenarioSignature(scenario: KarateScenario, normaliser: (s: string) => string): string {
-  return scenario.steps.map(s => normaliser(s.text)).join('|')
+function hashDocString(doc: string): string {
+  return createHash('sha256').update(doc.trim().replace(/\s+/g, ' ')).digest('hex')
+}
+
+function scenarioSignature(
+  scenario: KarateScenario,
+  normaliser: (s: string) => string,
+  includeDocString = false
+): string {
+  return scenario.steps
+    .map(s => {
+      const base = normaliser(s.text)
+      return includeDocString && s.docString !== undefined
+        ? `${base}\0doc:${hashDocString(s.docString)}`
+        : base
+    })
+    .join('|')
 }
 
 /** Split `a, b, c` on commas that are not inside quotes or brackets. */
@@ -109,6 +125,7 @@ function splitTopLevelArgs(raw: string): string[] {
 
 function normalisePathLiteral(raw: string): string {
   let s = raw.trim()
+  if (s.length > 2048) return ''
   // Karate multi-argument form: path 'tickets', ticketId, 'comments'  ->  /tickets/:id/comments
   const args = splitTopLevelArgs(s)
   if (args.length > 1) {
@@ -123,8 +140,8 @@ function normalisePathLiteral(raw: string): string {
   s = s.replace(/^[A-Za-z_$][\w.$]*\s*\+\s*(?=['"]\/)/, '')
   s = s.replace(/['"]\s*\+\s*[\w.$()[\]]+\s*\+\s*['"]/g, ':var')
   s = s.replace(/['"]\s*\+\s*[\w.$()[\]]+/g, ':var')
-  s = s.replace(/[\w.$()[\]]+\s*\+\s*['"]/g, ':var')
-  s = s.replace(/[\w.$()[\]]+\s*\+\s*:var/g, ':var')
+  s = s.replace(/(?<![\w.$()[\]])[\w.$()[\]]+\s*\+\s*['"]/g, ':var')
+  s = s.replace(/(?<![\w.$()[\]])[\w.$()[\]]+\s*\+\s*:var/g, ':var')
   s = s.replace(/:var\s*\+\s*[\w.$()[\]]+/g, ':var')
   s = s.replace(/['"]/g, '')
   s = s.replace(/\?.*$/, '')
@@ -146,6 +163,7 @@ function normaliseUrlExpr(raw: string): string {
 }
 
 function extractPathSegments(raw: string): string[] {
+  if (raw.length > 2048) return []
   const args = splitTopLevelArgs(raw.trim())
   const segments: string[] = []
   for (const arg of args) {
@@ -308,7 +326,7 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
           name: scenario.name,
           tags: scenario.tags,
           ignored: isIgnored(scenario, feature),
-          exactSig: scenarioSignature(scenario, normaliseExact),
+          exactSig: scenarioSignature(scenario, normaliseExact, true),
           dataSig: scenarioSignature(scenario, normaliseForDataVariation),
           endpoints: extractEndpoints(scenario, feature.backgroundSteps),
           classpathRefs,
@@ -370,7 +388,8 @@ export async function buildKarateContext(featurePaths: string[]): Promise<Karate
   }
 
   const lookupHelper = (identifier: string): string | null => {
-    if (helperMap.has(identifier)) return helperMap.get(identifier)!
+    const direct = helperMap.get(identifier)
+    if (direct !== undefined) return direct
     const dotIdx = identifier.indexOf('.')
     if (dotIdx === -1) return null
     return helperMap.get(identifier.slice(dotIdx + 1)) ?? null

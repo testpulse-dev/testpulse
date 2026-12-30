@@ -21,13 +21,30 @@ const LEVEL: Record<IssueSeverity, 'error' | 'warning' | 'note'> = {
   info: 'note'
 }
 
-function toSarifUri(rootDir: string, file: string): string {
-  const rel = path.relative(rootDir, file).replace(/\\/g, '/')
-  const normalized = rel || path.basename(file) || file
-  return normalized
+const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/
+
+function encodeUriPath(p: string): string {
+  return p
     .split('/')
     .map(seg => encodeURIComponent(seg))
     .join('/')
+}
+
+export function toSarifUri(rootDir: string, file: string): string {
+  const isWin = WIN_DRIVE_RE.test(rootDir) || WIN_DRIVE_RE.test(file)
+  const rel = (isWin ? path.win32.relative(rootDir, file) : path.relative(rootDir, file)).replace(/\\/g, '/')
+
+  if (WIN_DRIVE_RE.test(rel)) {
+    const drive = rel.slice(0, 2)
+    const rest = rel.slice(3)
+    return `file:///${drive}/${encodeUriPath(rest)}`
+  }
+  if (rel.startsWith('//')) {
+    return `file:${encodeUriPath(rel)}`
+  }
+
+  const normalized = rel || (isWin ? path.win32.basename(file) : path.basename(file)) || file
+  return encodeUriPath(normalized)
 }
 
 export function toSarif(results: AnalysisResult[], rootDir: string, version = DEFAULT_VERSION) {
@@ -110,9 +127,9 @@ export function securityCoverageToSarif(
 
   const sarifResults = report.gaps.map(gap => {
     usedChecks.add(gap.check)
-    const isUndoc = gap.check === 'undocumented-endpoint-tested' && gap.testFile
-    const uri = isUndoc ? toSarifUri(rootDir, gap.testFile!) : specUri
-    const startLine = Math.max(1, (isUndoc ? gap.testLine : gap.line) ?? 1)
+    const undocFile = gap.check === 'undocumented-endpoint-tested' ? gap.testFile : undefined
+    const uri = undocFile ? toSarifUri(rootDir, undocFile) : specUri
+    const startLine = Math.max(1, (undocFile ? gap.testLine : gap.line) ?? 1)
     const fp = createHash('sha256')
       .update(`${gap.check}::${gap.verb}::${gap.path}`)
       .digest('hex')

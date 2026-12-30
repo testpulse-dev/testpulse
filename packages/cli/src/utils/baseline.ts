@@ -1,8 +1,8 @@
 import { realpathSync, type Stats } from 'fs'
-import { lstat, mkdir, readFile, writeFile } from 'fs/promises'
+import { lstat, mkdir, readFile, stat, writeFile } from 'fs/promises'
 import path from 'path'
 import type { AnalysisResult, Issue } from '../types.js'
-import { isInsideBoundary } from './walk.js'
+import { isInsideBoundary, resolveRealIfInside } from './walk.js'
 
 const MAX_BASELINE_BYTES = 2 * 1024 * 1024
 
@@ -108,18 +108,25 @@ export function createBaselineFile(results: AnalysisResult[], rootDir: string, n
   }
 }
 
-export async function readBaselineFile(filePath: string): Promise<BaselineFile | null> {
+export async function readBaselineFile(
+  filePath: string,
+  opts?: { rootBoundary?: string }
+): Promise<BaselineFile | null> {
+  const bounded = opts?.rootBoundary !== undefined
   let st: Stats
   try {
-    st = await lstat(filePath)
+    st = bounded ? await lstat(filePath) : await stat(filePath)
   } catch (err) {
     if (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
       return null
     }
     throw new Error(`Invalid baseline file at ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
   }
-  if (st.isSymbolicLink() || !st.isFile()) {
+  if ((bounded && st.isSymbolicLink()) || !st.isFile()) {
     throw new Error(`Invalid baseline file at ${filePath}: not a regular file`)
+  }
+  if (opts?.rootBoundary !== undefined && (await resolveRealIfInside(filePath, opts.rootBoundary)) === null) {
+    throw new Error(`Invalid baseline file at ${filePath}: escapes workspace boundary`)
   }
   if (st.size > MAX_BASELINE_BYTES) {
     throw new Error(`Invalid baseline file at ${filePath}: exceeds ${MAX_BASELINE_BYTES} byte limit`)

@@ -1,12 +1,11 @@
 import type { EndpointCoverage } from '../types.js'
 import { classifyOutcome, normalizeHomogeneousStatusSet } from '../security/classify.js'
-import { lineIndex, parseJava, stripComments, type JavaFile } from './java-model.js'
+import { isJavaMethodDisabled, lineIndex, parseJava, stripComments, type JavaFile } from './java-model.js'
 
 const TEST_OR_STEP_ANNOTATIONS = new Set([
   'Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory',
   'When', 'Then', 'Given', 'And', 'But'
 ])
-const SKIPPED = /@(?:Disabled|Ignore)\b|enabled\s*=\s*false/
 
 const HTTP_STATUS_CONSTANTS: Record<string, number> = {
   SC_OK: 200,
@@ -70,7 +69,10 @@ function skipJavaString(text: string, i: number): number {
   const c = text[i]
   if (c === '"' && text.startsWith('"""', i)) {
     i += 3
-    while (i < n && !text.startsWith('"""', i)) i++
+    while (i < n && !text.startsWith('"""', i)) {
+      if (text[i] === '\\' && i + 1 < n) { i += 2; continue }
+      i++
+    }
     return i < n ? i + 3 : n
   }
   if (c === '"' || c === "'") {
@@ -173,20 +175,8 @@ function extractCallArgs(text: string, openParenIdx: number): { args: string[]; 
 
   while (i < text.length) {
     const c = text[i]
-    if (c === '"' && text.startsWith('"""', i)) {
-      i += 3
-      while (i < text.length && !text.startsWith('"""', i)) i++
-      if (i < text.length) i += 3
-      continue
-    }
     if (c === '"' || c === "'") {
-      const q = c
-      i++
-      while (i < text.length && text[i] !== q && text[i] !== '\n') {
-        if (text[i] === '\\' && i + 1 < text.length) { i += 2; continue }
-        i++
-      }
-      if (i < text.length && text[i] === q) i++
+      i = skipJavaString(text, i)
       continue
     }
     if (c === '(' || c === '[' || c === '{') {
@@ -227,13 +217,7 @@ function splitPlusTerms(expr: string): string[] {
   while (i < expr.length) {
     const c = expr[i]
     if (c === '"' || c === "'") {
-      const q = c
-      i++
-      while (i < expr.length && expr[i] !== q) {
-        if (expr[i] === '\\' && i + 1 < expr.length) { i += 2; continue }
-        i++
-      }
-      if (i < expr.length) i++
+      i = skipJavaString(expr, i)
       continue
     }
     if (c === '(') depth++
@@ -310,8 +294,12 @@ function parseStatusCodesFromExpr(expr: string): number[] {
     const n = Number(m[1])
     if (n >= 100 && n <= 599) codes.push(n)
   }
-  for (const m of expr.matchAll(/\b(SC_[A-Z_]+)\b/g)) {
+  for (const m of expr.matchAll(/\b(SC_[A-Z_]{1,40})\b/g)) {
     const n = HTTP_STATUS_CONSTANTS[m[1]]
+    if (n !== undefined) codes.push(n)
+  }
+  for (const m of expr.matchAll(/\b(?:HttpStatus\s*\.\s*)?([A-Z][A-Z_]{1,40})\s*\.\s*value\s*\(\s*\)/g)) {
+    const n = HTTP_STATUS_CONSTANTS[`SC_${m[1]}`]
     if (n !== undefined) codes.push(n)
   }
   return codes
@@ -348,9 +336,11 @@ function extractVarStatusFromMethod(
   const escVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const reassignRe = new RegExp(`(?:^|[;\\s])${escVar}\\s*=\\s*(?!=)`)
   const thenRe = new RegExp(`\\b${escVar}\\s*\\.\\s*(?:then\\s*\\(\\s*\\)\\s*[\\s\\S]{0,200})?statusCode\\s*\\(`)
-  const assertEqualsRe = new RegExp(`\\bassertEquals\\s*\\(\\s*([^,]+)\\s*,\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)`)
-  const assertThatHamcrestRe = new RegExp(`\\bassertThat\\s*\\(\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)\\s*,\\s*([^;]+)\\)`)
-  const assertJRe = new RegExp(`\\bassertThat\\s*\\(\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)\\s*\\)\\s*\\.\\s*isEqualTo\\s*\\(\\s*([^)]+)\\)`)
+  const statusCallRe = new RegExp(`^${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)$`)
+  const assertJRe = new RegExp(
+    `\\bassertThat\\s*\\(\\s*${escVar}\\s*\\.\\s*(?:getStatusCode|statusCode)\\s*\\(\\s*\\)\\s*\\)\\s*\\.\\s*isEqualTo\\s*\\(`,
+    'g'
+  )
 
   for (let i = startIdx + 1; i < stmts.length; i++) {
     const s = stmts[i].text
@@ -360,19 +350,36 @@ function extractVarStatusFromMethod(
       const status = extractStatusFromStatement(masked)
       if (status !== null) return status
     }
-    const eqM = assertEqualsRe.exec(masked)
-    if (eqM) {
-      const code = extractStatusFromMatcherExpr(eqM[1])
-      if (code !== null) return code
+    for (const eqM of masked.matchAll(/\bassertEquals\s*\(/g)) {
+      const openIdx = (eqM.index ?? 0) + eqM[0].length - 1
+      const extracted = extractCallArgs(masked, openIdx)
+      if (!extracted) continue
+      const statusIdx = extracted.args.findIndex(arg => statusCallRe.test(arg))
+      if (statusIdx === -1) continue
+      for (let k = 0; k < extracted.args.length; k++) {
+        if (k === statusIdx) continue
+        const code = extractStatusFromMatcherExpr(extracted.args[k])
+        if (code !== null) return code
+      }
     }
-    const hamM = assertThatHamcrestRe.exec(masked)
-    if (hamM) {
-      const code = extractStatusFromMatcherExpr(hamM[1])
-      if (code !== null) return code
+    for (const atM of masked.matchAll(/\bassertThat\s*\(/g)) {
+      const openIdx = (atM.index ?? 0) + atM[0].length - 1
+      const extracted = extractCallArgs(masked, openIdx)
+      if (!extracted) continue
+      if (extracted.args.length === 2 && statusCallRe.test(extracted.args[0])) {
+        const code = extractStatusFromMatcherExpr(extracted.args[1])
+        if (code !== null) return code
+      } else if (extracted.args.length === 3 && statusCallRe.test(extracted.args[1])) {
+        const code = extractStatusFromMatcherExpr(extracted.args[2])
+        if (code !== null) return code
+      }
     }
-    const ajM = assertJRe.exec(masked)
-    if (ajM) {
-      const code = extractStatusFromMatcherExpr(ajM[1])
+    assertJRe.lastIndex = 0
+    for (const ajM of masked.matchAll(assertJRe)) {
+      const openIdx = (ajM.index ?? 0) + ajM[0].length - 1
+      const extracted = extractCallArgs(masked, openIdx)
+      if (!extracted || extracted.args.length === 0) continue
+      const code = extractStatusFromMatcherExpr(extracted.args.join(','))
       if (code !== null) return code
     }
   }
@@ -406,10 +413,14 @@ function parenDepthAtOffsets(text: string): Int32Array {
   return depths
 }
 
-function isRestAssuredReceiverBeforeDot(stmt: string, dotIndex: number): boolean {
+function isRestAssuredReceiverBeforeDot(stmt: string, dotIndex: number, specVars: Set<string>): boolean {
   const before = stmt.slice(0, dotIndex).trimEnd()
   if (/\bRestAssured$/.test(before)) return true
   if (/\b(?:given|when|with)\s*\(\s*\)$/.test(before)) return true
+  if (specVars.size > 0) {
+    const ident = /(?<![.\w$])(\w+)$/.exec(before)
+    if (ident && specVars.has(ident[1])) return true
+  }
   return false
 }
 
@@ -425,11 +436,22 @@ function extractStaticImportedVerbs(file: JavaFile): Set<string> {
   return verbs
 }
 
-function resolveSpecPrefix(stmt: string, specPrefixes: Map<string, string>): string {
+function findSpecVarReceiver(maskedStmt: string, specVars: Set<string>): string | null {
+  if (specVars.size === 0) return null
+  for (const m of maskedStmt.matchAll(/(?<![.\w$])(\w+)\s*\./g)) {
+    if (specVars.has(m[1])) return m[1]
+  }
+  return null
+}
+
+function resolveSpecPrefix(stmt: string, specPrefixes: Map<string, string>, directSpecVar: string | null): string {
   if (specPrefixes.size === 0) return ''
   for (const m of stmt.matchAll(/(?:\.spec|\bgiven)\s*\(\s*(\w+)\s*\)/g)) {
     const p = specPrefixes.get(m[1])
     if (p) return p
+  }
+  if (directSpecVar) {
+    return specPrefixes.get(directSpecVar) ?? ''
   }
   return ''
 }
@@ -438,7 +460,8 @@ function extractRestCallFromStatement(
   stmt: string,
   maskedStmt: string,
   basePrefix: string,
-  staticVerbs: Set<string>
+  staticVerbs: Set<string>,
+  specVars: Set<string>
 ): { verb: string; path: string; matchOffset: number } | null {
   const staticMatches = matchStaticVerbCalls(maskedStmt, staticVerbs)
   const hasRestSignal =
@@ -513,7 +536,7 @@ function extractRestCallFromStatement(
   const verbRe = /\.\s*(get|post|put|patch|delete|head|request)\s*\(/g
   let m: RegExpExecArray | null
   while ((m = verbRe.exec(maskedStmt)) !== null) {
-    pushCandidate(m[1], m.index, m.index + m[0].length - 1, isRestAssuredReceiverBeforeDot(maskedStmt, m.index))
+    pushCandidate(m[1], m.index, m.index + m[0].length - 1, isRestAssuredReceiverBeforeDot(maskedStmt, m.index, specVars))
   }
 
   for (const sm of staticMatches) {
@@ -539,7 +562,11 @@ function extractRestCallFromStatement(
   return null
 }
 
-function extractFileLevelBasePrefix(file: JavaFile): string {
+function extractFileLevelContext(file: JavaFile): {
+  basePrefix: string
+  specVars: Set<string>
+  specPrefixes: Map<string, string>
+} {
   let uriPrefix = ''
   const uriAssign = /\bRestAssured\s*\.\s*baseURI\s*=\s*"([^"]*)"/.exec(file.noComments)
   if (uriAssign) {
@@ -554,52 +581,108 @@ function extractFileLevelBasePrefix(file: JavaFile): string {
     if (basePath && !basePath.startsWith('/')) basePath = '/' + basePath
   }
 
-  if (!uriPrefix && !basePath) {
-    for (const m of file.methods) {
-      if (m.annotations.some(a => /^(?:Before|BeforeEach|BeforeAll|BeforeClass)$/.test(a))) {
-        const setupPrefix = extractBasePrefix(m.rawBody ?? m.body)
-        if (setupPrefix) return setupPrefix
+  // Class-level RequestSpecification fields (brace depth 1 only so method locals never bleed across tests).
+  const specVars = new Set<string>()
+  const specPrefixes = new Map<string, string>()
+  const masked = file.masked
+  let depth = 0
+  let fieldStart = 0
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i]
+    if (ch === '{') {
+      depth++
+      if (depth === 1) fieldStart = i + 1
+    } else if (ch === '}') {
+      if (depth > 0) depth--
+      if (depth === 1) fieldStart = i + 1
+    } else if (ch === ';' && depth === 1) {
+      const maskedField = masked.slice(fieldStart, i + 1)
+      const decl = /\bRequestSpecification\s+(\w+)\s*(?:=|;)/.exec(maskedField)
+      if (decl) {
+        specVars.add(decl[1])
+        const p = extractBasePrefix(file.noComments.slice(fieldStart, i + 1))
+        if (p) specPrefixes.set(decl[1], p)
+      }
+      fieldStart = i + 1
+    }
+  }
+
+  let setupPrefix = ''
+  for (const m of file.methods) {
+    if (!m.annotations.some(a => /^(?:Before|BeforeEach|BeforeAll|BeforeClass)$/.test(a))) continue
+    const rawBody = m.rawBody ?? m.body
+    const maskedBody = m.body.length === rawBody.length ? m.body : rawBody
+    for (const stmt of splitStatements(rawBody)) {
+      const maskedStmt = maskedBody.slice(stmt.offset, stmt.end)
+      const stmtPrefix = extractBasePrefix(stmt.text)
+      if (!stmtPrefix) continue
+      const fieldAssign = /^\s*(?:this\s*\.\s*)?(\w+)\s*=(?!=)/.exec(maskedStmt)
+      if (fieldAssign && specVars.has(fieldAssign[1])) {
+        specPrefixes.set(fieldAssign[1], stmtPrefix)
+      } else if (!uriPrefix && !basePath && !setupPrefix) {
+        setupPrefix = stmtPrefix
       }
     }
   }
 
-  return `${uriPrefix}${basePath}`
+  return {
+    basePrefix: `${uriPrefix}${basePath}` || setupPrefix,
+    specVars,
+    specPrefixes
+  }
 }
+
+const DIRECT_VERB_OR_THEN_RE = /\.\s*(?:get|post|put|patch|delete|head|request|then)\s*\(/
 
 /** Extract REST Assured HTTP calls and expected status outcomes from a Java test file. */
 export function extractRestAssuredEndpoints(source: string, filePath: string, parsed?: JavaFile): EndpointCoverage[] {
   const file = parsed ?? parseJava(source)
   const out: EndpointCoverage[] = []
-  const fileBasePrefix = extractFileLevelBasePrefix(file)
+  const fileCtx = extractFileLevelContext(file)
   const staticVerbs = extractStaticImportedVerbs(file)
 
   for (const m of file.methods) {
     const isTestOrStep = m.annotations.some(a => TEST_OR_STEP_ANNOTATIONS.has(a))
-    if (!isTestOrStep || SKIPPED.test(m.annotationText)) continue
+    if (!isTestOrStep || isJavaMethodDisabled(m)) continue
 
     const rawBody = m.rawBody ?? m.body
     const maskedBody = m.body.length === rawBody.length ? m.body : rawBody
     const stmts = splitStatements(rawBody)
     const lineAtBody = lineIndex(rawBody)
-    const specPrefixes = new Map<string, string>()
+    const specVars = new Set<string>(fileCtx.specVars)
+    const specPrefixes = new Map<string, string>(fileCtx.specPrefixes)
 
     for (let i = 0; i < stmts.length; i++) {
       const stmt = stmts[i]
       const maskedStmt = maskedBody.slice(stmt.offset, stmt.end)
       const stmtBasePrefix = extractBasePrefix(stmt.text)
-      const specAssign = /(?:RequestSpecification|var)\s+(\w+)\s*=/.exec(maskedStmt)
-      if (specAssign && stmtBasePrefix) {
-        specPrefixes.set(specAssign[1], stmtBasePrefix)
+      const explicitSpec = /\bRequestSpecification\s+(\w+)\s*=/.exec(maskedStmt)
+      const varSpec = !explicitSpec && !DIRECT_VERB_OR_THEN_RE.test(maskedStmt)
+        ? /\bvar\s+(\w+)\s*=\s*(?:(?:RestAssured\s*\.\s*)?(?:given|with)\s*\(|new\s+RequestSpecBuilder\b)/.exec(maskedStmt)
+        : null
+      const specName = explicitSpec?.[1] ?? varSpec?.[1]
+      if (specName) {
+        specVars.add(specName)
+        if (stmtBasePrefix) specPrefixes.set(specName, stmtBasePrefix)
+        else specPrefixes.delete(specName)
+      } else {
+        const reassignSpec = /^\s*(\w+)\s*=(?!=)/.exec(maskedStmt)
+        if (reassignSpec && specVars.has(reassignSpec[1]) && !DIRECT_VERB_OR_THEN_RE.test(maskedStmt)) {
+          if (stmtBasePrefix) specPrefixes.set(reassignSpec[1], stmtBasePrefix)
+          else specPrefixes.delete(reassignSpec[1])
+        }
       }
 
+      const directSpecVar = findSpecVarReceiver(maskedStmt, specVars)
       const hasChainCue =
         /\b(?:given|when|RestAssured)\s*(?:\(|\.)/.test(maskedStmt) ||
         (/\.then\s*\(\s*\)/.test(maskedStmt) && /\.statusCode\s*\(/.test(maskedStmt)) ||
+        directSpecVar !== null ||
         matchStaticVerbCalls(maskedStmt, staticVerbs).length > 0
       if (!hasChainCue) continue
 
-      const scopedPrefix = stmtBasePrefix || resolveSpecPrefix(maskedStmt, specPrefixes) || fileBasePrefix
-      const call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs)
+      const scopedPrefix = stmtBasePrefix || resolveSpecPrefix(maskedStmt, specPrefixes, directSpecVar) || fileCtx.basePrefix
+      const call = extractRestCallFromStatement(stmt.text, maskedStmt, scopedPrefix, staticVerbs, specVars)
       if (!call) continue
 
       let status = extractStatusFromStatement(maskedStmt)

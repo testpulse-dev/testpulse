@@ -5,10 +5,14 @@ import { isCommentLine, stripBlockCommentsFromLine } from './security-hygiene.js
 export const LLM_SIGNAL = /\b(openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex|llm|chatbot|copilot|chat\/completions|createCompletion|textCompletion|completion\.choices|completions\.create|embeddings?)\b|system[_ ]prompt/i
 export const TOOL_SIGNAL = /\b(tool_use|tool_calls?|function_call|tools\/call|mcp|agent(ic)?|function[-_ ]calling)\b/i
 
+const LLM_SDK_IMPORT = /\b(?:from[ \t]+['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex|cohere|mistral|google\/generative-ai)[^'"\n]{0,40}['"]|require\([ \t]*['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex)[^'"\n]{0,40}['"][ \t]*\)|import[ \t]+(?:com\.openai|com\.anthropic|dev\.langchain4j|org\.springframework\.ai)\b)/i
+const LLM_APP_RUNTIME_SIGNAL = /\b(?:llm|chatbot|copilot|openaiClient|anthropicClient|llmClient|chat\/completions|api\/chat|createCompletion|textCompletion|generateText|streamText|completion\.choices|completions\.create|messages\.create)\b|system[_ ]prompt/i
+const LLM_CODE_IDENTIFIER = /\b(?:openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex)\b/i
+
 const MAX_LINE_LENGTH = 4000
 const FLOOR_PROXIMITY_LINES = 25
-const LLM_OUTPUT_SUBJECT = /(content|text|answer|completion|message|output|reply|response\.?body|result)/i
-const KARATE_SUBJECT = /(content|text|answer|completion|message|output|reply)/i
+const LLM_OUTPUT_SUBJECT = /(?:content|text|answer|completion|output|reply|\bresponse\.?body[ \t]*$|\bchoices\b[^)\n]{0,40}\bmessage\b|\b(?:assistant|ai|bot|chat|llm|model|completion)[._-]?(?:message|result|response)\b)/i
+const KARATE_SUBJECT = /(?:content|text|answer|completion|output|reply|\bchoices\b[^)\n]{0,40}\bmessage\b|\b(?:assistant|ai|bot|chat|llm|model|completion)[._-]?message\b)/i
 const SCORE_SUBJECT = /(score|accuracy|similarity|f1|rouge|bleu)/i
 const EXACT_LLM_STRING = /expect\(([^)]{1,200})\)\s{0,20}\.(toBe|toEqual|toStrictEqual)\(\s{0,20}(['"`])((?:(?!\3).){20,})\3/g
 const CHAI_EXACT_STRING = /expect\(([^)]{1,200})\)\s{0,20}\.to\.(?:be\.)?(?:eq|equal|eql)\(\s{0,20}(['"`])((?:(?!\2).){20,})\2/g
@@ -23,6 +27,36 @@ const INCLUSIVE_FLOOR_OP = /^(?:toBeGreaterThanOrEqual|to\.be\.(?:at\.)?least|is
 
 function normalizeScoreSubject(raw: string): string {
   return raw.trim().replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ')
+}
+
+function stripQuotedStrings(line: string): string {
+  let out = ''
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i++
+      while (i < line.length) {
+        if (line[i] === '\\' && i + 1 < line.length) { i += 2; continue }
+        if (line[i] === ch) { i++; break }
+        i++
+      }
+      out += ' '
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+function hasLlmRuntimeSignal(lines: string[]): boolean {
+  for (const line of lines) {
+    if (line.length === 0) continue
+    if (LLM_SDK_IMPORT.test(line) || LLM_APP_RUNTIME_SIGNAL.test(line)) return true
+    if (LLM_CODE_IDENTIFIER.test(stripQuotedStrings(line))) return true
+  }
+  return false
 }
 
 function stripCommentLines(source: string): string[] {
@@ -79,41 +113,45 @@ function hasLocalFloor(floors: Map<string, number[]>, subject: string, lineIndex
 export function scanAiApp(source: string): Issue[] {
   const lines = stripCommentLines(source)
   if (!lines.some(line => line.length > 0 && LLM_SIGNAL.test(line))) return []
+  const checkExactMatch = hasLlmRuntimeSignal(lines)
   const issues: Issue[] = []
   const floors = collectNumericFloors(lines)
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     if (line.length === 0) continue
-    let exactMatched = false
-    for (const m of line.matchAll(EXACT_LLM_STRING)) {
-      if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
-    }
-    if (!exactMatched) {
-      for (const m of line.matchAll(CHAI_EXACT_STRING)) {
+
+    if (checkExactMatch) {
+      let exactMatched = false
+      for (const m of line.matchAll(EXACT_LLM_STRING)) {
         if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
       }
-    }
-    if (!exactMatched) {
-      for (const m of line.matchAll(KARATE_EXACT)) {
-        if (KARATE_SUBJECT.test(m[1])) { exactMatched = true; break }
+      if (!exactMatched) {
+        for (const m of line.matchAll(CHAI_EXACT_STRING)) {
+          if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }
+        }
       }
-    }
-    if (!exactMatched) {
-      for (const m of line.matchAll(JAVA_EXACT)) {
-        const subject = m[2] ?? m[3] ?? ''
-        if (LLM_OUTPUT_SUBJECT.test(subject)) { exactMatched = true; break }
+      if (!exactMatched) {
+        for (const m of line.matchAll(KARATE_EXACT)) {
+          if (KARATE_SUBJECT.test(m[1])) { exactMatched = true; break }
+        }
       }
-    }
-    if (exactMatched) {
-      issues.push({
-        rule: 'nondeterministic-exact-match',
-        severity: 'warning',
-        message: 'Exact string match on LLM output — flaky by nature, breaks on any rephrasing',
-        line: i + 1,
-        category: 'ai-app',
-        suggestion: 'Assert structure/properties (JSON schema, required facts, regex, semantic similarity) or pin temperature=0 and mock the model'
-      })
+      if (!exactMatched) {
+        for (const m of line.matchAll(JAVA_EXACT)) {
+          const subject = m[2] ?? m[3] ?? ''
+          if (LLM_OUTPUT_SUBJECT.test(subject)) { exactMatched = true; break }
+        }
+      }
+      if (exactMatched) {
+        issues.push({
+          rule: 'nondeterministic-exact-match',
+          severity: 'warning',
+          message: 'Exact string match on LLM output — flaky by nature, breaks on any rephrasing',
+          line: i + 1,
+          category: 'ai-app',
+          suggestion: 'Assert structure/properties (JSON schema, required facts, regex, semantic similarity) or pin temperature=0 and mock the model'
+        })
+      }
     }
 
     let weakMatched = false

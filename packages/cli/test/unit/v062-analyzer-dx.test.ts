@@ -1,0 +1,590 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { analyzeDirectory } from '../../src/analyzer.js'
+import { runJudge } from '../../src/commands/judge.js'
+import { parsePlaywrightDetailed } from '../../src/parsers/playwright.js'
+import { analyzeSourceForPlayground } from '../../src/playground-engine.js'
+import { securityCoverageToSarif, toSarif } from '../../src/reporter/sarif.js'
+import { RULE_REGISTRY } from '../../src/rule-registry.js'
+import { readBaselineFile } from '../../src/utils/baseline.js'
+import { loadConfig } from '../../src/utils/config.js'
+import { cliRoot } from './helpers.js'
+
+const bin = path.join(cliRoot, 'dist', 'index.js')
+
+function runCli(
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv = {}
+): { code: number | null; out: string; err: string } {
+  const r = spawnSync(process.execPath, [bin, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    timeout: 60_000,
+    env: { ...process.env, ANTHROPIC_API_KEY: '', ...env }
+  })
+  return { code: r.status, out: r.stdout, err: r.stderr }
+}
+
+async function withTempProject(
+  files: Record<string, string>,
+  fn: (dir: string) => Promise<void>
+): Promise<void> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-v062-ws4-'))
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel)
+      await mkdir(path.dirname(full), { recursive: true })
+      await writeFile(full, content, 'utf-8')
+    }
+    await fn(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+// ── 1. P0 Secret redaction on endpoints (normal + endpointsOnly, Karate + parser) ──
+
+test('WS4 #1: analyzeDirectory redacts secrets in endpoint path and scenarioName for Karate and parser endpoints in both modes', async () => {
+  const ghToken = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+  const awsKey = 'AKIAIOSFODNN7EXAMPLQ'
+  const tpToken = 'tp_demo_0123456789abcdef0123'
+
+  await withTempProject({
+    'tests/api.spec.ts': [
+      "import { test, expect } from '@playwright/test'",
+      `test('calls endpoint with ${ghToken}', async ({ request }) => {`,
+      `  const res = await request.get('https://user:SuperPass99@api.example.com/v1/items?token=${awsKey}')`,
+      '  expect(res.status()).toBe(200)',
+      '  expect(await res.json()).toEqual({ ok: true })',
+      '})'
+    ].join('\n'),
+    'tests/orders.feature': [
+      'Feature: Orders',
+      `  Scenario: fetches orders with ${tpToken}`,
+      `    Given url 'https://svc:TopSecret88@api.example.com'`,
+      `    And path '/orders/${ghToken}'`,
+      '    When method get',
+      '    Then status 200',
+      '    And match response.id == "#notnull"'
+    ].join('\n')
+  }, async (dir) => {
+    for (const endpointsOnly of [false, true]) {
+      const out = await analyzeDirectory(dir, { skipIgnores: true, endpointsOnly })
+      assert.ok(out.endpoints.length >= 2, `endpointsOnly=${endpointsOnly}: expected >= 2 endpoints, got ${out.endpoints.length}`)
+      const serialized = JSON.stringify(out.endpoints)
+      for (const secret of [ghToken, awsKey, tpToken, 'SuperPass99', 'TopSecret88']) {
+        assert.ok(!serialized.includes(secret), `endpointsOnly=${endpointsOnly}: secret leaked in endpoints: ${secret} -> ${serialized}`)
+      }
+      assert.ok(serialized.includes('[REDACTED]'), `endpointsOnly=${endpointsOnly}: expected [REDACTED] marker in endpoints`)
+    }
+  })
+})
+
+// ── 2. P0 Framework detection (pickFramework) ────────────────────────────────
+
+test('WS4 #2a: Jest / Vitest-globals API tests without runner imports classify as vitest-api', async () => {
+  await withTempProject({
+    'tests/users.api.test.ts': [
+      "describe('Users API globals', () => {",
+      "  it('lists users with pagination', async () => {",
+      "    const res = await fetch('/api/users?page=1')",
+      '    const page = await res.json()',
+      '    expect(res.status).toBeLessThan(500)',
+      '    expect(page.items).toHaveLength(2)',
+      '  })',
+      '})'
+    ].join('\n'),
+    'tests/orders.spec.ts': [
+      "import axios from 'axios'",
+      "describe('Orders API globals in .spec.ts', () => {",
+      "  test('rejects unauthenticated call', async () => {",
+      '    try {',
+      "      await axios.delete('/api/orders/42')",
+      '    } catch (err: any) {',
+      '      expect(err.response?.status).toBe(401)',
+      '    }',
+      '  })',
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const files = out.results.map(r => path.basename(r.file)).sort()
+    assert.deepEqual(files, ['orders.spec.ts', 'users.api.test.ts'])
+    assert.ok(out.endpoints.some(e => e.verb === 'GET' && e.path.startsWith('/api/users')), `missing fetch endpoint: ${JSON.stringify(out.endpoints)}`)
+    assert.ok(out.endpoints.some(e => e.verb === 'DELETE' && e.path === '/api/orders/42' && e.status === 401), `missing axios endpoint: ${JSON.stringify(out.endpoints)}`)
+    const usersIssues = out.results.find(r => r.file.endsWith('users.api.test.ts'))!.issues
+    assert.ok(usersIssues.some(i => i.rule === 'broad-status-assertion'), 'vitest-api quality rules must run on Jest/Vitest-globals API tests')
+  })
+})
+
+test('WS4 #2b: Playwright custom-fixture tests (no @playwright/test import) classify as playwright across suffixes', async () => {
+  await withTempProject({
+    'fixtures.ts': "export const test = (..._args: unknown[]) => {}\nexport const expect = (..._args: unknown[]) => ({})\n",
+    'e2e/checkout.e2e.ts': [
+      "import { test, expect } from '../fixtures'",
+      "test('checkout page', async ({ page }) => {",
+      "  await page.goto('/checkout')",
+      '  await page.waitForTimeout(500)',
+      "  await expect(page.getByRole('heading')).toBeVisible()",
+      '})'
+    ].join('\n'),
+    'e2e/profile.test.ts': [
+      "import { test } from '../fixtures'",
+      "test('uses locator without assert', async ({ app }) => {",
+      "  await app.locator('.avatar').click()",
+      '})'
+    ].join('\n'),
+    'e2e/auth.spec.js': [
+      "import { test, expect } from '../fixtures'",
+      "test('api fixture', async ({ request }) => {",
+      "  const res = await request.get('/api/me')",
+      '  expect(res.status()).toBe(401)',
+      '})'
+    ].join('\n'),
+    'e2e/billing.pw.ts': [
+      "import { test, expect } from '../fixtures'",
+      "test('frame check', async ({ widget }) => {",
+      "  const frame = widget.frameLocator('iframe')",
+      "  await expect(frame.getByTestId('total')).toBeVisible()",
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const files = out.results.map(r => path.basename(r.file)).sort()
+    assert.deepEqual(files, ['auth.spec.js', 'billing.pw.ts', 'checkout.e2e.ts', 'profile.test.ts'])
+    const checkout = out.results.find(r => r.file.endsWith('checkout.e2e.ts'))!
+    assert.ok(checkout.issues.some(i => i.rule === 'no-hard-wait'))
+    assert.ok(out.endpoints.some(e => e.verb === 'GET' && e.path === '/api/me' && e.status === 401))
+  })
+})
+
+test('WS4 #2c: plain Jest/Vitest .spec.ts/.spec.tsx unit tests are NOT misclassified as Playwright when scanUnitTests is false', async () => {
+  await withTempProject({
+    'src/math.spec.ts': [
+      "describe('math', () => {",
+      "  it('adds two numbers', () => {",
+      '    expect(1 + 2).toBe(3)',
+      '  })',
+      "  it('tautology in unit test', () => {",
+      '    expect(true).toBe(true)',
+      '  })',
+      '})'
+    ].join('\n'),
+    'src/Button.spec.tsx': [
+      "import { render, screen } from '@testing-library/react'",
+      "describe('Button', () => {",
+      "  it('renders label', () => {",
+      '    render(<button>Save</button>)',
+      "    expect(screen.getByRole('button')).toBeDefined()",
+      '  })',
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const defaultOut = await analyzeDirectory(dir, { skipIgnores: true })
+    assert.deepEqual(defaultOut.results, [], `plain Jest unit .spec.ts/.spec.tsx must be skipped by default, got: ${defaultOut.results.map(r => r.file)}`)
+
+    await mkdir(path.join(dir, '.testpulse'), { recursive: true })
+    await writeFile(path.join(dir, '.testpulse', 'config.json'), JSON.stringify({ scanUnitTests: true }))
+    const unitOut = await analyzeDirectory(dir, { skipIgnores: true })
+    const files = unitOut.results.map(r => path.basename(r.file)).sort()
+    assert.deepEqual(files, ['Button.spec.tsx', 'math.spec.ts'])
+    const mathIssues = unitOut.results.find(r => r.file.endsWith('math.spec.ts'))!.issues
+    assert.ok(mathIssues.some(i => i.rule === 'tautological-assertion'))
+  })
+})
+
+// ── 3. P1 Subdir & Single-file ignoreFiles + maxFiles ───────────────────────
+
+test('WS4 #3: ignoreFiles works identically from repo root, subdir, and single-file scan; AnalyzeOptions.maxFiles caps traversal', async () => {
+  const badSpec = "import { test } from '@playwright/test'\ntest('empty', async () => {})\n"
+  await withTempProject({
+    '.testpulse/config.json': JSON.stringify({ ignoreFiles: ['e2e/legacy/**'] }),
+    'e2e/legacy/old.spec.ts': badSpec,
+    'e2e/active/new.spec.ts': badSpec
+  }, async (dir) => {
+    const fromRoot = await analyzeDirectory(dir, { skipIgnores: true })
+    assert.deepEqual(fromRoot.results.map(r => path.basename(r.file)), ['new.spec.ts'])
+
+    const fromSubdir = await analyzeDirectory(path.join(dir, 'e2e'), { skipIgnores: true })
+    assert.deepEqual(fromSubdir.results.map(r => path.basename(r.file)), ['new.spec.ts'], 'subdir scan must match ignoreFiles relative to config root')
+
+    const fromSingleIgnored = await analyzeDirectory(path.join(dir, 'e2e', 'legacy', 'old.spec.ts'), { skipIgnores: true })
+    assert.deepEqual(fromSingleIgnored.results, [], 'single-file scan of ignored file must return empty results')
+
+    const fromSingleActive = await analyzeDirectory(path.join(dir, 'e2e', 'active', 'new.spec.ts'), { skipIgnores: true })
+    assert.equal(fromSingleActive.results.length, 1)
+  })
+
+  // maxFiles cap forwarded to walkFiles
+  await withTempProject({
+    'a.spec.ts': badSpec,
+    'b.spec.ts': badSpec,
+    'c.spec.ts': badSpec,
+    'd.spec.ts': badSpec
+  }, async (dir) => {
+    const capped = await analyzeDirectory(dir, { skipIgnores: true, maxFiles: 2 })
+    assert.equal(capped.results.length, 2)
+  })
+})
+
+// ── 4. P0 Complete skipped-describe pruning in playwright.ts ────────────────
+
+test('WS4 #4: playwright.ts prunes entire subtrees of skipped describe blocks across ALL AST rules', () => {
+  const src = `
+    import { test, expect } from '@playwright/test'
+
+    test.describe.skip('skipped suite', () => {
+      test.setTimeout(90000)
+      test.only('t', async ({ page }) => {
+        page.click('.btn-primary')
+        await page.waitForTimeout(1000)
+        try { await page.goto('/') } catch {}
+        expect(true).toBe(true)
+        const res = await page.request.get('/x')
+        expect(res.status()).toBeLessThan(500)
+      })
+    })
+
+    test.describe.fixme('fixme suite', () => {
+      test('x', async ({ page }) => {
+        await page.route('**/api/u', route => route.fulfill({ status: 200, json: [] }))
+        page.goto('/u')
+        await expect(page.getByText('U')).toBeVisible()
+      })
+    })
+
+    xdescribe('xdescribe suite', () => {
+      test('a', async ({ page }) => {
+        page.click('.legacy')
+        try { await page.goto('/legacy') } catch {}
+      })
+    })
+
+    test.describe('active suite', () => {
+      test('active missing await', async ({ page }) => {
+        page.click('#save')
+        await expect(page.getByText('Saved')).toBeVisible()
+      })
+    })
+  `
+  const out = parsePlaywrightDetailed(src, 'skipped-all.spec.ts')
+  assert.equal(out.testCount, 1)
+  assert.deepEqual(out.issues.map(i => i.rule), ['missing-await'])
+  assert.ok(out.issues[0].line >= 31, `expected only active suite issue, got line ${out.issues[0].line}`)
+})
+
+// ── 6a. CLI analyse.ts DX: --min-score, --fail-on, 100% parseError, zero-arg default ──
+
+test('WS4 #6a: analyse CLI --min-score, --fail-on, 100% parseError exit 2, zero-arg default path, and help docs', async () => {
+  const warningOnlySpec = [
+    "import { test, expect } from '@playwright/test'",
+    "test('warns on hard wait', async ({ page }) => {",
+    '  await page.waitForTimeout(500)',
+    "  await expect(page.getByText('ok')).toBeVisible()",
+    '})'
+  ].join('\n')
+
+  await withTempProject({
+    'tests/warn.spec.ts': warningOnlySpec
+  }, async (dir) => {
+    // Zero-arg default falls back to `.` when ./e2e does not exist
+    const zeroArg = runCli([], dir)
+    assert.equal(zeroArg.code, 0, zeroArg.out + zeroArg.err)
+    assert.match(zeroArg.out, /warn\.spec\.ts/)
+
+    // --fail-on critical (default): warning-only exits 0; --fail-on warning: exits 1; --no-exit overrides to 0
+    assert.equal(runCli(['tests', '--fail-on', 'critical'], dir).code, 0)
+    const failWarn = runCli(['tests', '--fail-on', 'warning'], dir)
+    assert.equal(failWarn.code, 1)
+    assert.match(failWarn.err, /--fail-on warning/i)
+    assert.equal(runCli(['tests', '--fail-on', 'warning', '--no-exit'], dir).code, 0)
+    assert.equal(runCli(['tests', '--fail-on', 'bogus'], dir).code, 2)
+
+    // --min-score: warning-only scores 90/100 -> passes 90, fails 95, invalid exits 2
+    assert.equal(runCli(['tests', '--min-score', '90'], dir).code, 0)
+    const belowMin = runCli(['tests', '--min-score', '95'], dir)
+    assert.equal(belowMin.code, 1)
+    assert.match(belowMin.err, /--min-score 95/)
+    assert.equal(runCli(['tests', '--min-score', '95', '--no-exit'], dir).code, 0)
+    for (const bad of ['-1', '101', 'abc', '']) {
+      assert.equal(runCli(['tests', '--min-score', bad], dir).code, 2, `expected exit 2 for --min-score=${bad}`)
+    }
+  })
+
+  // Zero-arg prefers ./e2e when ./e2e exists
+  await withTempProject({
+    'e2e/in-e2e.spec.ts': "import { test, expect } from '@playwright/test'\ntest('inside e2e', async () => { expect(1 + 1).toBe(2) })\n",
+    'other/outside.spec.ts': "import { test } from '@playwright/test'\ntest('outside e2e critical', async () => {})\n"
+  }, async (dir) => {
+    const res = runCli([], dir)
+    assert.equal(res.code, 0, 'zero-arg with ./e2e present must scan ./e2e (clean), not other/ (critical)')
+    assert.match(res.out, /Scanned 1 files/)
+  })
+
+  // 100% parseError fails closed with exit 2 (even with --min-score), unless --no-exit
+  await withTempProject({
+    'e2e/broken.spec.ts': "import { test } from '@playwright/test'\ntest('broken', async () => { const x = \n"
+  }, async (dir) => {
+    const res = runCli(['e2e'], dir)
+    assert.equal(res.code, 2, `expected exit 2 on 100% parseError, got ${res.code}: ${res.out} ${res.err}`)
+    assert.equal(runCli(['e2e', '--min-score', '80'], dir).code, 2, '100% parseError takes precedence over --min-score')
+    assert.equal(runCli(['e2e', '--no-exit'], dir).code, 0)
+  })
+
+  // Help documents new flags and subcommand
+  const help = runCli(['--help'], cliRoot)
+  assert.equal(help.code, 0)
+  for (const snippet of ['--min-score', '--fail-on', 'testpulse rules', '--version']) {
+    assert.ok(help.out.includes(snippet), `missing "${snippet}" in --help`)
+  }
+})
+
+// ── 6b. CLI `testpulse rules` subcommand ────────────────────────────────────
+
+test('WS4 #6b: testpulse rules lists, filters, formats JSON/text, and rejects invalid arguments', () => {
+  const allJson = runCli(['rules', '--format', 'json'], cliRoot)
+  assert.equal(allJson.code, 0, allJson.err)
+  const parsed = JSON.parse(allJson.out) as { count: number; rules: Array<{ id: string; category: string; frameworks: string[] }> }
+  assert.equal(parsed.count, Object.keys(RULE_REGISTRY).length)
+  assert.equal(parsed.rules.length, parsed.count)
+
+  const filtered = runCli(['rules', '--framework', 'playwright', '--category', 'security-hygiene', '--format', 'json'], cliRoot)
+  assert.equal(filtered.code, 0, filtered.err)
+  const fDoc = JSON.parse(filtered.out) as { count: number; rules: Array<{ id: string; category: string; frameworks: string[] }> }
+  assert.ok(fDoc.count > 0)
+  for (const r of fDoc.rules) {
+    assert.equal(r.category, 'security-hygiene')
+    assert.ok(r.frameworks.includes('playwright'))
+  }
+
+  const text = runCli(['rules', '--framework', 'karate'], cliRoot)
+  assert.equal(text.code, 0, text.err)
+  assert.match(text.out, /karate-no-assertion/)
+
+  const help = runCli(['rules', '--help'], cliRoot)
+  assert.equal(help.code, 0)
+  assert.match(help.out, /Usage: testpulse rules/)
+
+  assert.equal(runCli(['rules', '--framework', 'unknown-fw'], cliRoot).code, 2)
+  assert.equal(runCli(['rules', '--category', 'unknown-cat'], cliRoot).code, 2)
+  assert.equal(runCli(['rules', '--format', 'yaml'], cliRoot).code, 2)
+  assert.equal(runCli(['rules', 'stray-arg'], cliRoot).code, 2)
+})
+
+// ── 6c. utils/config.ts unknown top-level key warnings ──────────────────────
+
+test('WS4 #6c: loadConfig warns on unknown top-level keys while silently allowing $schema and valid keys', async () => {
+  await withTempProject({
+    '.testpulse/config.json': JSON.stringify({
+      $schema: 'https://testpulse.dev/schema/config.json',
+      rules: {},
+      ignoreFiles: [],
+      productionDomains: [],
+      requireIgnoreReason: false,
+      scanUnitTests: false,
+      ignoreFilez: ['typo/**'],
+      extraUnknown: 123
+    })
+  }, async (dir) => {
+    const resolved = await loadConfig(dir)
+    assert.ok(resolved.configWarnings.some(w => w.includes('ignoreFilez')), `expected warning for ignoreFilez: ${resolved.configWarnings}`)
+    assert.ok(resolved.configWarnings.some(w => w.includes('extraUnknown')), `expected warning for extraUnknown: ${resolved.configWarnings}`)
+    assert.ok(!resolved.configWarnings.some(w => w.includes('$schema')), `$schema must not trigger a warning: ${resolved.configWarnings}`)
+  })
+})
+
+// ── 6d. utils/baseline.ts symlink alignment ─────────────────────────────────
+
+test('WS4 #6d: readBaselineFile follows symlinks in local CLI mode while rejecting symlinks/escapes under rootBoundary', async () => {
+  await withTempProject({
+    'shared/baseline.json': JSON.stringify({
+      version: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      count: 1,
+      entries: [{ fingerprint: 'abc123def456', rule: 'no-assertion', file: 'e2e/a.spec.ts' }]
+    }),
+    'project/e2e/a.spec.ts': "import { test } from '@playwright/test'\ntest('empty', async () => {})\n"
+  }, async (dir) => {
+    const sharedFile = path.join(dir, 'shared', 'baseline.json')
+    const projectDir = path.join(dir, 'project')
+    const linkDir = path.join(projectDir, '.testpulse')
+    const linkFile = path.join(linkDir, 'baseline.json')
+    await mkdir(linkDir, { recursive: true })
+    await symlink(sharedFile, linkFile)
+
+    // Local CLI mode (no rootBoundary): follows symlink cleanly
+    const loaded = await readBaselineFile(linkFile)
+    assert.equal(loaded?.entries.length, 1)
+    assert.equal(loaded?.entries[0].fingerprint, 'abc123def456')
+
+    // Bounded mode (MCP/API): rejects symlink escaping rootBoundary
+    await assert.rejects(
+      () => readBaselineFile(linkFile, { rootBoundary: projectDir }),
+      /not a regular file|escapes/i
+    )
+  })
+})
+
+// ── 6e. commands/audit-mcp.ts strict args & stray positionals ───────────────
+
+test('WS4 #6e: audit-mcp rejects stray positional arguments and unknown flags with exit 2', () => {
+  const stray = runCli(['audit-mcp', '--url', 'https://example.com/mcp', 'unexpected-arg'], cliRoot)
+  assert.equal(stray.code, 2)
+  assert.match(stray.err, /Unexpected extra argument/i)
+
+  const unknownFlag = runCli(['audit-mcp', '--bogus-flag'], cliRoot)
+  assert.equal(unknownFlag.code, 2)
+  assert.match(unknownFlag.err, /Invalid arguments/i)
+})
+
+// ── 6f. commands/judge.ts expanded test file matching (*.cy.*, *.e2e.*) ─────
+
+test('WS4 #6f: judge discovers *.cy.ts and *.e2e.ts files in addition to *.spec.ts / *.test.ts / *.feature', async () => {
+  await withTempProject({
+    'cypress/e2e/orders.cy.ts': [
+      "describe('orders', () => {",
+      "  it('creates order', () => {",
+      "    cy.visit('/orders')",
+      "    cy.get('h1').should('be.visible')",
+      '  })',
+      '})'
+    ].join('\n'),
+    'tests/login.e2e.ts': [
+      "import { test, expect } from '@playwright/test'",
+      "test('logs in', async ({ page }) => {",
+      "  await page.goto('/login')",
+      "  await expect(page.getByRole('heading')).toBeVisible()",
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const judgedFiles: string[] = []
+    const origFetch = globalThis.fetch
+    const origExitCode = process.exitCode
+    const origKey = process.env.ANTHROPIC_API_KEY
+    const origProvider = process.env.TESTPULSE_JUDGE_PROVIDER
+    const origBase = process.env.TESTPULSE_JUDGE_BASE_URL
+    try {
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-test-key'
+      process.env.TESTPULSE_JUDGE_PROVIDER = 'anthropic'
+      process.env.TESTPULSE_JUDGE_BASE_URL = 'https://api.anthropic.com'
+      process.exitCode = undefined
+
+      globalThis.fetch = async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}'))
+        const usr = String(parsed.messages?.[0]?.content ?? '')
+        const pathMatch = /<test_file path="([^"]+)">/.exec(usr)
+        if (pathMatch) judgedFiles.push(pathMatch[1])
+        const names = [...usr.matchAll(/^- "(.+)" \(line \d+\)$/gm)].map(m => m[1])
+        return new Response(JSON.stringify({
+          content: [{
+            type: 'tool_use',
+            name: 'report_evaluations',
+            input: {
+              evaluations: names.map(n => ({
+                test_name: n,
+                score: 4,
+                verifies_stated_behavior: 'yes',
+                would_catch_regression: true,
+                missing_cases: [],
+                reasoning: 'ok'
+              }))
+            }
+          }]
+        }), { status: 200 })
+      }
+
+      await runJudge([dir, '--no-cache'])
+      assert.equal(process.exitCode, undefined)
+      assert.deepEqual(judgedFiles.sort(), ['login.e2e.ts', 'orders.cy.ts'])
+    } finally {
+      globalThis.fetch = origFetch
+      process.exitCode = origExitCode
+      if (origKey === undefined) delete process.env.ANTHROPIC_API_KEY
+      else process.env.ANTHROPIC_API_KEY = origKey
+      if (origProvider === undefined) delete process.env.TESTPULSE_JUDGE_PROVIDER
+      else process.env.TESTPULSE_JUDGE_PROVIDER = origProvider
+      if (origBase === undefined) delete process.env.TESTPULSE_JUDGE_BASE_URL
+      else process.env.TESTPULSE_JUDGE_BASE_URL = origBase
+    }
+  })
+})
+
+// ── 7a. reporter/sarif.ts cross-drive Windows URIs ──────────────────────────
+
+test('WS4 #7a: SARIF emits valid file:/// URIs for cross-drive Windows paths while keeping same-drive and POSIX relative', () => {
+  const crossDrive = toSarif(
+    [{ file: 'D:\\specs\\my test #1.spec.ts', issues: [{ rule: 'no-assertion', severity: 'critical', message: 'm', line: 1 }] }],
+    'C:\\repo'
+  )
+  assert.equal(
+    crossDrive.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'file:///D:/specs/my%20test%20%231.spec.ts'
+  )
+
+  const sameDrive = toSarif(
+    [{ file: 'C:\\repo\\e2e\\login.spec.ts', issues: [{ rule: 'no-assertion', severity: 'critical', message: 'm', line: 1 }] }],
+    'C:\\repo'
+  )
+  assert.equal(
+    sameDrive.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'e2e/login.spec.ts'
+  )
+
+  const secCrossDrive = securityCoverageToSarif(
+    {
+      rows: [],
+      gaps: [{
+        check: 'missing-unauthenticated-test',
+        severity: 'critical',
+        verb: 'GET',
+        path: '/orders',
+        detail: 'missing 401',
+        line: 10
+      }],
+      applicableChecks: 1,
+      satisfiedChecks: 0,
+      coveragePct: 0
+    },
+    'D:\\specs\\openapi.yaml',
+    'C:\\repo'
+  )
+  assert.equal(
+    secCrossDrive.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+    'file:///D:/specs/openapi.yaml'
+  )
+})
+
+// ── 7b. playground-engine.ts category backfill & scenarioName redaction ─────
+
+test('WS4 #7b: playground-engine populates issue.category from RULE_REGISTRY and redacts secrets in scenarioName', () => {
+  const ghToken = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+
+  const pwRes = analyzeSourceForPlayground(
+    "import { test } from '@playwright/test'\ntest('empty', async ({ page }) => { await page.waitForTimeout(500) })\n",
+    { framework: 'playwright' }
+  )
+  assert.ok(pwRes.issues.length > 0)
+  for (const issue of pwRes.issues) {
+    assert.equal(issue.category, RULE_REGISTRY[issue.rule]?.category, `missing category for ${issue.rule}`)
+  }
+
+  const karateRes = analyzeSourceForPlayground([
+    'Feature: Auth',
+    `  Scenario: empty check with ${ghToken}`,
+    "    Given url 'https://api.example.com'",
+    '    When method get'
+  ].join('\n'), { framework: 'karate' })
+  const withScenario = karateRes.issues.filter(i => i.scenarioName)
+  assert.ok(withScenario.length > 0, 'expected Karate issue with scenarioName')
+  for (const issue of withScenario) {
+    assert.equal(issue.category, RULE_REGISTRY[issue.rule]?.category, `missing category for ${issue.rule}`)
+    assert.ok(!issue.scenarioName!.includes(ghToken), `scenarioName leaked secret: ${issue.scenarioName}`)
+    assert.ok(issue.scenarioName!.includes('[REDACTED]'), `expected [REDACTED] in scenarioName: ${issue.scenarioName}`)
+  }
+})

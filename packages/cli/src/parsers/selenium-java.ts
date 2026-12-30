@@ -1,10 +1,32 @@
 import type { Issue } from '../types.js'
-import { parseJava, lineIndex, type JavaFile, type JavaMethod } from './java-model.js'
+import { isJavaMethodDisabled, parseJava, lineIndex, type JavaFile, type JavaMethod } from './java-model.js'
 import type { JavaProjectIndex } from './java-project.js'
 
 const TEST_ANNOTATIONS = new Set(['Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory'])
 const STEP_ANNOTATIONS = new Set(['Given', 'When', 'Then', 'And', 'But'])
-const SKIPPED = /@(?:Disabled|Ignore)\b|enabled\s*=\s*false/
+
+const TAUTOLOGY_RE = /\b(?:assertTrue\s{0,40}\(\s{0,40}(?:"[^"\n]{0,2000}"\s{0,40},\s{0,40})?true(?:\s{0,40},\s{0,40}"[^"\n]{0,2000}")?\s{0,40}\)|assertFalse\s{0,40}\(\s{0,40}(?:"[^"\n]{0,2000}"\s{0,40},\s{0,40})?false(?:\s{0,40},\s{0,40}"[^"\n]{0,2000}")?\s{0,40}\)|assertThat\s{0,40}\(\s{0,40}true\s{0,40}\)\s{0,40}\.\s{0,40}isTrue\s{0,40}\(\s{0,40}\)|assertThat\s{0,40}\(\s{0,40}false\s{0,40}\)\s{0,40}\.\s{0,40}isFalse\s{0,40}\(\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\1\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}"[^"\n]{0,2000}"\s{0,40},\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\2\s{0,40}\)|assertEquals\s{0,40}\(\s{0,40}([\p{ID_Continue}.$]{1,200})\s{0,40},\s{0,40}\3\s{0,40},\s{0,40}"[^"\n]{0,2000}"\s{0,40}\))/gu
+const LITERAL_EQUALS_RE = /\bassertEquals\s{0,40}\(\s{0,40}("[^"\n]{0,2000}"|'[^'\n]{1,10}')\s{0,40},\s{0,40}("[^"\n]{0,2000}"|'[^'\n]{1,10}')\s{0,40}\)/gd
+
+function blankDisabledRanges(masked: string, ranges?: Array<[number, number]>): string {
+  if (!ranges || ranges.length === 0) return masked
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  const merged: Array<[number, number]> = []
+  for (const [s, e] of sorted) {
+    const prev = merged[merged.length - 1]
+    if (prev && s <= prev[1]) prev[1] = Math.max(prev[1], e)
+    else merged.push([s, e])
+  }
+  const parts: string[] = []
+  let cursor = 0
+  for (const [s, e] of merged) {
+    if (s > cursor) parts.push(masked.slice(cursor, s))
+    parts.push(masked.slice(s, e).replace(/[^\r\n]/g, ' '))
+    cursor = e
+  }
+  if (cursor < masked.length) parts.push(masked.slice(cursor))
+  return parts.join('')
+}
 
 /** Source mentions Selenium or something that is clearly a browser-driving test. */
 export function looksLikeSeleniumJava(source: string): boolean {
@@ -91,7 +113,8 @@ export function parseSeleniumJava(source: string, filePath: string, index?: Java
   const types = receiverTypes(file.masked)
 
   for (const m of file.methods) {
-    const isTest = m.annotations.some(a => TEST_ANNOTATIONS.has(a)) && !SKIPPED.test(m.annotationText)
+    if (isJavaMethodDisabled(m)) continue
+    const isTest = m.annotations.some(a => TEST_ANNOTATIONS.has(a))
     const thenStep = m.annotations.includes('Then')
     if (!isTest && !thenStep) continue
     if (isTest && !selenium && !PROJECT_CALL.test(m.body)) continue // plain unit tests are out of scope
@@ -120,10 +143,10 @@ export function parseSeleniumJava(source: string, filePath: string, index?: Java
   }
 
   // File-level checks apply to anything that drives a browser: tests, step definitions and page objects.
-  if (selenium || file.methods.some(m => m.annotations.some(a => TEST_ANNOTATIONS.has(a) || STEP_ANNOTATIONS.has(a)))) {
-    const lineAtMasked = lineIndex(file.masked)
-    const lineAtNoComments = lineIndex(file.noComments)
-    for (const s of file.masked.matchAll(/\bThread\s*\.\s*sleep\s*\(/g)) {
+  if (selenium || file.methods.some(m => !isJavaMethodDisabled(m) && m.annotations.some(a => TEST_ANNOTATIONS.has(a) || STEP_ANNOTATIONS.has(a)))) {
+    const activeMasked = blankDisabledRanges(file.masked, file.disabledRanges)
+    const lineAtMasked = lineIndex(activeMasked)
+    for (const s of activeMasked.matchAll(/\bThread\s*\.\s*sleep\s*\(/g)) {
       issues.push({
         rule: 'selenium-thread-sleep',
         severity: 'warning',
@@ -133,7 +156,7 @@ export function parseSeleniumJava(source: string, filePath: string, index?: Java
         suggestion: 'Use WebDriverWait with an ExpectedCondition (or Awaitility for non-UI polling)'
       })
     }
-    for (const c of file.masked.matchAll(/\bcatch\s{0,20}\([^)]{0,300}\)\s{0,200}\{\s{0,2000}\}/g)) {
+    for (const c of activeMasked.matchAll(/\bcatch\s{0,20}\([^)]{0,300}\)\s{0,200}\{\s{0,2000}\}/g)) {
       // A comment inside the block ("// Ignore", "// expected under load") is a deliberate decision, not a swallowed error.
       if (/\/\/|\/\*/.test(source.slice(c.index ?? 0, (c.index ?? 0) + c[0].length))) continue
       if (/\bcatch\s*\([^)]*\b(?:ignored?|expected|unused|_)\s*\)/i.test(c[0])) continue // the variable name says so
@@ -146,18 +169,32 @@ export function parseSeleniumJava(source: string, filePath: string, index?: Java
         suggestion: 'Let the exception fail the test, or catch the specific exception and assert on it'
       })
     }
-    for (const t of file.noComments.matchAll(/\b(?:assertTrue\s*\(\s*true\s*\)|assertFalse\s*\(\s*false\s*\)|assertEquals\s*\(\s*([\w.]+)\s*,\s*\1\s*\))/g)) {
+    const tautologies: Array<{ offset: number; expr: string }> = []
+    for (const t of activeMasked.matchAll(TAUTOLOGY_RE)) {
+      const idx = t.index ?? 0
+      tautologies.push({ offset: idx, expr: file.noComments.slice(idx, idx + t[0].length).replace(/\s+/g, '') })
+    }
+    for (const t of activeMasked.matchAll(LITERAL_EQUALS_RE)) {
+      const idx = t.index ?? 0
+      const span1 = t.indices?.[1]
+      const span2 = t.indices?.[2]
+      if (!span1 || !span2) continue
+      if (file.noComments.slice(span1[0], span1[1]) !== file.noComments.slice(span2[0], span2[1])) continue
+      tautologies.push({ offset: idx, expr: file.noComments.slice(idx, idx + t[0].length).replace(/\s+/g, '') })
+    }
+    tautologies.sort((a, b) => a.offset - b.offset)
+    for (const t of tautologies) {
       issues.push({
         rule: 'selenium-tautological-assertion',
         severity: 'critical',
-        message: `Tautological assertion ${t[0].replace(/\s+/g, '')} can never fail`,
-        line: lineAtNoComments(t.index ?? 0),
+        message: `Tautological assertion ${t.expr} can never fail`,
+        line: lineAtMasked(t.offset),
         category: 'ai-slop',
         suggestion: 'Assert the actual value from the page against the expected one'
       })
     }
-    if (/\bimplicitlyWait\s*\(/.test(file.masked) && /\bWebDriverWait\b/.test(file.masked)) {
-      const idx = file.masked.search(/\bimplicitlyWait\s*\(/)
+    if (/\bimplicitlyWait\s*\(/.test(activeMasked) && /\bWebDriverWait\b/.test(activeMasked)) {
+      const idx = activeMasked.search(/\bimplicitlyWait\s*\(/)
       issues.push({
         rule: 'selenium-implicit-plus-explicit-wait',
         severity: 'warning',

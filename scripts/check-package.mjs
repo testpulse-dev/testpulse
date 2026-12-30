@@ -95,7 +95,7 @@ try {
   const manifest = JSON.parse(sh('tar', ['-xOzf', path.join(tmp, packed.filename), 'package/package.json']))
   check(manifest.name === 'testpulse', 'package name is testpulse')
   check(manifest.version === src.version, `manifest version ${manifest.version} matches the source`)
-  check(manifest.bin && manifest.bin.testpulse && files.includes(manifest.bin.testpulse.replace(/^\.\//, '')), 'bin.testpulse is present and points at a packed file')
+  check(manifest.bin?.testpulse && files.includes(manifest.bin.testpulse.replace(/^\.\//, '')), 'bin.testpulse is present and points at a packed file')
   check(manifest.license === 'MIT', 'license is MIT')
   check(!!manifest.engines?.node, 'engines.node is declared')
   check(!!manifest.homepage && !!manifest.repository, 'homepage and repository are set')
@@ -105,8 +105,77 @@ try {
   // install into an empty project exactly like a user would
   const proj = path.join(tmp, 'proj')
   mkdirSync(proj)
-  writeFileSync(path.join(proj, 'package.json'), '{"name":"consumer","private":true}')
+  writeFileSync(path.join(proj, 'package.json'), '{"name":"consumer","private":true,"type":"module"}')
   sh('npm', ['install', '--no-audit', '--no-fund', path.join(tmp, packed.filename)], { cwd: proj })
+
+  // Verify real downstream TypeScript consumer resolution & strict typechecking across all 6 subpath exports
+  const consumerTs = path.join(proj, 'consumer.ts')
+  writeFileSync(
+    consumerTs,
+    [
+      "import { analyzeDirectory as analyzeRoot, type AnalyzeOptions, type AnalyzeOutcome } from 'testpulse'",
+      "import { analyzeDirectory, RELATIVE_IMPORT_RE } from 'testpulse/analyzer'",
+      "import { scanCodebase, summarizeForPrompt, type CodebaseFile } from 'testpulse/codebase'",
+      "import { findJunitFiles, loadJunitResults, parseJunitFile, type ScenarioResult } from 'testpulse/junit'",
+      "import { computeScore, MIN_TESTS, SCORE_VERSION, type Grade, type ScoreInput, type ScoreResult } from 'testpulse/scoring'",
+      "import { PROVIDER_SECRET_PATTERNS, REDACTED, redactSecrets } from 'testpulse/utils/redact'",
+      '',
+      'export async function checkConsumerTypes(dir: string): Promise<{',
+      '  rootOutcome: AnalyzeOutcome',
+      '  outcome: AnalyzeOutcome',
+      '  files: CodebaseFile[]',
+      '  summary: string',
+      '  junitFiles: string[]',
+      '  junitOne: ScenarioResult[]',
+      '  junitAll: { files: string[]; results: ScenarioResult[] }',
+      '  score: ScoreResult',
+      '  grade: Grade',
+      '  redacted: string',
+      '  meta: { re: RegExp; minTests: number; version: number; placeholder: string; patterns: number }',
+      '}> {',
+      '  const opts: AnalyzeOptions = { skipIgnores: true }',
+      '  const rootOutcome = await analyzeRoot(dir, opts)',
+      '  const outcome = await analyzeDirectory(dir, opts)',
+      '  const files = await scanCodebase(dir)',
+      '  const summary = summarizeForPrompt(files, 1000)',
+      "  const junitFiles = await findJunitFiles(dir, '*.xml')",
+      "  const junitOne = await parseJunitFile('report.xml')",
+      "  const junitAll = await loadJunitResults(dir, '*.xml')",
+      '  const input: ScoreInput = { tests: 10, files: 1, cleanFiles: 1, critical: 0, warning: 0, info: 0 }',
+      '  const score = computeScore(input)',
+      '  const grade: Grade = score.grade',
+      "  const redacted = redactSecrets('password=secret123')",
+      '  return {',
+      '    rootOutcome, outcome, files, summary, junitFiles, junitOne, junitAll, score, grade, redacted,',
+      '    meta: { re: RELATIVE_IMPORT_RE, minTests: MIN_TESTS, version: SCORE_VERSION, placeholder: REDACTED, patterns: PROVIDER_SECRET_PATTERNS.length }',
+      '  }',
+      '}',
+      ''
+    ].join('\n')
+  )
+  const tscScript = path.join(root, 'node_modules', 'typescript', 'bin', 'tsc')
+  const tscBin = existsSync(tscScript)
+    ? { cmd: process.execPath, prefix: [tscScript] }
+    : { cmd: path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc'), prefix: [] }
+  const tscRes = spawnSync(
+    tscBin.cmd,
+    [
+      ...tscBin.prefix,
+      '--noEmit',
+      '--module', 'NodeNext',
+      '--moduleResolution', 'NodeNext',
+      '--target', 'ES2022',
+      '--strict',
+      '--skipLibCheck', 'false',
+      consumerTs
+    ],
+    { cwd: proj, encoding: 'utf-8', shell: false }
+  )
+  const tscDiag = [tscRes.stdout, tscRes.stderr].filter(Boolean).join('\n').trim()
+  check(
+    tscRes.status === 0,
+    `downstream strict TypeScript consumer compiles against all 6 subpath exports${tscRes.status !== 0 && tscDiag ? `: ${tscDiag}` : ''}`
+  )
   const binPath = path.join(proj, 'node_modules', '.bin', process.platform === 'win32' ? 'testpulse.cmd' : 'testpulse')
   check(existsSync(binPath), 'npm created the testpulse executable')
   const entryPath = path.join(proj, 'node_modules', 'testpulse', 'dist', 'index.js')

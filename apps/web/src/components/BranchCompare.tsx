@@ -30,26 +30,31 @@ export function BranchCompare({ project }: { project: string }) {
 
   useEffect(() => {
     if (!open || !project) return
+    const controller = new AbortController()
     setError(null)
-    fetchBranches(project).then(bs => {
+    fetchBranches(project, controller.signal).then(bs => {
+      if (controller.signal.aborted) return
       setBranches(bs)
       if (bs.length >= 2) {
         setBase(prev => prev || bs[1].branch)
         setCompare(prev => prev || bs[0].branch)
       }
-    }).catch(e => setError(String(e)))
+    }).catch(e => {
+      if (!controller.signal.aborted) setError(String(e))
+    })
+    return () => controller.abort()
   }, [open, project])
 
   useEffect(() => {
     if (!open || !project || !base || !compare || base === compare) { setReport(null); setLoading(false); return }
-    let cancelled = false
+    const controller = new AbortController()
     setLoading(true)
     setError(null)
-    fetchBranchComparison(project, base, compare)
-      .then(r => { if (!cancelled) setReport(r) })
-      .catch(e => { if (!cancelled) setError(String(e)) })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+    fetchBranchComparison(project, base, compare, controller.signal)
+      .then(r => { if (!controller.signal.aborted) setReport(r) })
+      .catch(e => { if (!controller.signal.aborted) setError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
   }, [open, project, base, compare])
 
   return (

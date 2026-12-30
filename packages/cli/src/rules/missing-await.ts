@@ -15,7 +15,10 @@ const ASYNC_METHODS = new Set([
 const DOM_AMBIGUOUS = new Set([
   'click', 'dblclick', 'fill', 'focus', 'blur', 'type', 'check', 'uncheck',
   'hover', 'press', 'getAttribute', 'scrollIntoViewIfNeeded',
-  'reload', 'goBack', 'goForward'
+  'reload', 'goBack', 'goForward',
+  'goto', 'isVisible', 'isHidden', 'isEnabled', 'isDisabled', 'isChecked',
+  'textContent', 'innerText', 'innerHTML', 'screenshot',
+  'selectOption', 'setInputFiles', 'tap'
 ])
 const LOCATOR_FACTORY = /^(locator|getBy\w+|frameLocator)$/
 const PLAYWRIGHT_ROOT = /^(page|frame|popup|dialog|locator)$|(?:Page|Frame|Locator|Popup)$/

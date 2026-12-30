@@ -95,6 +95,8 @@ export function App() {
       if (isDemoReadOnly(s)) {
         setView(initialViewForSession(s))
         setProject(resolveDemoProjectSlug(s))
+      } else if (s.authenticated) {
+        setView('dashboard')
       }
     })
     const onExpired = () => {
@@ -149,10 +151,15 @@ export function App() {
       return
     }
     const controller = new AbortController()
+    setRuns([])
+    setIgnores([])
+    setHealth(null)
+    setHealthTrend([])
     setRunsLoading(true)
     setRunsError(null)
     setSelectedId(null)
     setDetail(null)
+    setDetailLoading(false)
     Promise.all([
       fetchRuns(project, 50, controller.signal),
       fetchIgnores(project, controller.signal).catch(() => [] as IgnoreEntry[]),
@@ -254,7 +261,10 @@ export function App() {
       <LoginGate
         configured={session.configured}
         networkError={session.networkError}
-        onLogin={() => setSession({ configured: true, authenticated: true })}
+        onLogin={() => {
+          setSession({ configured: true, authenticated: true })
+          setView('dashboard')
+        }}
       />
     )
   }
@@ -293,7 +303,7 @@ export function App() {
           />
         )}
         {!demoReadOnly && (
-          <button className="ghost" onClick={async () => { await logout(); setProjects([]); setProject(''); clearDashboardState(); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
+          <button className="ghost" onClick={async () => { await logout(); setProjects([]); setProject(''); clearDashboardState(); setView('about'); setSession(s => (s ? { ...s, authenticated: false } : s)) }}>Log out</button>
         )}
       </header>
 

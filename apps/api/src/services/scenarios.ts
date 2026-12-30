@@ -64,10 +64,36 @@ export function computeTimingDelta(
   return { deltaMs, deltaPercent }
 }
 
+/**
+ * Collapses duplicate intra-run rows sharing the same `(suite, classname, name)` (e.g. JUnit retries or Karate
+ * Scenario Outlines) deterministically: any fail/error wins over pass, and pass wins over skip.
+ */
+function collapseRunScenarioStatuses<T extends ScenarioStatusRow>(rows: T[]): Map<string, T> {
+  const byKey = new Map<string, T>()
+  for (const row of rows) {
+    const key = scenarioKey(row)
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, row)
+      continue
+    }
+    const rowFail = isFailureStatus(row.status)
+    const existingFail = isFailureStatus(existing.status)
+    if (rowFail && !existingFail) {
+      byKey.set(key, row)
+    } else if (rowFail && existingFail && !existing.failureMessage && row.failureMessage) {
+      byKey.set(key, row)
+    } else if (!existingFail && row.status === 'pass' && existing.status === 'skip') {
+      byKey.set(key, row)
+    }
+  }
+  return byKey
+}
+
 /** Shared status regression/fix diff across health, webhooks, regressions, and branch comparison. */
 export function diffScenarioStatuses<T extends ScenarioStatusRow>(previous: T[], current: T[]) {
-  const prevByKey = new Map<string, T>()
-  for (const s of previous) prevByKey.set(scenarioKey(s), s)
+  const prevByKey = collapseRunScenarioStatuses(previous)
+  const currByKey = collapseRunScenarioStatuses(current)
 
   const newFailures: Array<{
     suite: string
@@ -83,8 +109,8 @@ export function diffScenarioStatuses<T extends ScenarioStatusRow>(previous: T[],
     previousMessage: string | null
   }> = []
 
-  for (const c of current) {
-    const prev = prevByKey.get(scenarioKey(c))
+  for (const [key, c] of currByKey) {
+    const prev = prevByKey.get(key)
     const isCurrentFail = isFailureStatus(c.status)
     const prevStatus = prev?.status ?? 'missing'
     const wasPrevFail = !!prev && isFailureStatus(prev.status)
@@ -103,7 +129,7 @@ export function diffScenarioStatuses<T extends ScenarioStatusRow>(previous: T[],
         suite: c.suite,
         classname: c.classname,
         name: c.name,
-        previousMessage: prev!.failureMessage
+        previousMessage: prev.failureMessage
       })
     }
   }
@@ -113,8 +139,20 @@ export function diffScenarioStatuses<T extends ScenarioStatusRow>(previous: T[],
 
 /** Shared timing delta diff using identical rounding and thresholds for all comparison views. */
 export function diffScenarioTimings<T extends ScenarioTimingRow>(previous: T[], current: T[]) {
-  const prevByKey = new Map<string, T>()
-  for (const s of previous) prevByKey.set(scenarioKey(s), s)
+  const collapseTimings = (rows: T[]) => {
+    const byKey = new Map<string, T>()
+    for (const r of rows) {
+      if (r.durationMs === null || r.durationMs === undefined) continue
+      const key = scenarioKey(r)
+      const existing = byKey.get(key)
+      if (!existing || existing.durationMs === null || existing.durationMs === undefined || r.durationMs > existing.durationMs) {
+        byKey.set(key, r)
+      }
+    }
+    return byKey
+  }
+  const prevByKey = collapseTimings(previous)
+  const currByKey = collapseTimings(current)
 
   const slower: Array<{
     suite: string
@@ -127,9 +165,9 @@ export function diffScenarioTimings<T extends ScenarioTimingRow>(previous: T[], 
   }> = []
   const faster: typeof slower = []
 
-  for (const c of current) {
+  for (const [key, c] of currByKey) {
     if (c.durationMs === null || c.durationMs === undefined) continue
-    const prev = prevByKey.get(scenarioKey(c))
+    const prev = prevByKey.get(key)
     if (!prev || prev.durationMs === null || prev.durationMs === undefined) continue
 
     const delta = computeTimingDelta(prev.durationMs, c.durationMs)
@@ -212,7 +250,7 @@ export function buildSlowestQuery(
   `
 }
 
-/** SQL aggregation for flaky scenarios including flip_count via LAG() over non-skip runs. */
+/** SQL aggregation for flaky scenarios collapsing intra-run retries/outlines per run_id before LAG() flips. */
 export function buildFlakyAggregateQuery(
   projectId: string,
   minRuns: number,
@@ -228,18 +266,34 @@ export function buildFlakyAggregateQuery(
       ORDER BY r.created_at DESC, r.id DESC
       LIMIT ${maxRuns}
     ),
+    per_run AS (
+      SELECT
+        raw.run_id,
+        raw.suite,
+        COALESCE(raw.classname, '') AS classname_key,
+        MIN(raw.classname) AS classname,
+        raw.name,
+        MIN(raw.id::text) AS id,
+        CASE
+          WHEN bool_or(raw.status IN ('fail', 'error')) THEN 'fail'
+          WHEN bool_or(raw.status = 'pass') THEN 'pass'
+          ELSE 'skip'
+        END AS status
+      FROM scenario_runs raw
+      INNER JOIN recent_runs rr ON rr.id = raw.run_id
+      GROUP BY raw.run_id, raw.suite, COALESCE(raw.classname, ''), raw.name
+    ),
     stats AS (
       SELECT
         sr.suite,
-        COALESCE(sr.classname, '') AS classname_key,
+        sr.classname_key,
         MIN(sr.classname) AS classname,
         sr.name,
         count(*)::int AS appearances,
         count(*) FILTER (WHERE sr.status = 'pass')::int AS passes,
         count(*) FILTER (WHERE sr.status IN ('fail', 'error'))::int AS fails
-      FROM scenario_runs sr
-      INNER JOIN recent_runs rr ON rr.id = sr.run_id
-      GROUP BY sr.suite, COALESCE(sr.classname, ''), sr.name
+      FROM per_run sr
+      GROUP BY sr.suite, sr.classname_key, sr.name
     ),
     flaky_keys AS (
       SELECT *
@@ -256,11 +310,11 @@ export function buildFlakyAggregateQuery(
           PARTITION BY fk.suite, fk.classname_key, fk.name
           ORDER BY rr.created_at ASC, rr.id ASC, sr.id ASC
         ) AS prev_status
-      FROM scenario_runs sr
+      FROM per_run sr
       INNER JOIN recent_runs rr ON rr.id = sr.run_id
       INNER JOIN flaky_keys fk
         ON fk.suite = sr.suite
-       AND fk.classname_key = COALESCE(sr.classname, '')
+       AND fk.classname_key = sr.classname_key
        AND fk.name = sr.name
       WHERE sr.status <> 'skip'
     ),
@@ -338,15 +392,20 @@ export async function loadFlakyScenarioHistory(
       )
       SELECT
         sr.suite,
-        sr.classname,
+        MIN(sr.classname) AS classname,
         sr.name,
         rr.created_at,
-        sr.status,
+        CASE
+          WHEN bool_or(sr.status IN ('fail', 'error')) THEN 'fail'
+          WHEN bool_or(sr.status = 'pass') THEN 'pass'
+          ELSE 'skip'
+        END AS status,
         rr.id AS run_id,
-        sr.failure_message
+        MAX(sr.failure_message) FILTER (WHERE sr.status IN ('fail', 'error')) AS failure_message
       FROM scenario_runs sr
       INNER JOIN recent_runs rr ON rr.id = sr.run_id
       WHERE (sr.suite, COALESCE(sr.classname, ''), sr.name) IN (${sql.join(tuples, sql`, `)})
+      GROUP BY rr.id, rr.created_at, sr.suite, COALESCE(sr.classname, ''), sr.name
       ORDER BY rr.created_at ASC, rr.id ASC
     `)
 

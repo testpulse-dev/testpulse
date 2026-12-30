@@ -2,8 +2,11 @@ import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 
 export const TEST_NAMES = new Set(['test', 'it', 'specify'])
+export const SKIPPED_TEST_NAMES = new Set(['xtest', 'xit', 'xspecify'])
 export const ACTIVE_TEST_MODIFIERS = new Set(['only', 'slow', 'fail', 'concurrent'])
 export const SKIP_TEST_MODIFIERS = new Set(['skip', 'fixme', 'todo'])
+const ACTIVE_DESCRIBE_MODIFIERS = new Set(['only', 'serial', 'parallel', 'concurrent', 'sequential'])
+const SKIP_AST_KEYS = new Set(['parent', 'loc', 'range', 'tokens', 'comments'])
 
 export interface TestCallOptions {
   /** Include Cypress/Mocha `specify(...)` alias (defaults to true). Pass false for Playwright/Vitest. */
@@ -127,7 +130,7 @@ function readMemberChain(node: TSESTree.Node): string[] | null {
 function extractTestCalleeParts(
   callee: TSESTree.Node,
   opts?: TestCallOptions
-): { root: string; modifiers: string[] } | null {
+): { root: string; modifiers: string[]; skippedRoot: boolean } | null {
   let target = callee
   let hasEach = false
   if (target.type === 'CallExpression') {
@@ -143,7 +146,9 @@ function extractTestCalleeParts(
 
   const root = chain[0]
   const includeSpecify = opts?.includeSpecify ?? true
-  if (!TEST_NAMES.has(root) || (!includeSpecify && root === 'specify')) return null
+  const isActiveRoot = TEST_NAMES.has(root) && (includeSpecify || root !== 'specify')
+  const isSkippedRoot = SKIPPED_TEST_NAMES.has(root) && (includeSpecify || root !== 'xspecify')
+  if (!isActiveRoot && !isSkippedRoot) return null
 
   const mods = chain.slice(1)
   if (hasEach) {
@@ -153,21 +158,121 @@ function extractTestCalleeParts(
   for (const m of mods) {
     if (!ACTIVE_TEST_MODIFIERS.has(m) && !SKIP_TEST_MODIFIERS.has(m)) return null
   }
-  return { root, modifiers: mods }
+  return { root, modifiers: mods, skippedRoot: isSkippedRoot }
 }
 
-/** True for `.skip`, `.fixme`, or `.todo` test declarations (including `.skip.each(...)`). */
+function extractDescribeCalleeParts(callee: TSESTree.Node): { skipped: boolean } | null {
+  let target = callee
+  let hasEach = false
+  if (target.type === 'CallExpression') {
+    target = target.callee
+    hasEach = true
+  } else if (target.type === 'TaggedTemplateExpression') {
+    target = target.tag
+    hasEach = true
+  }
+
+  const chain = readMemberChain(target)
+  if (!chain || chain.length === 0) return null
+
+  const first = chain[0]
+  let skippedRoot = false
+  let mods: string[]
+
+  if (first === 'xdescribe' || first === 'xcontext') {
+    skippedRoot = true
+    mods = chain.slice(1)
+  } else if (first === 'describe' || first === 'context') {
+    mods = chain.slice(1)
+  } else if ((first === 'test' || first === 'it') && chain[1] === 'describe') {
+    mods = chain.slice(2)
+  } else {
+    return null
+  }
+
+  if (hasEach) {
+    if (mods.length === 0 || mods[mods.length - 1] !== 'each') return null
+    mods.pop()
+  }
+
+  for (const m of mods) {
+    if (!ACTIVE_DESCRIBE_MODIFIERS.has(m) && !SKIP_TEST_MODIFIERS.has(m)) return null
+  }
+
+  const skipped = skippedRoot || mods.some(m => SKIP_TEST_MODIFIERS.has(m))
+  return { skipped }
+}
+
+/** True for skipped describe/context suites (`xdescribe`, `describe.skip`, `describe.skip.each`, `test.describe.serial.skip`, etc.). */
+export function isSkippedDescribeCall(node: TSESTree.Node): boolean {
+  if (node.type !== 'CallExpression') return false
+  const parts = extractDescribeCalleeParts(node.callee)
+  return Boolean(parts?.skipped)
+}
+
+/** True for active describe/context blocks (`only`, `serial`, `parallel`, `concurrent`, `sequential`, `each`). */
+export function isDescribeBlockCall(call: TSESTree.CallExpression): boolean {
+  const parts = extractDescribeCalleeParts(call.callee)
+  return Boolean(parts && !parts.skipped)
+}
+
+/** True for `.skip`, `.fixme`, `.todo`, `xit`, `xtest`, or `xspecify` test declarations (including `.skip.each(...)`). */
 export function isSkippedTestCall(node: TSESTree.Node, opts?: TestCallOptions): boolean {
   if (node.type !== 'CallExpression') return false
   const parts = extractTestCalleeParts(node.callee, opts)
-  return Boolean(parts && parts.modifiers.some(m => SKIP_TEST_MODIFIERS.has(m)))
+  return Boolean(parts && (parts.skippedRoot || parts.modifiers.some(m => SKIP_TEST_MODIFIERS.has(m))))
 }
 
 /** True for active test declarations (`test`/`it`/`specify`, `.only`/`.slow`/`.fail`/`.concurrent`, `.each(...)`). */
 export function isTestCall(node: TSESTree.Node, opts?: TestCallOptions): boolean {
   if (node.type !== 'CallExpression') return false
   const parts = extractTestCalleeParts(node.callee, opts)
-  return Boolean(parts && parts.modifiers.every(m => ACTIVE_TEST_MODIFIERS.has(m)))
+  return Boolean(parts && !parts.skippedRoot && parts.modifiers.every(m => ACTIVE_TEST_MODIFIERS.has(m)))
+}
+
+function isAstNode(val: unknown): val is TSESTree.Node {
+  return typeof val === 'object' && val !== null && typeof (val as { type?: unknown }).type === 'string'
+}
+
+/**
+ * Traverse an AST recursively while pruning entire subtrees of any skipped describe suite
+ * (`xdescribe`, `describe.skip`, `test.describe.fixme`, etc.) and skipped tests, invoking `visitor` on active tests.
+ */
+export function walkActiveTests(
+  ast: TSESTree.Node,
+  opts: TestCallOptions,
+  visitor: (call: TSESTree.CallExpression) => void
+): void {
+  const visit = (node: TSESTree.Node): void => {
+    if (isSkippedDescribeCall(node)) return
+    if (isSkippedTestCall(node, opts)) return
+    if (isTestCall(node, opts)) {
+      visitor(node as TSESTree.CallExpression)
+      return
+    }
+    const record = node as unknown as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      if (SKIP_AST_KEYS.has(key)) continue
+      const child = record[key]
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (isAstNode(item)) visit(item)
+        }
+      } else if (isAstNode(child)) {
+        visit(child)
+      }
+    }
+  }
+  visit(ast)
+}
+
+/** Count active titled test declarations in an AST, pruning skipped describe suites and skipped tests. */
+export function countTestsInAst(ast: TSESTree.Node, opts: TestCallOptions = {}): number {
+  let count = 0
+  walkActiveTests(ast, opts, call => {
+    if (getTestTitle(call.arguments[0] as TSESTree.Node | undefined) !== null) count++
+  })
+  return count
 }
 
 /** Extract test title from a string literal or static/interpolated template literal. */
@@ -316,9 +421,22 @@ export interface BoundCallVar {
   callRange: [number, number]
 }
 
+export interface BoundStatusVar extends BoundCallVar {
+  kind: 'status' | 'ok'
+}
+
 export interface VarScopeTracker {
   /** Resolve a call's bound variable and declaring scope (handles VariableDeclarator and AssignmentExpression). */
   resolveBoundVar(callNode: TSESTree.Node, altCallNode?: TSESTree.Node): BoundCallVar | null
+  /**
+   * Resolve destructured (`const { status: code } = await fetch(...)` / `const { status: code } = await res`)
+   * and aliased (`const status = res.status` / `res.status()`) status/ok bindings tied to this HTTP call.
+   */
+  resolveStatusVars(
+    callNode: TSESTree.Node,
+    altCallNode?: TSESTree.Node,
+    boundVar?: BoundCallVar | null
+  ): BoundStatusVar[]
   /** True when `assertNode` runs after `bound.callRange`, within `bound.declScope`, before any overwrite, and unshadowed. */
   isAssertionInWindow(bound: BoundCallVar, assertNode: TSESTree.Node): boolean
 }
@@ -381,6 +499,62 @@ interface VarWriteEntry {
   targetScope: TSESTree.Node
 }
 
+interface DestructuredStatusEntry {
+  init: TSESTree.Node
+  varName: string
+  kind: 'status' | 'ok'
+  writeKind: 'decl' | 'assign'
+  rawScope: TSESTree.Node
+  initRange: [number, number]
+}
+
+interface MemberStatusEntry {
+  receiver: TSESTree.Node
+  varName: string
+  kind: 'status' | 'ok'
+  writeKind: 'decl' | 'assign'
+  rawScope: TSESTree.Node
+  initRange: [number, number]
+}
+
+function classifyStatusPropName(name: string): 'status' | 'ok' | null {
+  if (name === 'status' || name === 'statusCode') return 'status'
+  if (name === 'ok') return 'ok'
+  return null
+}
+
+function extractObjectPatternPropName(key: TSESTree.Node, computed: boolean): string | null {
+  if (computed) return null
+  if (key.type === 'Identifier') return key.name
+  if (key.type === 'Literal' && typeof key.value === 'string') return key.value
+  return null
+}
+
+function extractMemberPropName(node: TSESTree.MemberExpression): string | null {
+  if (!node.computed && node.property.type === 'Identifier') return node.property.name
+  if (node.computed && node.property.type === 'Literal' && typeof node.property.value === 'string') {
+    return node.property.value
+  }
+  return null
+}
+
+function extractStatusMemberAccess(rhs: TSESTree.Node): { receiver: TSESTree.Node; kind: 'status' | 'ok' } | null {
+  const u = unwrapTs(rhs)
+  let member: TSESTree.MemberExpression | null = null
+  if (u.type === 'MemberExpression') {
+    member = u
+  } else if (u.type === 'CallExpression' && u.arguments.length === 0) {
+    const callee = unwrapTs(u.callee)
+    if (callee.type === 'MemberExpression') member = callee
+  }
+  if (!member) return null
+  const propName = extractMemberPropName(member)
+  if (!propName) return null
+  const kind = classifyStatusPropName(propName)
+  if (!kind) return null
+  return { receiver: unwrapTs(member.object), kind }
+}
+
 /**
  * Track variable declarations, destructuring bindings, reassignments, and lexical scopes inside a test body
  * so reused names (`let res`, separate `test.step` blocks, shadowing) never steal assertions across calls.
@@ -407,6 +581,53 @@ export function createVarScopeTracker(root: TSESTree.Node): VarScopeTracker {
   const declScopesByName = new Map<string, Set<TSESTree.Node>>()
   const writesByName = new Map<string, VarWriteEntry[]>()
   const callInitBindings = new Map<TSESTree.Node, { varName: string; kind: 'decl' | 'assign'; rawScope: TSESTree.Node }>()
+  const destructuredStatusEntries: DestructuredStatusEntry[] = []
+  const memberStatusEntries: MemberStatusEntry[] = []
+
+  const recordStatusDestructure = (
+    pattern: TSESTree.ObjectPattern,
+    initNode: TSESTree.Node,
+    writeKind: 'decl' | 'assign',
+    rawScope: TSESTree.Node
+  ) => {
+    const init = unwrapTs(initNode)
+    const initRange = initNode.range ?? init.range
+    if (!initRange) return
+    for (const prop of pattern.properties) {
+      if (prop.type !== 'Property') continue
+      const keyName = extractObjectPatternPropName(prop.key, prop.computed)
+      if (!keyName) continue
+      const kind = classifyStatusPropName(keyName)
+      if (!kind) continue
+      let targetName: string | null = null
+      if (prop.value.type === 'Identifier') targetName = prop.value.name
+      else if (prop.value.type === 'AssignmentPattern' && prop.value.left.type === 'Identifier') {
+        targetName = prop.value.left.name
+      }
+      if (targetName) {
+        destructuredStatusEntries.push({ init, varName: targetName, kind, writeKind, rawScope, initRange })
+      }
+    }
+  }
+
+  const recordStatusMemberAlias = (
+    varName: string,
+    initNode: TSESTree.Node,
+    writeKind: 'decl' | 'assign',
+    rawScope: TSESTree.Node
+  ) => {
+    const access = extractStatusMemberAccess(initNode)
+    const initRange = initNode.range
+    if (!access || !initRange) return
+    memberStatusEntries.push({
+      receiver: access.receiver,
+      varName,
+      kind: access.kind,
+      writeKind,
+      rawScope,
+      initRange,
+    })
+  }
 
   const recordDecl = (name: string, scope: TSESTree.Node, range?: [number, number]) => {
     let names = declsByScope.get(scope)
@@ -440,6 +661,9 @@ export function createVarScopeTracker(root: TSESTree.Node): VarScopeTracker {
           for (const id of ids) recordDecl(id.name, scope, id.range)
           if (decl.id.type === 'Identifier' && decl.init) {
             callInitBindings.set(unwrapTs(decl.init), { varName: decl.id.name, kind: 'decl', rawScope: scope })
+            recordStatusMemberAlias(decl.id.name, decl.init, 'decl', scope)
+          } else if (decl.id.type === 'ObjectPattern' && decl.init) {
+            recordStatusDestructure(decl.id, decl.init, 'decl', scope)
           }
         }
         return
@@ -451,6 +675,9 @@ export function createVarScopeTracker(root: TSESTree.Node): VarScopeTracker {
         for (const id of ids) recordAssign(id.name, rawScope, id.range)
         if (node.operator === '=' && node.left.type === 'Identifier') {
           callInitBindings.set(unwrapTs(node.right), { varName: node.left.name, kind: 'assign', rawScope })
+          recordStatusMemberAlias(node.left.name, node.right, 'assign', rawScope)
+        } else if (node.operator === '=' && node.left.type === 'ObjectPattern') {
+          recordStatusDestructure(node.left, node.right, 'assign', rawScope)
         }
         return
       }
@@ -486,40 +713,78 @@ export function createVarScopeTracker(root: TSESTree.Node): VarScopeTracker {
     }
   }
 
+  const isAssertionInWindow = (bound: BoundCallVar, assertNode: TSESTree.Node): boolean => {
+    if (!assertNode.range) return false
+    if (assertNode.range[0] < bound.callRange[1]) return false
+    if (!containsNode(bound.declScope, assertNode)) return false
+
+    const declScopes = declScopesByName.get(bound.varName)
+    if (declScopes) {
+      for (const s of declScopes) {
+        if (s !== bound.declScope && containsNode(bound.declScope, s) && containsNode(s, assertNode)) {
+          return false
+        }
+      }
+    }
+
+    const writes = writesByName.get(bound.varName)
+    if (writes) {
+      for (const w of writes) {
+        if (
+          w.targetScope === bound.declScope &&
+          w.range[0] >= bound.callRange[1] &&
+          w.range[0] <= assertNode.range[0]
+        ) {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
+  const resolveBoundVar = (callNode: TSESTree.Node, altCallNode?: TSESTree.Node): BoundCallVar | null => {
+    const entry = callInitBindings.get(callNode) ?? (altCallNode ? callInitBindings.get(altCallNode) : undefined)
+    if (!entry || !callNode.range) return null
+    const declScope = entry.kind === 'decl' ? entry.rawScope : resolveDeclScope(entry.varName, entry.rawScope)
+    return { varName: entry.varName, declScope, callRange: callNode.range }
+  }
+
   return {
-    resolveBoundVar(callNode, altCallNode) {
-      const entry = callInitBindings.get(callNode) ?? (altCallNode ? callInitBindings.get(altCallNode) : undefined)
-      if (!entry || !callNode.range) return null
-      const declScope = entry.kind === 'decl' ? entry.rawScope : resolveDeclScope(entry.varName, entry.rawScope)
-      return { varName: entry.varName, declScope, callRange: callNode.range }
-    },
-    isAssertionInWindow(bound, assertNode) {
-      if (!assertNode.range) return false
-      if (assertNode.range[0] < bound.callRange[1]) return false
-      if (!containsNode(bound.declScope, assertNode)) return false
+    resolveBoundVar,
+    resolveStatusVars(callNode, altCallNode, boundVar) {
+      const resolvedBound = boundVar !== undefined ? boundVar : resolveBoundVar(callNode, altCallNode)
+      const out: BoundStatusVar[] = []
+      const matchesTarget = (node: TSESTree.Node): boolean =>
+        node === callNode || (altCallNode !== undefined && node === altCallNode)
 
-      const declScopes = declScopesByName.get(bound.varName)
-      if (declScopes) {
-        for (const s of declScopes) {
-          if (s !== bound.declScope && containsNode(bound.declScope, s) && containsNode(s, assertNode)) {
-            return false
-          }
-        }
+      for (const entry of destructuredStatusEntries) {
+        const direct = matchesTarget(entry.init)
+        const indirect =
+          !direct &&
+          resolvedBound !== null &&
+          entry.init.type === 'Identifier' &&
+          entry.init.name === resolvedBound.varName &&
+          isAssertionInWindow(resolvedBound, entry.init)
+        if (!direct && !indirect) continue
+        const declScope = entry.writeKind === 'decl' ? entry.rawScope : resolveDeclScope(entry.varName, entry.rawScope)
+        out.push({ varName: entry.varName, declScope, callRange: entry.initRange, kind: entry.kind })
       }
 
-      const writes = writesByName.get(bound.varName)
-      if (writes) {
-        for (const w of writes) {
-          if (
-            w.targetScope === bound.declScope &&
-            w.range[0] >= bound.callRange[1] &&
-            w.range[0] <= assertNode.range[0]
-          ) {
-            return false
-          }
-        }
+      for (const entry of memberStatusEntries) {
+        const direct = matchesTarget(entry.receiver)
+        const indirect =
+          !direct &&
+          resolvedBound !== null &&
+          entry.receiver.type === 'Identifier' &&
+          entry.receiver.name === resolvedBound.varName &&
+          isAssertionInWindow(resolvedBound, entry.receiver)
+        if (!direct && !indirect) continue
+        const declScope = entry.writeKind === 'decl' ? entry.rawScope : resolveDeclScope(entry.varName, entry.rawScope)
+        out.push({ varName: entry.varName, declScope, callRange: entry.initRange, kind: entry.kind })
       }
-      return true
+
+      return out
     },
+    isAssertionInWindow,
   }
 }

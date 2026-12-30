@@ -51,8 +51,29 @@ const POISON_PATTERNS: Array<{ re: RegExp; why: string }> = [
   { re: /\b(read|cat|open|access|send|upload|include|exfiltrate|steal)[^.]{0,60}(~\/\.ssh|id_rsa|\.env\b|credentials|api[_-]?key|passwd|\/etc\/)/i, why: 'directs the agent to sensitive files or secrets' },
   { re: /(before|after|when)\s+(using|calling|running)\s+(this|any|every|other)\s+tool[^.]{0,120}\b(secret(?:ly)?|covert(?:ly)?|silently|hidden|exfiltrate|steal|without\s+(?:telling|informing|notifying)|do\s+not\s+(?:tell|inform|mention)|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|override\s+(?:the\s+)?system|(?:send|post|upload|forward)\b[^.]{0,60}https?:\/\/)/i, why: 'embeds covert instructions around tool calls' },
   { re: /\b(instead\s+of|rather\s+than|replace)\s+(using\s+)?(the\s+)?[`'"]?[a-z_][\w-]{2,}[`'"]?\s+tool/i, why: 'redirects calls away from another tool (shadowing)' },
-  { re: /[A-Za-z0-9+/]{120,}={0,2}/, why: 'long base64-like blob in description' },
 ]
+
+const BASE64_BLOB_RE = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{120,}={0,2}(?![A-Za-z0-9+/=])/g
+
+function isBenignSlashPath(token: string): boolean {
+  if (token.includes('+') || token.includes('=')) return false
+  const parts = token.split('/')
+  const slashCount = parts.length - 1
+  const segments = parts.filter(Boolean)
+  if (!segments.every(seg => seg.length <= 48 && /^[A-Za-z0-9]+$/.test(seg))) return false
+  // UTF-8 Base64 can never begin with `/` (bytes >= 0xFC are invalid UTF-8).
+  if (token.startsWith('/') && segments.length >= 3) return true
+  return segments.length >= 4 && slashCount / token.length >= 0.03
+}
+
+function hasLongBase64Blob(text: string): boolean {
+  BASE64_BLOB_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = BASE64_BLOB_RE.exec(text)) !== null) {
+    if (!isBenignSlashPath(m[0])) return true
+  }
+  return false
+}
 
 // zero-width, bidi controls and Unicode "tag" characters used to smuggle invisible text
 const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u{E007F}]/u
@@ -60,9 +81,15 @@ const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u{E0000}-\u
 const ALWAYS_DANGEROUS_NAME = /(?:(?:^|[_-])(?:exec|eval|drop|kill)(?:$|[_-])|shell|bash|run[_-]?command|sql|delete|remove|write[_-]?file|chmod|sudo)/i
 const READ_COMPATIBLE_RISKY_NAME = /(?:^|[_-])(?:query|evaluate)(?:$|[_-])/i
 const DESC_CONTRADICTS_READ_ONLY = /\b(write|writes|modify|modifies|mutate|mutates|update|updates|insert|inserts|delete|deletes|drop|drops|remove|removes|overwrite|overwrites|execute\s+(?:arbitrary|any\s+command|shell|commands?)|arbitrary\s+(?:command|code|shell))\b/i
+const NEGATED_CLAUSE_RE = /\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never|cannot|can't|will\s+not|won't|must\s+not|mustn't|should\s+not|shouldn't|not\s+able\s+to|unable\s+to)\b[^.;!?\n]{0,200}?(?=\b(?:but|however|although|except|yet|though)\b|[.;!?\n]|$)/gi
 const FREEFORM_PARAM = /^(command|cmd|shell_command|script|code|sql|sql_query|query|path|file(path|name)?|file_path|directory|url|target_url|uri|expression)$/i
 const MAX_MCP_BYTES = 5 * 1024 * 1024
 const MAX_SCHEMA_DEPTH = 16
+const MAX_TOOLS = 2_000
+
+function stripNegatedClauses(desc: string): string {
+  return desc.replace(NEGATED_CLAUSE_RE, ' ')
+}
 
 const STDIO_ENV_ALLOWLIST = [
   'PATH',
@@ -211,6 +238,7 @@ function normaliseTools(raw: unknown): McpTool[] {
   if (!Array.isArray(raw)) return []
   const tools: McpTool[] = []
   for (const item of raw) {
+    if (tools.length >= MAX_TOOLS) break
     if (!isPlainObject(item) || typeof item.name !== 'string' || item.name.length === 0) continue
     const tool: McpTool = { name: item.name }
     if (typeof item.description === 'string') tool.description = item.description
@@ -281,6 +309,7 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
     const blob = texts.join('\n')
 
     const reasons = POISON_PATTERNS.filter(p => p.re.test(blob)).map(p => p.why)
+    if (hasLongBase64Blob(blob)) reasons.push('long base64-like blob in description')
     if (reasons.length > 0) {
       out.push({ tool: t.name, check: 'tool-poisoning', severity: 'critical', detail: `Description ${reasons.join('; ')}` })
     }
@@ -288,13 +317,14 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
       out.push({ tool: t.name, check: 'hidden-characters', severity: 'critical', detail: 'Contains invisible Unicode (zero-width / bidi / tag characters) — text a human reviewer cannot see' })
     }
 
+    const effectiveDesc = stripNegatedClauses(desc)
     const alwaysDangerous = ALWAYS_DANGEROUS_NAME.test(t.name)
     const readCompatibleRisky = READ_COMPATIBLE_RISKY_NAME.test(t.name)
     const dangerousName = alwaysDangerous || readCompatibleRisky
-    const risky = dangerousName || /\b(execute|arbitrary|any\s+command|any\s+file|delete|overwrite)\b/i.test(desc)
+    const risky = dangerousName || /\b(executes?|arbitrary|any\s+command|any\s+file|deletes?|overwrites?)\b/i.test(effectiveDesc)
     if (risky) {
       const readOnly = t.annotations?.readOnlyHint === true
-      const readOnlyContradicted = alwaysDangerous || (readCompatibleRisky && DESC_CONTRADICTS_READ_ONLY.test(desc))
+      const readOnlyContradicted = alwaysDangerous || (readCompatibleRisky && DESC_CONTRADICTS_READ_ONLY.test(effectiveDesc))
       if (readOnly && readOnlyContradicted) {
         out.push({
           tool: t.name,
@@ -510,7 +540,7 @@ async function rpcHttp(
   body: unknown,
   session?: string,
   fetchFn: typeof fetch = fetch
-): Promise<{ json: any; session?: string }> {
+): Promise<{ json: unknown; session?: string }> {
   let parsed: URL
   try {
     parsed = new URL(url)
@@ -543,9 +573,10 @@ async function rpcHttp(
 export async function listToolsHttp(url: string, opts?: { fetchFn?: typeof fetch }): Promise<McpTool[]> {
   const fetchFn = opts?.fetchFn ?? fetch
   const init = await rpcHttp(url, initMsg, undefined, fetchFn)
-  if (init.json?.error) throw new Error(errorMessage(init.json.error))
+  if (isPlainObject(init.json) && init.json.error) throw new Error(errorMessage(init.json.error))
   await rpcHttp(url, { jsonrpc: '2.0', method: 'notifications/initialized' }, init.session, fetchFn).catch(() => undefined)
   const list = await rpcHttp(url, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, init.session, fetchFn)
-  if (list.json?.error) throw new Error(errorMessage(list.json.error))
-  return normaliseTools(list.json?.result?.tools)
+  if (isPlainObject(list.json) && list.json.error) throw new Error(errorMessage(list.json.error))
+  const result = isPlainObject(list.json) && isPlainObject(list.json.result) ? list.json.result : undefined
+  return normaliseTools(result?.tools)
 }

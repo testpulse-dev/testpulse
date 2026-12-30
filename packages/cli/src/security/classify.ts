@@ -4,6 +4,7 @@ export type TestKind = 'happy' | 'unauth' | 'forbidden' | 'cross-user' | 'invali
 
 const STATUS_RE = /^status\s+(\d{3})\b/
 const RESPONSE_STATUS_EQ_RE = /\bresponseStatus\s*==\s*(\d{3})\b/g
+const MATCH_STATUS_SET_RE = /\bmatch\s+\[\s*(\d{3}(?:\s*,\s*\d{3})*)\s*\]\s+contains\s+responseStatus\b/
 const AUTH_HEADER_NAMES = '(?:authorization|cookie|x[-_]?api[-_]?key|x[-_]?auth[-_\\w]*|x[-_]?access[-_]?token|x[-_]?session[-_\\w]*|x[-_]?user[-_\\w]*|x[-_]?csrf[-_\\w]*)'
 const AUTH_RE = new RegExp(
   `\\bauthorization\\b|\\bbearer\\s|\\bapi[-_]?key\\b|\\bcookie\\b|\\baccess[-_]?token\\b|\\bauth\\w*\\s*=|\\bauth\\s*\\(|(?<![/'"])\\blogin(?:as|with|user)?\\s*\\(|\\btokens?\\b|\\buser[_-]?b\\b|\\bviewer\\b|\\bsession\\b|\\bheader\\s+${AUTH_HEADER_NAMES}\\b|\\bheaders\\s*:\\s*\\{[^}]*['"]?${AUTH_HEADER_NAMES}['"]?\\s*:`,
@@ -165,10 +166,15 @@ export function normalizeHomogeneousStatusSet(statuses: number[]): number | null
   return null
 }
 
-/** Extract an expected HTTP status from a single Karate step (`status 401`, `assert responseStatus == 403 || ...`). */
+/** Extract an expected HTTP status from a single Karate step (`status 401`, `assert responseStatus == 403 || ...`, `match [403, 404] contains responseStatus`). */
 export function extractKarateStatus(stepText: string): number | null {
   const direct = STATUS_RE.exec(stepText)
   if (direct) return Number(direct[1])
+  const matchSet = MATCH_STATUS_SET_RE.exec(stepText)
+  if (matchSet) {
+    const setCodes = matchSet[1].split(',').map(s => Number(s.trim()))
+    return normalizeHomogeneousStatusSet(setCodes)
+  }
   const codes: number[] = []
   RESPONSE_STATUS_EQ_RE.lastIndex = 0
   let m: RegExpExecArray | null
@@ -176,6 +182,45 @@ export function extractKarateStatus(stepText: string): number | null {
     codes.push(Number(m[1]))
   }
   return codes.length > 0 ? normalizeHomogeneousStatusSet(codes) : null
+}
+
+/**
+ * Strip quoted URL/path literals (`'/api/tokens/42'`, `` `/api/sessions/${id}` ``, Karate `path '/tokens'`)
+ * before running `AUTH_RE` so resource path nouns never flip `hasAuth` on unauthenticated requests.
+ * Preserves query strings (`?...`) so query-carried auth tokens still register.
+ */
+function stripUrlPathLiteralsForAuth(text: string): string {
+  const withoutKaratePaths = text.replace(
+    /^([ \t]*(?:(?:\*|Given|When|And|But)[ \t]+)?(?:path|url)[ \t]+)([^\r\n?]*)/gim,
+    '$1'
+  )
+  let out = ''
+  let i = 0
+  while (i < withoutKaratePaths.length) {
+    const ch = withoutKaratePaths[i]
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = ch === '`'
+        ? advanceTemplateLiteral(withoutKaratePaths, i)
+        : (advanceLiteral(withoutKaratePaths, i, { tripleQuotes: false, regexLiterals: false, templateLiterals: false }) ?? i + 1)
+      const hasClose = end > i + 1 && withoutKaratePaths[end - 1] === ch
+      const inner = withoutKaratePaths.slice(i + 1, hasClose ? end - 1 : end)
+      const looksLikeUrlPath =
+        inner.startsWith('/') ||
+        /^https?:\/\//i.test(inner) ||
+        (ch === '`' && /^\$\{[^}\r\n]{1,100}\}\//.test(inner))
+      if (looksLikeUrlPath) {
+        const qIdx = inner.indexOf('?')
+        out += qIdx >= 0 ? `${ch}${inner.slice(qIdx)}${ch}` : `${ch}${ch}`
+      } else {
+        out += withoutKaratePaths.slice(i, end)
+      }
+      i = end
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
 }
 
 /**
@@ -297,7 +342,8 @@ export function classifyOutcome(
     ? cleanBg.split('\n').filter(line => KARATE_ACTIVE_BG_RE.test(line)).join('\n')
     : ''
   const combinedContext = activeBg ? `${activeBg}\n${cleanContext}` : cleanContext
-  const hasAuth = AUTH_RE.test(combinedContext.replace(NEGATED_AUTH_RE, ''))
+  const authContext = stripUrlPathLiteralsForAuth(combinedContext).replace(NEGATED_AUTH_RE, '')
+  const hasAuth = AUTH_RE.test(authContext)
   const crossHint = CROSS_USER_RE.test(scenarioName) || CROSS_USER_RE.test(combinedContext)
   const noAuthHint = NO_AUTH_RE.test(scenarioName)
 

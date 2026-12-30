@@ -1,3 +1,4 @@
+import type { Stats } from 'fs'
 import { lstat, readFile, readdir } from 'fs/promises'
 import path from 'path'
 import { redactSecrets } from './utils/redact.js'
@@ -148,7 +149,7 @@ async function* walkCodebase(dir: string): AsyncGenerator<{ filePath: string; si
     if (SKIP_DIRS.has(entry)) continue
     if (entry.startsWith('.')) continue
     const full = path.join(dir, entry)
-    let s
+    let s: Stats
     try { s = await lstat(full) } catch { continue }
     if (s.isSymbolicLink()) continue
     if (s.isDirectory()) {

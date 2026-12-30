@@ -124,9 +124,10 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
           Upload an OpenAPI / Swagger spec to start measuring coverage:
         </p>
         <pre className="command">
-          testpulse ingest-openapi ./openapi.yaml \
-{'\n    '}--push http://localhost:3001 \
-{'\n    '}--project {project}
+          npx testpulse ingest-openapi ./openapi.yaml \
+{'\n    '}--push https://your-testpulse-api \
+{'\n    '}--project {project} \
+{'\n    '}--token "$TESTPULSE_TOKEN"
         </pre>
         <p className="muted small">
           The spec's operations (tagged by the first path segment or the <code>tags</code> field) become the target surface.

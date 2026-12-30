@@ -1,7 +1,6 @@
 import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage, Issue } from '../types.js'
-import { classifyOutcome, normalizeHomogeneousStatusSet } from '../security/classify.js'
 import { noAssertion } from '../rules/no-assertion.js'
 import { tautologicalAssertion } from '../rules/tautological-assertion.js'
 import { swallowedError } from '../rules/swallowed-error.js'
@@ -13,719 +12,40 @@ import { statusOnlySuccess } from '../rules/status-only-success.js'
 import { happyPathOnly } from '../rules/happy-path-only.js'
 import { broadStatusAssertion } from '../rules/broad-status-assertion.js'
 import { extractReceiverTypes, extractTestCases, getTestCallback, type PlaywrightTestCase } from './playwright-model.js'
-import { isBodyStatusNode, isPayloadSubject, isValidHttpStatus } from './playwright-api.js'
+import {
+  OBJECT_MATCHERS,
+  STATUS_MATCHERS,
+  getStatusFromObjectExpr,
+  isBodyStatusNode,
+  isOkTrueAssertion,
+  isPayloadSubject,
+  isValidHttpStatus,
+} from './http-status-match.js'
 import { isJsxFile } from './jsx.js'
 import type { TsProjectIndex } from './ts-project.js'
 import {
-  type BoundCallVar,
-  buildParentMap,
-  containsNode,
-  createVarScopeTracker,
-  getPropertyNode,
-  getStringProp,
+  countTestsInAst,
   getTestTitle,
-  isTestCall,
-  numericArrayLiteral,
-  referencesIdentifier,
   sliceRange,
   unwrapExpectChain,
   unwrapTs,
-  urlFromArg,
+  walkActiveTests,
 } from './ts-ast-utils.js'
+import {
+  type SupertestExpectInfo,
+  collectHttpBindings,
+  extractEndpointsFromTestBody,
+  extractVitestEndpoints,
+  hasHttpApiCall,
+} from './vitest-http.js'
 
-const HTTP_VERBS = new Set(['get', 'post', 'put', 'delete', 'patch', 'head'])
-const STATUS_MATCHERS = new Set(['toBe', 'toEqual', 'toStrictEqual'])
-const SET_CONTAIN_MATCHERS = new Set(['toContain', 'toContainEqual'])
-const OBJECT_MATCHERS = new Set(['toMatchObject', 'toEqual', 'toStrictEqual'])
-const SUPERTEST_CHAIN_META = new Set(['set', 'auth', 'send', 'query', 'attach', 'field', 'type', 'accept'])
-
-function getStatusFromObjectExpr(obj: TSESTree.ObjectExpression): number | null {
-  const direct = getPropertyNode(obj, 'status') ?? getPropertyNode(obj, 'statusCode')
-  if (direct) {
-    const u = unwrapTs(direct)
-    if (u.type === 'Literal' && isValidHttpStatus(u.value)) {
-      return u.value
-    }
-  }
-  const responseProp = getPropertyNode(obj, 'response')
-  if (responseProp) {
-    const u = unwrapTs(responseProp)
-    if (u.type === 'ObjectExpression') return getStatusFromObjectExpr(u)
-  }
-  return null
-}
-
-interface HttpBindings {
-  supertestNames: Set<string>
-  supertestAgents: Set<string>
-  axiosNames: Set<string>
-  axiosInstances: Set<string>
-  kyNames: Set<string>
-  kyInstances: Set<string>
-  instanceBasePaths: Map<string, string>
-}
-
-function collectHttpBindings(ast: TSESTree.Program): HttpBindings {
-  const bindings: HttpBindings = {
-    supertestNames: new Set(),
-    supertestAgents: new Set(),
-    axiosNames: new Set(['axios']),
-    axiosInstances: new Set(),
-    kyNames: new Set(['ky']),
-    kyInstances: new Set(),
-    instanceBasePaths: new Map()
-  }
-
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (node.type === 'ImportDeclaration' && typeof node.source.value === 'string') {
-        const pkg = node.source.value
-        for (const spec of node.specifiers) {
-          const local = spec.local.name
-          if (pkg === 'supertest') bindings.supertestNames.add(local)
-          if (pkg === 'axios') bindings.axiosNames.add(local)
-          if (pkg === 'ky') bindings.kyNames.add(local)
-        }
-      }
-
-      if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
-        const varName = node.id.name
-        const init = unwrapTs(node.init)
-        if (init.type !== 'CallExpression') return
-
-        // const request = require('supertest') | require('axios') | require('ky')
-        if (init.callee.type === 'Identifier' && init.callee.name === 'require') {
-          const arg0 = init.arguments[0]
-          if (arg0?.type === 'Literal' && typeof arg0.value === 'string') {
-            if (arg0.value === 'supertest') bindings.supertestNames.add(varName)
-            if (arg0.value === 'axios') bindings.axiosNames.add(varName)
-            if (arg0.value === 'ky') bindings.kyNames.add(varName)
-          }
-          return
-        }
-
-        // const agent = request.agent(app) / supertest.agent(app)
-        if (
-          init.callee.type === 'MemberExpression' &&
-          init.callee.object.type === 'Identifier' &&
-          init.callee.property.type === 'Identifier' &&
-          init.callee.property.name === 'agent' &&
-          (bindings.supertestNames.has(init.callee.object.name) ||
-            init.callee.object.name === 'request' ||
-            init.callee.object.name === 'supertest')
-        ) {
-          bindings.supertestAgents.add(varName)
-          return
-        }
-
-        // const api = axios.create({ baseURL: '...' })
-        if (
-          init.callee.type === 'MemberExpression' &&
-          init.callee.object.type === 'Identifier' &&
-          init.callee.property.type === 'Identifier' &&
-          init.callee.property.name === 'create'
-        ) {
-          const root = init.callee.object.name
-          const arg0 = init.arguments[0]
-          if (bindings.axiosNames.has(root)) {
-            bindings.axiosInstances.add(varName)
-            if (arg0?.type === 'ObjectExpression') {
-              const base = getStringProp(arg0, 'baseURL') ?? getStringProp(arg0, 'baseUrl')
-              if (base && base.startsWith('/')) bindings.instanceBasePaths.set(varName, base.replace(/\/+$/, ''))
-            }
-          } else if (bindings.kyNames.has(root)) {
-            bindings.kyInstances.add(varName)
-            if (arg0?.type === 'ObjectExpression') {
-              const prefix = getStringProp(arg0, 'prefixUrl')
-              if (prefix && prefix.startsWith('/')) bindings.instanceBasePaths.set(varName, prefix.replace(/\/+$/, ''))
-            }
-          }
-        }
-      }
-    }
-  })
-
-  return bindings
-}
-
-function isSupertestFactoryCall(node: TSESTree.Node, bindings: HttpBindings): boolean {
-  const u = unwrapTs(node)
-  if (u.type !== 'CallExpression' || u.arguments.length === 0) return false
-  if (u.callee.type === 'Identifier') {
-    return (
-      bindings.supertestNames.has(u.callee.name) ||
-      u.callee.name === 'request' ||
-      u.callee.name === 'supertest'
-    )
-  }
-  return false
-}
-
-function isFetchCallee(callee: TSESTree.Node): boolean {
-  if (callee.type === 'Identifier' && callee.name === 'fetch') return true
-  if (
-    callee.type === 'MemberExpression' &&
-    callee.object.type === 'Identifier' &&
-    (callee.object.name === 'globalThis' || callee.object.name === 'window' || callee.object.name === 'self') &&
-    callee.property.type === 'Identifier' &&
-    callee.property.name === 'fetch'
-  ) {
-    return true
-  }
-  return false
-}
-
-/** Strip comments and strings for malformed-syntax fallback in `hasHttpApiCall`. */
-function stripCommentsAndStrings(source: string): string {
-  return source
-    .replace(/\/\/[^\n]*/g, ' ')
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/'(?:\\.|[^'\\])*'/g, "''")
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/`(?:\\.|[^`\\])*`/g, '``')
-}
-
-/**
- * Detect whether a TS/JS test file makes real HTTP API calls (supertest, fetch, axios, ky).
- * Uses AST CallExpression inspection so comments, string literals, and test titles never trigger false positives.
- */
-export function hasHttpApiCall(source: string): boolean {
-  let ast: TSESTree.Program | null = null
-  for (const jsx of [false, true]) {
-    try {
-      ast = parse(source, { loc: false, range: false, jsx })
-      break
-    } catch { /* retry with jsx or fall back */ }
-  }
-
-  if (!ast) {
-    const stripped = stripCommentsAndStrings(source)
-    return /\bfetch\s*\(|\baxios\s*(?:\.\s*(?:get|post|put|patch|delete|head|request|create))?\s*\(|\bky\s*(?:\.\s*(?:get|post|put|patch|delete|head|create))?\s*\(|\b(?:request|supertest)\s*\([^)]+\)\s*\.\s*(?:get|post|put|patch|delete|head)\s*\(/.test(stripped)
-  }
-
-  const bindings = collectHttpBindings(ast)
-  let found = false
-
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (found || node.type !== 'CallExpression') return
-      const callee = node.callee
-
-      // fetch(url, init?)
-      if (isFetchCallee(callee) && node.arguments.length >= 1) {
-        found = true
-        return
-      }
-
-      // axios(...) / api(...) / ky(...)
-      if (callee.type === 'Identifier') {
-        const name = callee.name
-        if (bindings.axiosInstances.has(name) || bindings.kyInstances.has(name)) {
-          if (node.arguments.length >= 1) { found = true; return }
-        }
-        if (bindings.axiosNames.has(name) && node.arguments.length >= 1) {
-          const arg0 = node.arguments[0]
-          if (arg0.type === 'ObjectExpression' || arg0.type === 'Literal' || arg0.type === 'TemplateLiteral') {
-            found = true
-            return
-          }
-        }
-        if (bindings.kyNames.has(name) && node.arguments.length >= 1) {
-          const arg0 = node.arguments[0]
-          if (arg0.type === 'Literal' || arg0.type === 'TemplateLiteral' || arg0.type === 'BinaryExpression') {
-            found = true
-            return
-          }
-        }
-      }
-
-      // Member calls: request(app).get(...), agent.get(...), axios.get(...), axios.create(...), ky.get(...), ky.create(...)
-      if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier') {
-        const prop = callee.property.name
-        const obj = callee.object
-
-        if (HTTP_VERBS.has(prop)) {
-          if (isSupertestFactoryCall(obj, bindings)) { found = true; return }
-          if (obj.type === 'Identifier' && bindings.supertestAgents.has(obj.name)) { found = true; return }
-          if (
-            obj.type === 'Identifier' &&
-            (bindings.axiosNames.has(obj.name) ||
-              bindings.axiosInstances.has(obj.name) ||
-              bindings.kyNames.has(obj.name) ||
-              bindings.kyInstances.has(obj.name))
-          ) {
-            found = true
-            return
-          }
-        }
-
-        if (
-          (prop === 'request' || prop === 'create') &&
-          obj.type === 'Identifier' &&
-          (bindings.axiosNames.has(obj.name) ||
-            bindings.axiosInstances.has(obj.name) ||
-            bindings.kyNames.has(obj.name) ||
-            bindings.kyInstances.has(obj.name))
-        ) {
-          found = true
-        }
-      }
-    }
-  })
-
-  return found
-}
-
-interface SupertestExpectInfo {
-  status: number | null
-  hasBodyExpect: boolean
-  isSuccessStatus: boolean
-  isErrorStatus: boolean
-  line: number
-}
-
-interface CatchScope {
-  varName: string
-  handlerBody: TSESTree.BlockStatement
-}
-
-interface PendingCall {
-  kind: 'supertest' | 'fetch' | 'axios' | 'ky'
-  node: TSESTree.CallExpression
-  topNode: TSESTree.CallExpression
-  verb: string
-  url: string
-  boundVar: BoundCallVar | null
-  catchScope: CatchScope | null
-  optionsText: string
-  chainedStatus: number | null
-  line: number
-}
-
-function analyzeSupertestExpectCall(call: TSESTree.CallExpression): SupertestExpectInfo {
-  const line = call.loc?.start.line ?? 0
-  const arg0 = call.arguments[0] as TSESTree.Node | undefined
-  const arg1 = call.arguments[1] as TSESTree.Node | undefined
-
-  if (arg0?.type === 'Literal' && typeof arg0.value === 'number' && arg0.value >= 100 && arg0.value <= 599) {
-    const code = arg0.value
-    const hasCallbackArg = arg1?.type === 'Identifier' && /^(done|cb|next)$/i.test(arg1.name)
-    const hasBodyExpect = Boolean(arg1 && !hasCallbackArg)
-    return {
-      status: code,
-      hasBodyExpect,
-      isSuccessStatus: code >= 200 && code < 300,
-      isErrorStatus: code >= 400 && code < 600,
-      line
-    }
-  }
-
-  return {
-    status: null,
-    hasBodyExpect: call.arguments.length > 0,
-    isSuccessStatus: false,
-    isErrorStatus: false,
-    line
-  }
-}
-
-function joinBasePath(basePath: string | undefined, url: string): string {
-  if (!basePath) return url
-  if (/^https?:\/\//i.test(url) || url.startsWith(basePath)) return url
-  const cleanUrl = url.startsWith('/') ? url : `/${url}`
-  return `${basePath}${cleanUrl}`
-}
-
-function extractEndpointsFromTestBody(
-  body: TSESTree.BlockStatement | TSESTree.Expression,
-  testName: string,
-  source: string,
-  filePath: string,
-  bindings: HttpBindings
-): { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[] } {
-  const parents = buildParentMap(body as TSESTree.Node)
-  const testSource = sliceRange(source, body)
-  const calls: PendingCall[] = []
-  const supertestExpects: SupertestExpectInfo[] = []
-  const asserts: Array<{ node: TSESTree.CallExpression; subject: TSESTree.Node; matcher: string; args: TSESTree.Node[]; negated: boolean }> = []
-
-  simpleTraverse(body as TSESTree.Node, {
-    enter(inner) {
-      if (inner.type !== 'CallExpression') return
-
-      // 1) Collect expect(<subject>).matcher(args)
-      if (inner.callee.type === 'MemberExpression' && inner.callee.property.type === 'Identifier') {
-        const matcher = inner.callee.property.name
-        const chain = unwrapExpectChain(inner.callee.object as TSESTree.Node)
-        if (chain) {
-          asserts.push({ node: inner, subject: chain.subject, matcher, args: inner.arguments as TSESTree.Node[], negated: chain.negated })
-        }
-      }
-
-      // 2) Supertest: request(app).<verb>(url)... or agent.<verb>(url)...
-      if (inner.callee.type === 'MemberExpression' && inner.callee.property.type === 'Identifier') {
-        const prop = inner.callee.property.name
-        const obj = inner.callee.object
-        const isSupertestVerb =
-          HTTP_VERBS.has(prop) &&
-          (isSupertestFactoryCall(obj, bindings) || (obj.type === 'Identifier' && bindings.supertestAgents.has(obj.name)))
-
-        if (isSupertestVerb) {
-          const url = urlFromArg(inner.arguments[0] as TSESTree.Node | undefined)
-          if (url !== null) {
-            let cur: TSESTree.CallExpression = inner
-            let chainedStatus: number | null = null
-            const metaChunks: string[] = []
-            for (;;) {
-              const p = parents.get(cur)
-              if (!p || p.type !== 'MemberExpression' || p.object !== cur) break
-              const gp = parents.get(p)
-              if (!gp || gp.type !== 'CallExpression' || gp.callee !== p) break
-              cur = gp
-              if (p.property.type === 'Identifier') {
-                const chainMethod = p.property.name
-                if (chainMethod === 'expect') {
-                  const info = analyzeSupertestExpectCall(cur)
-                  supertestExpects.push(info)
-                  if (info.status !== null && chainedStatus === null) chainedStatus = info.status
-                } else if (SUPERTEST_CHAIN_META.has(chainMethod)) {
-                  metaChunks.push(sliceRange(source, cur))
-                }
-              }
-            }
-
-            calls.push({
-              kind: 'supertest',
-              node: inner,
-              topNode: cur,
-              verb: prop.toUpperCase(),
-              url,
-              boundVar: null,
-              catchScope: null,
-              optionsText: metaChunks.join('\n'),
-              chainedStatus,
-              line: inner.loc?.start.line ?? 0
-            })
-            return
-          }
-        }
-      }
-
-      // 3) fetch(url, init?)
-      if (isFetchCallee(inner.callee)) {
-        const url = urlFromArg(inner.arguments[0] as TSESTree.Node | undefined)
-        if (url !== null) {
-          let verb = 'GET'
-          const initArg = inner.arguments[1] as TSESTree.Node | undefined
-          if (initArg?.type === 'ObjectExpression') {
-            const m = getStringProp(initArg, 'method')
-            if (m) verb = m.toUpperCase()
-          }
-          calls.push({
-            kind: 'fetch',
-            node: inner,
-            topNode: inner,
-            verb,
-            url,
-            boundVar: null,
-            catchScope: null,
-            optionsText: sliceRange(source, initArg),
-            chainedStatus: null,
-            line: inner.loc?.start.line ?? 0
-          })
-          return
-        }
-      }
-
-      // 4) axios.<verb>(url, ...) / axios.request(cfg) / axios(cfg) / ky.<verb>(url, opts) / ky(url, opts)
-      if (inner.callee.type === 'MemberExpression' && inner.callee.property.type === 'Identifier') {
-        const prop = inner.callee.property.name
-        const obj = inner.callee.object
-        if (obj.type === 'Identifier') {
-          const isAxios = bindings.axiosNames.has(obj.name) || bindings.axiosInstances.has(obj.name)
-          const isKy = bindings.kyNames.has(obj.name) || bindings.kyInstances.has(obj.name)
-          if (isAxios || isKy) {
-            const basePath = bindings.instanceBasePaths.get(obj.name)
-            if (HTTP_VERBS.has(prop)) {
-              const rawUrl = urlFromArg(inner.arguments[0] as TSESTree.Node | undefined)
-              if (rawUrl !== null) {
-                const restArgs = inner.arguments.slice(1).map(a => sliceRange(source, a)).join('\n')
-                calls.push({
-                  kind: isAxios ? 'axios' : 'ky',
-                  node: inner,
-                  topNode: inner,
-                  verb: prop.toUpperCase(),
-                  url: joinBasePath(basePath, rawUrl),
-                  boundVar: null,
-                  catchScope: null,
-                  optionsText: restArgs,
-                  chainedStatus: null,
-                  line: inner.loc?.start.line ?? 0
-                })
-                return
-              }
-            } else if (prop === 'request' && isAxios) {
-              const cfg = inner.arguments[0] as TSESTree.Node | undefined
-              if (cfg?.type === 'ObjectExpression') {
-                const rawUrl = urlFromArg(getPropertyNode(cfg, 'url') ?? undefined)
-                if (rawUrl !== null) {
-                  const m = getStringProp(cfg, 'method')
-                  calls.push({
-                    kind: 'axios',
-                    node: inner,
-                    topNode: inner,
-                    verb: (m ?? 'GET').toUpperCase(),
-                    url: joinBasePath(basePath, rawUrl),
-                    boundVar: null,
-                    catchScope: null,
-                    optionsText: sliceRange(source, cfg),
-                    chainedStatus: null,
-                    line: inner.loc?.start.line ?? 0
-                  })
-                  return
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // Direct call: axios({ method, url, ... }) / api({ method, url, ... }) / ky(url, opts?)
-      if (inner.callee.type === 'Identifier') {
-        const name = inner.callee.name
-        const isAxios = bindings.axiosNames.has(name) || bindings.axiosInstances.has(name)
-        const isKy = bindings.kyNames.has(name) || bindings.kyInstances.has(name)
-        const basePath = bindings.instanceBasePaths.get(name)
-
-        if (isAxios) {
-          const arg0 = inner.arguments[0] as TSESTree.Node | undefined
-          if (arg0?.type === 'ObjectExpression') {
-            const rawUrl = urlFromArg(getPropertyNode(arg0, 'url') ?? undefined)
-            if (rawUrl !== null) {
-              const m = getStringProp(arg0, 'method')
-              calls.push({
-                kind: 'axios',
-                node: inner,
-                topNode: inner,
-                verb: (m ?? 'GET').toUpperCase(),
-                url: joinBasePath(basePath, rawUrl),
-                boundVar: null,
-                catchScope: null,
-                optionsText: sliceRange(source, arg0),
-                chainedStatus: null,
-                line: inner.loc?.start.line ?? 0
-              })
-              return
-            }
-          } else {
-            const rawUrl = urlFromArg(arg0)
-            if (rawUrl !== null) {
-              const arg1 = inner.arguments[1] as TSESTree.Node | undefined
-              const m = arg1?.type === 'ObjectExpression' ? getStringProp(arg1, 'method') : null
-              calls.push({
-                kind: 'axios',
-                node: inner,
-                topNode: inner,
-                verb: (m ?? 'GET').toUpperCase(),
-                url: joinBasePath(basePath, rawUrl),
-                boundVar: null,
-                catchScope: null,
-                optionsText: sliceRange(source, arg1),
-                chainedStatus: null,
-                line: inner.loc?.start.line ?? 0
-              })
-              return
-            }
-          }
-        }
-
-        if (isKy) {
-          const rawUrl = urlFromArg(inner.arguments[0] as TSESTree.Node | undefined)
-          if (rawUrl !== null) {
-            const arg1 = inner.arguments[1] as TSESTree.Node | undefined
-            const m = arg1?.type === 'ObjectExpression' ? getStringProp(arg1, 'method') : null
-            calls.push({
-              kind: 'ky',
-              node: inner,
-              topNode: inner,
-              verb: (m ?? 'GET').toUpperCase(),
-              url: joinBasePath(basePath, rawUrl),
-              boundVar: null,
-              catchScope: null,
-              optionsText: sliceRange(source, arg1),
-              chainedStatus: null,
-              line: inner.loc?.start.line ?? 0
-            })
-          }
-        }
-      }
-    }
-  })
-
-  // Link variable bindings (`const res = await ...`, `let res; res = await ...`) with lexical scope windows
-  // and isolated `try/catch (err)` scopes
-  const tracker = createVarScopeTracker(body as TSESTree.Node)
-  for (const c of calls) {
-    c.boundVar = tracker.resolveBoundVar(c.topNode, c.node)
-  }
-  const tryStmts: TSESTree.TryStatement[] = []
-  simpleTraverse(body as TSESTree.Node, {
-    enter(inner) {
-      if (inner.type === 'TryStatement' && inner.handler?.param?.type === 'Identifier' && inner.handler.body) {
-        tryStmts.push(inner)
-      }
-    }
-  })
-
-  // Associate each HTTP call with its innermost enclosing TryStatement so catch(err) never bleeds across calls or blocks.
-  const callsByTry = new Map<TSESTree.TryStatement, PendingCall[]>()
-  for (const c of calls) {
-    let innermost: TSESTree.TryStatement | null = null
-    for (const t of tryStmts) {
-      if (!containsNode(t.block, c.node)) continue
-      if (!innermost || containsNode(innermost.block, t.block)) innermost = t
-    }
-    if (innermost) {
-      const group = callsByTry.get(innermost) ?? []
-      group.push(c)
-      callsByTry.set(innermost, group)
-    }
-  }
-  for (const [t, group] of callsByTry) {
-    if (group.length === 1 && t.handler?.param?.type === 'Identifier') {
-      group[0].catchScope = { varName: t.handler.param.name, handlerBody: t.handler.body }
-    }
-  }
-
-  const endpoints: EndpointCoverage[] = []
-  for (const call of calls) {
-    let status: number | null = call.chainedStatus
-
-    if (status === null) {
-      const isTied = (node: TSESTree.Node | undefined, assertNode: TSESTree.CallExpression): boolean => {
-        if (!node) return false
-        if (containsNode(node, call.topNode) || containsNode(node, call.node)) return true
-        if (
-          call.boundVar !== null &&
-          tracker.isAssertionInWindow(call.boundVar, assertNode) &&
-          referencesIdentifier(node, call.boundVar.varName)
-        ) {
-          return true
-        }
-        if (
-          call.catchScope !== null &&
-          containsNode(call.catchScope.handlerBody, node) &&
-          referencesIdentifier(node, call.catchScope.varName)
-        ) {
-          return true
-        }
-        return false
-      }
-
-      for (const a of asserts) {
-        if (a.negated) continue
-        const subjectText = sliceRange(source, a.subject)
-        const arg0 = a.args[0] ? unwrapTs(a.args[0]) : undefined
-
-        if (SET_CONTAIN_MATCHERS.has(a.matcher)) {
-          const argText = sliceRange(source, arg0)
-          if (isTied(arg0, a.node) && !isBodyStatusNode(arg0) && /status/i.test(argText)) {
-            const nums = numericArrayLiteral(a.subject)
-            const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
-            if (rep !== null) { status = rep; break }
-          }
-        }
-
-        if (!isTied(a.subject, a.node)) continue
-
-        if (
-          STATUS_MATCHERS.has(a.matcher) &&
-          !isBodyStatusNode(a.subject) &&
-          /status/i.test(subjectText) &&
-          arg0?.type === 'Literal' &&
-          isValidHttpStatus(arg0.value)
-        ) {
-          status = arg0.value
-          break
-        }
-        if (a.matcher === 'toBeOneOf' && !isBodyStatusNode(a.subject) && /status/i.test(subjectText)) {
-          const nums = numericArrayLiteral(arg0)
-          const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
-          if (rep !== null) { status = rep; break }
-        }
-        if (OBJECT_MATCHERS.has(a.matcher) && !isPayloadSubject(a.subject) && arg0?.type === 'ObjectExpression') {
-          const nestedStatus = getStatusFromObjectExpr(arg0)
-          if (nestedStatus !== null) {
-            status = nestedStatus
-            break
-          }
-        }
-        if (
-          /\bok\b/.test(subjectText) &&
-          (a.matcher === 'toBeTruthy' || (a.matcher === 'toBe' && arg0?.type === 'Literal' && arg0.value === true))
-        ) {
-          status = status ?? 200
-        }
-      }
-    }
-
-    const kinds = classifyOutcome({
-      status,
-      scenarioName: testName,
-      contextText: `${call.optionsText}\n${testSource}`
-    })
-
-    endpoints.push({
-      verb: call.verb,
-      path: call.url,
-      file: filePath,
-      line: call.line,
-      scenarioName: testName,
-      via: 'direct',
-      kinds,
-      status
-    })
-  }
-
-  return { endpoints, supertestExpects }
-}
-
-/** Extract HTTP calls made via supertest, fetch, axios, or ky in Vitest/Jest tests. */
-export function extractVitestEndpoints(source: string, filePath: string, preParsedAst?: TSESTree.Program): EndpointCoverage[] {
-  let ast: TSESTree.Program
-  if (preParsedAst) {
-    ast = preParsedAst
-  } else {
-    try {
-      ast = parse(source, { loc: true, range: true, jsx: isJsxFile(filePath) })
-    } catch {
-      return []
-    }
-  }
-
-  const bindings = collectHttpBindings(ast)
-  const out: EndpointCoverage[] = []
-
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node, { includeSpecify: false })) return
-      const callNode = node as TSESTree.CallExpression
-      const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
-      const callback = getTestCallback(callNode)
-      if (testName === null || !callback) return
-
-      const { endpoints } = extractEndpointsFromTestBody(callback.body, testName, source, filePath, bindings)
-      out.push(...endpoints)
-    }
-  })
-
-  return out
-}
+export { extractVitestEndpoints, hasHttpApiCall }
 
 function augmentTestCaseForVitest(
   tc: PlaywrightTestCase,
   callbackBody: TSESTree.BlockStatement | TSESTree.Expression,
   supertestExpects: SupertestExpectInfo[],
+  endpoints: EndpointCoverage[],
   source: string
 ): void {
   // 1) Augment with Supertest .expect(...) assertions
@@ -744,8 +64,18 @@ function augmentTestCaseForVitest(
     }
   }
 
-  // 2) Augment with fetch `expect(res.ok).toBe(true)` / `toBeTruthy()`, optional-chaining status checks (`err.response?.status`),
-  //    and `.rejects.toMatchObject({ response: { status: 4xx } })`
+  // 2) Augment from extracted endpoint status bindings (covers destructured `{ status: code }` / aliased status vars)
+  for (const ep of endpoints) {
+    if (typeof ep.status !== 'number') continue
+    if (ep.status >= 200 && ep.status < 300) tc.hasSuccessStatusAssertion = true
+    if (ep.status >= 400 && ep.status < 600) {
+      tc.hasErrorStatusAssertion = true
+      tc.hasErrorPattern = true
+    }
+  }
+
+  // 3) Augment with fetch `expect(res.ok).toBe(true)` / `toEqual(true)` / `toBeTruthy()` (excluding payload `res.data.ok`),
+  //    optional-chaining status checks (`err.response?.status`), and `.rejects.toMatchObject({ response: { status: 4xx } })`
   simpleTraverse(callbackBody as TSESTree.Node, {
     enter(inner) {
       if (
@@ -762,7 +92,7 @@ function augmentTestCaseForVitest(
       const arg0 = inner.arguments[0] ? unwrapTs(inner.arguments[0] as TSESTree.Node) : undefined
       const line = inner.loc?.start.line ?? 0
 
-      if (/\bok\b/.test(subjectText) && (matcher === 'toBeTruthy' || (matcher === 'toBe' && arg0?.type === 'Literal' && arg0.value === true))) {
+      if (isOkTrueAssertion(chain.subject, matcher, arg0, source, { requireMethodCall: false })) {
         tc.hasSuccessStatusAssertion = true
       }
 
@@ -803,38 +133,39 @@ export function parseVitestApi(
   const fileReceiverTypes = tsIndex ? extractReceiverTypes(ast) : undefined
 
   const bindings = collectHttpBindings(ast)
-  const testDataByNode = new Map<TSESTree.CallExpression, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }>()
-  const testDataByRange = new Map<string, { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }>()
+  const testDataByNode = new Map<
+    TSESTree.CallExpression,
+    { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }
+  >()
+  const testDataByRange = new Map<
+    string,
+    { endpoints: EndpointCoverage[]; supertestExpects: SupertestExpectInfo[]; body: TSESTree.BlockStatement | TSESTree.Expression }
+  >()
   const endpoints: EndpointCoverage[] = []
+  const issues: Issue[] = []
 
-  // Precompute per-test HTTP endpoints and Supertest .expect() chains keyed by AST node & range
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node, { includeSpecify: false })) return
-      const callNode = node as TSESTree.CallExpression
-      const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
-      const callback = getTestCallback(callNode)
-      if (testName === null || !callback) return
-
+  // Precompute per-test HTTP endpoints, Supertest .expect() chains, and active-test no-assertion checks
+  walkActiveTests(ast, { includeSpecify: false }, callNode => {
+    const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
+    const callback = getTestCallback(callNode)
+    if (testName !== null && callback) {
       const extracted = extractEndpointsFromTestBody(callback.body, testName, source, filePath, bindings)
       const entry = { ...extracted, body: callback.body }
       testDataByNode.set(callNode, entry)
       if (callNode.range) testDataByRange.set(`${callNode.range[0]}:${callNode.range[1]}`, entry)
       if (mode === 'api') endpoints.push(...extracted.endpoints)
     }
-  })
 
-  const issues: Issue[] = []
+    const noAssertHits = noAssertion(callNode, tsIndex, fileReceiverTypes)
+    if (noAssertHits.length > 0) {
+      const hasSupertestExpect = (testDataByNode.get(callNode)?.supertestExpects.length ?? 0) > 0
+      if (!hasSupertestExpect) issues.push(...noAssertHits)
+    }
+  })
 
   // Per-node rules (excluding Playwright-DOM-specific rules)
   simpleTraverse(ast as TSESTree.Node, {
     enter(node, parent) {
-      const noAssertHits = noAssertion(node, tsIndex, fileReceiverTypes)
-      if (noAssertHits.length > 0) {
-        const hasSupertestExpect =
-          node.type === 'CallExpression' && (testDataByNode.get(node)?.supertestExpects.length ?? 0) > 0
-        if (!hasSupertestExpect) issues.push(...noAssertHits)
-      }
       issues.push(...tautologicalAssertion(node))
       issues.push(...broadStatusAssertion(node))
       issues.push(...swallowedError(node, parent as TSESTree.Node | undefined, source))
@@ -849,7 +180,7 @@ export function parseVitestApi(
   for (const tc of testCases) {
     const testMeta = tc.rangeKey ? testDataByRange.get(tc.rangeKey) : undefined
     if (testMeta) {
-      augmentTestCaseForVitest(tc, testMeta.body, testMeta.supertestExpects, source)
+      augmentTestCaseForVitest(tc, testMeta.body, testMeta.supertestExpects, testMeta.endpoints, source)
     }
     issues.push(...weakAssertionOnly(tc))
     issues.push(...nameBodyMismatch(tc))
@@ -864,14 +195,7 @@ export function parseVitestApi(
     issues.push(...happyPathOnly(testCases, filePath, endpoints))
   }
 
-  // Count active tests (consistent with countPlaywrightTests)
-  let testCount = 0
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node, { includeSpecify: false })) return
-      if (getTestTitle((node as TSESTree.CallExpression).arguments[0] as TSESTree.Node | undefined) !== null) testCount++
-    }
-  })
+  const testCount = countTestsInAst(ast, { includeSpecify: false })
 
   return { issues, endpoints, testCount }
 }

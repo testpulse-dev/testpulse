@@ -19,7 +19,39 @@ export interface AiAppReport {
 }
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024
-const TEST_FILE = /\.(spec|test|cy)\.[tj]sx?$|\.feature$|(Test|Tests|Steps)\.java$|test_.*\.py$|.*_test\.py$/
+const TEST_FILE = /\.(?:spec|test|cy|e2e)\.[cm]?[tj]sx?$|\.feature$|(?:Test|Tests|Steps|IT)\.java$|(?:^|[\\/])test_[^\\/]*\.py$|_test\.py$/
+
+const FEATURE_ASSERT_RE = /^[ \t]*(?:Then[ \t]+\S|(?:Given|When|And|But|\*)[ \t]+(?:status[ \t]+\d{3}|match\b|assert\b))/im
+const PY_ASSERT_RE = /\b(?:assert\b|pytest\.raises\s*\(|self\.assert[A-Z]\w*\s*\()/
+const JAVA_ASSERT_RE = /\b(?:assert[A-Z]\w*\s*\(|assert\s+|(?:Assertions|Assert|MatcherAssert|SoftAssertions)\.\w+\s*\(|verify\s*\()|\.(?:statusCode|body|assertThat|isEqualTo|contains|doesNotContain)\s*\(/
+const JS_ASSERT_RE = /\b(?:expect|assert)\s*(?:\(|\.[A-Za-z_$])|\.(?:should|toBe|toEqual|toContain|toMatch|toThrow|toHaveText|toBeVisible|toBeTruthy|toBeFalsy|toBeDefined|toBeGreaterThan|toBeLessThan)\s*\(|\b(?:assert|verify)[A-Z]\w*\s*\(/
+
+function stripCodeLiterals(text: string, opts: CodeLiteralOpts): string {
+  let out = ''
+  let i = 0
+  while (i < text.length) {
+    const litEnd = advanceCodeLiteral(text, i, opts)
+    if (litEnd !== null) {
+      out += ' '
+      i = litEnd
+      continue
+    }
+    out += text[i]
+    i++
+  }
+  return out
+}
+
+function hasAssertionSignal(clean: string, filePath: string): boolean {
+  if (/\.feature$/i.test(filePath)) return FEATURE_ASSERT_RE.test(clean)
+  if (/\.py$/i.test(filePath)) {
+    return PY_ASSERT_RE.test(stripCodeLiterals(clean, { tripleQuotes: true, regexLiterals: false, templateLiterals: false }))
+  }
+  if (/\.java$/i.test(filePath)) {
+    return JAVA_ASSERT_RE.test(stripCodeLiterals(clean, JAVA_LITERAL_OPTS))
+  }
+  return JS_ASSERT_RE.test(stripCodeLiterals(clean, JS_LITERAL_OPTS))
+}
 
 interface Probe {
   check: string
@@ -348,7 +380,7 @@ function stripSkippedTests(text: string, filePath: string): string {
         out.push(line)
         continue
       }
-      if (/^Scenario(?: Outline)?:/i.test(trimmed)) {
+      if (/^Scenario(?: Outline| Template)?:/i.test(trimmed)) {
         skippingExamples = false
         if (pendingIgnore) {
           skippingScenario = true
@@ -406,6 +438,7 @@ export function analyseAiAppCoverage(files: Array<{ file: string; text: string }
       clean,
       hasLlm: LLM_SIGNAL.test(clean),
       hasTools: TOOL_SIGNAL.test(clean),
+      hasAssertion: hasAssertionSignal(clean, f.file),
     }
   })
   const llmApp = cleaned.some(f => f.hasLlm)
@@ -415,7 +448,7 @@ export function analyseAiAppCoverage(files: Array<{ file: string; text: string }
   if (llmApp) {
     for (const p of PROBES) {
       if (p.needs === 'tools' && !agentic) continue
-      const eligible = cleaned.filter(f => (p.needs === 'tools' ? f.hasLlm || f.hasTools : f.hasLlm))
+      const eligible = cleaned.filter(f => f.hasAssertion && (p.needs === 'tools' ? f.hasLlm || f.hasTools : f.hasLlm))
       if (eligible.some(f => p.pattern.test(f.clean))) covered.push(p.check)
       else gaps.push({ check: p.check, owasp: p.owasp, severity: p.severity, detail: p.detail })
     }

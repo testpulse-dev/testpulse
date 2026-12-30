@@ -3,7 +3,11 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { codeBlock, escapeWorkflowCommand, main, parseInputs, renderSecurityCoverageMarkdown, withoutSecrets } from './run.mjs'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const cliPkgVersion = JSON.parse(readFileSync(path.join(repoRoot, 'packages', 'cli', 'package.json'), 'utf-8')).version
 
 const report = (score, criticals) => ({ score, files: [{ file: 'a.spec.ts', issues: [...Array(criticals).fill({ rule: 'no-assertion', severity: 'critical' }), { rule: 'x', severity: 'warning' }] }] })
 
@@ -62,7 +66,7 @@ test('inputs are validated: option injection, bad numbers, bad refs, bad version
   for (const bad of ['1.0.0; rm -rf /', '$(x)', 'a b']) assert.throws(() => parseInputs({ TP_VERSION: bad }), /testpulse-version/, bad)
   assert.throws(() => parseInputs({ TP_API_URL: 'https://x.example' }), /together/)
   assert.throws(() => parseInputs({ TP_API_URL: 'http://x.example', TP_PROJECT: 'p' }), /https/)
-  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, '~0.6.1'])
+  assert.deepEqual([parseInputs({}).path, parseInputs({}).failOnCritical, parseInputs({}).version], ['.', true, cliPkgVersion])
   assert.equal(parseInputs({ TP_VERSION: 'latest' }).version, 'latest')
   assert.equal(parseInputs({ TP_FAIL_ON_SECURITY_GAP: 'critical', TP_MIN_SECURITY_COVERAGE: '75' }).minSecurityCoverage, 75)
 })
@@ -126,7 +130,7 @@ test('openapi input runs security-coverage, embeds Markdown table in summary & P
   const event = path.join(dir, 'event.json')
   writeFileSync(event, JSON.stringify({ pull_request: { number: 12 } }))
   const posted = []
-  const fetch = async (url, opts = {}) => {
+  const fetch = async (_url, opts = {}) => {
     if (!opts.method) return { ok: true, status: 200, json: async () => [] }
     posted.push(JSON.parse(opts.body).body)
     return { ok: true, status: 201, json: async () => ({}) }
@@ -749,4 +753,153 @@ test('Red-Team #13: secReport.parseErrors surfaces in Markdown and fails closed 
   assert.equal(warnState.exitCode, 0)
   assert.ok(fWarn.lines.some(l => l.startsWith('::warning::') && /failed to parse/i.test(l)), fWarn.lines.join('\n'))
   assert.match(fWarn.files.get('/sum') ?? '', /⚠️.*1.*failed to parse/i)
+})
+
+test('v0.6.2 supply-chain hardening: npm install pins registry/userconfig, upsertComment blocks redirects, and rules is a reserved subcommand', async () => {
+  assert.throws(() => parseInputs({ TP_PATH: 'rules' }), /collides with a CLI subcommand/)
+  assert.equal(parseInputs({ TP_PATH: './rules' }).path, './rules')
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tp-v062-act-'))
+  try {
+    const event = path.join(dir, 'event.json')
+    writeFileSync(event, JSON.stringify({ pull_request: { number: 71 } }))
+    const fetchOpts = []
+    const f = fakes({ score: 95, criticals: 0 })
+    await main({
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_TOKEN: 'tok',
+      GITHUB_REPOSITORY: 'org/repo'
+    }, {
+      ...f.deps,
+      fetch: async (_url, opts = {}) => {
+        fetchOpts.push({ method: opts.method ?? 'GET', redirect: opts.redirect })
+        if (!opts.method) return { ok: true, status: 200, json: async () => [] }
+        return { ok: true, status: 201, json: async () => ({}) }
+      }
+    })
+
+    const npmCall = f.calls.find(c => c.cmd === 'npm')
+    assert.ok(npmCall, 'expected npm install invocation')
+    assert.ok(npmCall.args.includes('--registry=https://registry.npmjs.org'), npmCall.args.join(' '))
+    assert.ok(npmCall.args.includes(`--userconfig=${os.devNull}`), npmCall.args.join(' '))
+    assert.deepEqual(fetchOpts, [
+      { method: 'GET', redirect: 'error' },
+      { method: 'POST', redirect: 'error' }
+    ])
+
+    // PATCH path also sets redirect: 'error'
+    const patchOpts = []
+    const fPatch = fakes({ score: 95, criticals: 0 })
+    await main({
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_TOKEN: 'tok',
+      GITHUB_REPOSITORY: 'org/repo'
+    }, {
+      ...fPatch.deps,
+      fetch: async (_url, opts = {}) => {
+        patchOpts.push({ method: opts.method ?? 'GET', redirect: opts.redirect })
+        if (!opts.method) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: 123, user: { type: 'Bot' }, body: '<!-- testpulse-report -->\nold' }]
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      }
+    })
+    assert.deepEqual(patchOpts, [
+      { method: 'GET', redirect: 'error' },
+      { method: 'PATCH', redirect: 'error' }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.6.2 integration smoke: real CLI via TP_LOCAL_CLI analyses tests + OpenAPI and merges SARIF', async () => {
+  const localCli = path.join(repoRoot, 'packages', 'cli', 'dist', 'index.js')
+  assert.ok(existsSync(localCli), `compiled CLI missing at ${localCli}`)
+
+  const workDir = mkdtempSync(path.join(os.tmpdir(), 'tp-act-smoke-'))
+  let preservedSarifDir = null
+  try {
+    const testsDir = path.join(workDir, 'tests')
+    mkdirSync(testsDir, { recursive: true })
+    writeFileSync(
+      path.join(testsDir, 'orders.spec.ts'),
+      [
+        "import { test, expect } from '@playwright/test'",
+        "test('creates order with auth', async ({ request }) => {",
+        "  const res = await request.post('/orders', { headers: { authorization: 'Bearer ' + process.env.TOKEN }, data: { amount: 10 } })",
+        '  expect(res.status()).toBe(201)',
+        '})'
+      ].join('\n')
+    )
+    const openapiPath = path.join(workDir, 'openapi.yaml')
+    writeFileSync(
+      openapiPath,
+      [
+        'openapi: 3.0.3',
+        'info:',
+        '  title: Orders API',
+        '  version: 1.0.0',
+        'components:',
+        '  securitySchemes:',
+        '    bearerAuth:',
+        '      type: http',
+        '      scheme: bearer',
+        'paths:',
+        '  /orders:',
+        '    post:',
+        '      security:',
+        '        - bearerAuth: []',
+        '      responses:',
+        "        '201':",
+        '          description: Created',
+        "        '401':",
+        '          description: Unauthorized'
+      ].join('\n')
+    )
+
+    const lines = []
+    const files = new Map()
+    const state = await main(
+      {
+        PATH: process.env.PATH ?? '',
+        TP_LOCAL_CLI: localCli,
+        TP_PATH: testsDir,
+        TP_OPENAPI: openapiPath,
+        TP_UPLOAD_SARIF: 'true',
+        TP_FAIL_ON_CRITICAL: 'true',
+        TP_FAIL_ON_SECURITY_GAP: 'critical',
+        GITHUB_OUTPUT: '/out',
+        GITHUB_STEP_SUMMARY: '/sum'
+      },
+      {
+        out: l => lines.push(l),
+        write: (f, t) => files.set(f, (files.get(f) ?? '') + t)
+      }
+    )
+
+    preservedSarifDir = state.outputs['sarif-file'] ? path.dirname(state.outputs['sarif-file']) : null
+    assert.equal(state.exitCode, 1, 'missing 401 test on secured POST /orders should trip critical security gap gate')
+    assert.equal(state.outputs.critical, '0')
+    assert.ok(Number(state.outputs.score) >= 0 && Number(state.outputs.score) <= 100)
+    assert.equal(state.outputs['security-coverage'], '0')
+    assert.ok(Number(state.outputs['security-gaps']) >= 1)
+    assert.ok(state.outputs['sarif-file'] && existsSync(state.outputs['sarif-file']))
+
+    const sarif = JSON.parse(readFileSync(state.outputs['sarif-file'], 'utf-8'))
+    assert.equal(sarif.version, '2.1.0')
+    assert.equal(sarif.runs.length, 2)
+    assert.match(files.get('/sum') ?? '', /Security coverage: 0%/)
+    assert.match(files.get('/sum') ?? '', /POST \/orders/)
+    assert.match(files.get('/out') ?? '', /security-coverage=0\n/)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+    if (preservedSarifDir) rmSync(preservedSarifDir, { recursive: true, force: true })
+  }
 })

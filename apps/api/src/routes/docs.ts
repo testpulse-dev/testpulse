@@ -21,12 +21,20 @@ export const docsSchema = z.object({
 })
 
 const DOC_LIST_LIMIT = 500
-const ADMIN_OWNED_DOC_SOURCES = new Set([
+export const MAX_PROJECT_DOCS = 500
+export const ADMIN_OWNED_DOC_SOURCES = new Set([
   'codebase-scan-extract',
   'repo-scan',
   'admin',
   'manual'
 ])
+
+export function buildCountDocsQuery(projectId: string) {
+  return db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(projectDocs)
+    .where(eq(projectDocs.projectId, projectId))
+}
 
 const stripInvisible = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, '').trim().toLowerCase()
 
@@ -81,6 +89,7 @@ export interface DocsDeps {
   upsertProject?: typeof upsertProjectBySlug
   findProject?: typeof findProjectBySlug
   findExistingDocSource?: (projectId: string, filename: string) => Promise<string | null>
+  countProjectDocs?: (projectId: string) => Promise<number>
   upsertDoc?: (values: ReturnType<typeof buildDocValues>, allowAdminOverwrite?: boolean) => Promise<{ id: string; inserted: boolean } | undefined>
 }
 
@@ -96,6 +105,12 @@ export async function docsRoutes(app: FastifyInstance, opts: DocsDeps = {}) {
       .limit(1)
     return existing?.source ?? null
   })
+  const countProjectDocs = opts.countProjectDocs ?? (opts.upsertDoc
+    ? async () => 0
+    : async (projectId: string) => {
+        const [row] = await buildCountDocsQuery(projectId)
+        return row?.count ?? 0
+      })
   const upsertDoc = opts.upsertDoc ?? (async (values: ReturnType<typeof buildDocValues>, allowAdminOverwrite = false) => {
     const [row] = await buildUpsertDocQuery(values, allowAdminOverwrite)
     return row
@@ -120,15 +135,24 @@ export async function docsRoutes(app: FastifyInstance, opts: DocsDeps = {}) {
     }
 
     const project = await upsertProject(slug)
-    if (!isAdmin) {
-      const existingSource = await findExistingDocSource(project.id, body.data.filename)
-      if (existingSource !== null && ADMIN_OWNED_DOC_SOURCES.has(stripInvisible(existingSource))) {
-        reply.code(403)
-        return { error: 'Project tokens cannot overwrite admin-managed documents' }
+    const existingSource = await findExistingDocSource(project.id, body.data.filename)
+    if (!isAdmin && existingSource !== null && ADMIN_OWNED_DOC_SOURCES.has(stripInvisible(existingSource))) {
+      reply.code(403)
+      return { error: 'Project tokens cannot overwrite admin-managed documents' }
+    }
+    if (existingSource === null) {
+      const totalDocs = await countProjectDocs(project.id)
+      if (totalDocs >= MAX_PROJECT_DOCS) {
+        reply.code(409)
+        return { error: `Project document limit reached (${MAX_PROJECT_DOCS})` }
       }
     }
 
-    const values = buildDocValues(project.id, body.data)
+    // Admin uploads with default/unspecified source are stored as 'admin' so CI project tokens cannot overwrite them.
+    const effectiveSource = isAdmin && (normSource === '' || normSource === 'upload')
+      ? 'admin'
+      : body.data.source
+    const values = buildDocValues(project.id, { ...body.data, source: effectiveSource })
     const row = await upsertDoc(values, isAdmin)
     if (!row) {
       reply.code(403)

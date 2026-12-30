@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { builtinModules, createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { parse } from '@typescript-eslint/typescript-estree'
@@ -33,10 +34,40 @@ const firstStmtExpr = (src: string): TSESTree.Node => {
 
 // ── ts-ast-utils.ts purity & helper contracts ────────────────────────────────
 
-test('ts-ast-utils: zero Node built-in or ts-project imports (browser-safe)', async () => {
-  const src = await readFile(path.join(cliRoot, 'src/parsers/ts-ast-utils.ts'), 'utf-8')
-  assert.ok(!/\bfrom\s+['"](?:node:)?(?:fs|fs\/promises|path|os|crypto|child_process)['"]/.test(src))
-  assert.ok(!/\bfrom\s+['"]\.\/ts-project\.js['"]/.test(src))
+test('ts-ast-utils and http-status-match bundle cleanly for browser with zero Node built-ins or ts-project', async () => {
+  const cliReq = createRequire(path.join(cliRoot, 'package.json'))
+  const tsxReq = createRequire(cliReq.resolve('tsx/package.json'))
+  const esbuild = tsxReq('esbuild') as {
+    build: (opts: Record<string, unknown>) => Promise<{ outputFiles: Array<{ path: string; text: string }> }>
+  }
+  const builtins = new Set(builtinModules.flatMap(m => [m, `node:${m}`]))
+  const res = await esbuild.build({
+    entryPoints: [
+      path.join(cliRoot, 'src/parsers/ts-ast-utils.ts'),
+      path.join(cliRoot, 'src/parsers/http-status-match.ts'),
+    ],
+    bundle: true,
+    write: false,
+    outdir: 'out',
+    format: 'esm',
+    platform: 'browser',
+    external: ['@typescript-eslint/typescript-estree'],
+    plugins: [{
+      name: 'forbid-node-builtins-and-ts-project',
+      setup(build: { onResolve: (opts: { filter: RegExp }, cb: (args: { path: string }) => unknown) => void }) {
+        build.onResolve({ filter: /.*/ }, args => {
+          if (builtins.has(args.path)) {
+            return { errors: [{ text: `Forbidden Node built-in import in browser-safe module: ${args.path}` }] }
+          }
+          if (/(?:^|[\\/])ts-project(?:\.[jt]s)?$/.test(args.path)) {
+            return { errors: [{ text: `Forbidden ts-project import in browser-safe module: ${args.path}` }] }
+          }
+          return null
+        })
+      },
+    }],
+  })
+  assert.equal(res.outputFiles.length, 2)
 })
 
 test('ts-ast-utils: test calls, skip calls, titles, numeric arrays, expect chains, and AST identifier matching', () => {

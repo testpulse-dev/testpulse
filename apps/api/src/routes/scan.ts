@@ -31,8 +31,7 @@ export const repoPatchSchema = z.object({
 })
 
 export const scanBodySchema = z.object({
-  scanCodebase: z.boolean().optional(),
-  runGapAnalysis: z.boolean().optional()
+  scanCodebase: z.boolean().optional()
 })
 
 export function buildRepoPatchUpdates(
@@ -138,6 +137,7 @@ export async function scanRoutes(app: FastifyInstance) {
     const [project] = await db.select().from(projects).where(eq(projects.slug, slug))
     if (!project) { reply.code(404); return { error: 'not found' } }
     if (!project.repoUrl) { reply.code(400); return { error: 'no repo URL configured — set it via Admin or PATCH /projects/:slug/repo' } }
+    const configuredRepoUrl = project.repoUrl
 
     const parsedBody = scanBodySchema.safeParse(req.body ?? {})
     if (!parsedBody.success) { reply.code(400); return { error: 'invalid payload', details: parsedBody.error.flatten() } }
@@ -161,7 +161,7 @@ export async function scanRoutes(app: FastifyInstance) {
         return { error: `Invalid branch name "${branch}" — must not start with '-' and only alphanumeric, dots, slashes, dashes, underscores allowed` }
       }
 
-      const target = await resolveSafeRepoUrl(project.repoUrl!)
+      const target = await resolveSafeRepoUrl(configuredRepoUrl)
       const repoUrl = target.url.toString()
 
       await assertGitVersionSupported()
@@ -188,19 +188,19 @@ export async function scanRoutes(app: FastifyInstance) {
       } catch { /* ignore */ }
 
       // Dynamic import CLI modules (they're in the same monorepo — CLI must be built first)
-      const { analyzeDirectory, scanCodebase, findJunitFiles, parseJunitFile, computeScore } = await loadCli()
+      const { analyzeDirectory, scanCodebase, findJunitFiles, parseJunitFile, computeScore, redactSecrets } = await loadCli()
 
       // 1. Static analysis
       log.push(`Analysing tests in ${project.testPath ?? '.'}…`)
-      const outcome = await analyzeDirectory(testDir, { rootBoundary: repoRoot })
-      const report = summarizeScan(outcome, repoRoot, computeScore)
+      const outcome = await analyzeDirectory(testDir, { rootBoundary: repoRoot, maxFiles: 20_000 })
+      const report = summarizeScan(outcome, repoRoot, computeScore, redactSecrets)
       const { score, critical, filesScanned } = report
       const totalIssues = report.issues.length
 
       log.push(`Found ${totalIssues} issues (${critical} critical) across ${filesScanned} files. Score: ${score}/100`)
 
       // 2. JUnit XML (if path configured) — validate every path stays inside repoRoot BEFORE reading it
-      let scenarios: Awaited<ReturnType<typeof parseJunitFile>> = []
+      const scenarios: Awaited<ReturnType<typeof parseJunitFile>> = []
       if (project.junitPath) {
         try {
           const matchedFiles = await findJunitFiles(repoRoot, project.junitPath)

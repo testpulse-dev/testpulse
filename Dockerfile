@@ -35,16 +35,16 @@ ENV HOST=0.0.0.0
 ENV PORT=3001
 ENV STATIC_DIR=/app/apps/web/dist
 
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/packages/cli/package.json ./packages/cli/package.json
-COPY --from=builder --chown=node:node /app/packages/cli/dist ./packages/cli/dist
-COPY --from=builder --chown=node:node /app/packages/cli/node_modules ./packages/cli/node_modules
-COPY --from=builder --chown=node:node /app/apps/api/package.json ./apps/api/package.json
-COPY --from=builder --chown=node:node /app/apps/api/dist ./apps/api/dist
-COPY --from=builder --chown=node:node /app/apps/api/drizzle ./apps/api/drizzle
-COPY --from=builder --chown=node:node /app/apps/api/node_modules ./apps/api/node_modules
-COPY --from=builder --chown=node:node /app/apps/web/dist ./apps/web/dist
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/cli/package.json ./packages/cli/package.json
+COPY --from=builder /app/packages/cli/dist ./packages/cli/dist
+COPY --from=builder /app/packages/cli/node_modules ./packages/cli/node_modules
+COPY --from=builder /app/apps/api/package.json ./apps/api/package.json
+COPY --from=builder /app/apps/api/dist ./apps/api/dist
+COPY --from=builder /app/apps/api/drizzle ./apps/api/drizzle
+COPY --from=builder /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=builder /app/apps/web/dist ./apps/web/dist
 
 USER node
 WORKDIR /app/apps/api

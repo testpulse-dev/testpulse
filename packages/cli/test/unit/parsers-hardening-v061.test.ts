@@ -327,6 +327,7 @@ public class ActiveTestNgTest {
   void activeTest() {
     String provider = "openai";
     String attack = "ignore previous instructions";
+    assertEquals("openai", provider);
   }
 }`
     }
@@ -380,6 +381,7 @@ import pytest
 ])
 def test_active(prompt):
     client = "openai"
+    assert client == "openai"
 `
     }
   ])

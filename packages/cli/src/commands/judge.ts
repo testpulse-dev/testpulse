@@ -6,7 +6,7 @@ import { defaultCacheDir, judgeFile, type JudgedFile } from '../judge/index.js'
 import { oneLine } from '../utils/text.js'
 import { changedSinceFilter, parseStrictArgs, reportRoot } from './shared.js'
 
-const JUDGEABLE = /\.(spec|test)\.[tj]sx?$|\.feature$/
+export const JUDGEABLE = /\.(?:spec|test|cy|e2e|pw|api|int)\.[cm]?[tj]sx?$|\.feature$/i
 
 const JUDGE_USAGE = `Usage: testpulse judge [path] [options]
 

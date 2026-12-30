@@ -28,17 +28,31 @@ export function buildFlakyCountQuery(
       ORDER BY r.created_at DESC, r.id DESC
       LIMIT ${maxRuns}
     ),
+    per_run AS (
+      SELECT
+        raw.run_id,
+        raw.suite,
+        COALESCE(raw.classname, '') AS classname_key,
+        raw.name,
+        CASE
+          WHEN bool_or(raw.status IN ('fail', 'error')) THEN 'fail'
+          WHEN bool_or(raw.status = 'pass') THEN 'pass'
+          ELSE 'skip'
+        END AS status
+      FROM scenario_runs raw
+      INNER JOIN recent_runs rr ON rr.id = raw.run_id
+      GROUP BY raw.run_id, raw.suite, COALESCE(raw.classname, ''), raw.name
+    ),
     grouped AS (
       SELECT
         sr.suite,
-        COALESCE(sr.classname, '') AS classname_key,
+        sr.classname_key,
         sr.name,
         count(*)::int AS appearances,
         count(*) FILTER (WHERE sr.status = 'pass')::int AS passes,
         count(*) FILTER (WHERE sr.status IN ('fail', 'error'))::int AS fails
-      FROM scenario_runs sr
-      INNER JOIN recent_runs rr ON rr.id = sr.run_id
-      GROUP BY sr.suite, COALESCE(sr.classname, ''), sr.name
+      FROM per_run sr
+      GROUP BY sr.suite, sr.classname_key, sr.name
     )
     SELECT
       count(*) FILTER (WHERE appearances >= ${minRuns} AND passes > 0 AND fails > 0)::int AS flaky_count,

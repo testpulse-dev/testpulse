@@ -59,10 +59,11 @@ export function FlakyView({ project }: { project: string }) {
         <p className="muted">
           Flaky detection needs test outcomes. Push JUnit XML alongside your next analysis:
         </p>
-        <pre className="command">testpulse ./tests \
+        <pre className="command">npx testpulse ./tests \
   --junit &apos;**/target/karate-reports/junit-*.xml&apos; \
-  --push http://localhost:3001 \
-  --project {project}</pre>
+  --push https://your-testpulse-api \
+  --project {project} \
+  --token &quot;$TESTPULSE_TOKEN&quot;</pre>
         <p className="muted small">
           Karate, Cucumber JS/Java, and Playwright all emit JUnit XML. Point <code>--junit</code> at any glob that matches them.
         </p>

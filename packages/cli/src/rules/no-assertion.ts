@@ -9,6 +9,7 @@ import {
   isTestCall,
   rootIdentifierName,
   unwrapExpectPropertyAssertion,
+  walkActiveTests,
 } from '../parsers/ts-ast-utils.js'
 
 function calleeLeafName(call: TSESTree.CallExpression): string | null {
@@ -152,14 +153,13 @@ function evaluateWithIndex(
   return { asserting, resolvedNone }
 }
 
-export function noAssertion(
-  node: TSESTree.Node,
+const handledByProgram = new WeakSet<TSESTree.CallExpression>()
+
+function checkTestNoAssertion(
+  call: TSESTree.CallExpression,
   tsIndex?: TsProjectIndex,
   fileReceiverTypes?: Map<string, string>
 ): Issue[] {
-  if (!isTestCall(node, { includeSpecify: false })) return []
-  const call = node as TSESTree.CallExpression
-
   const callback = getTestCallback(call)
   if (!callback) return []
 
@@ -183,7 +183,7 @@ export function noAssertion(
       rule: 'no-assertion',
       severity: helperDriven ? 'warning' : 'critical',
       message,
-      line: node.loc?.start.line ?? 0,
+      line: call.loc?.start.line ?? 0,
       category: 'ai-slop',
       suggestion: 'Add at least one expect() that verifies the behaviour described in the test name'
     }]
@@ -197,10 +197,34 @@ export function noAssertion(
       message: helperDriven
         ? `Test${label} has no visible assertion — it only calls helpers/page objects; verify they assert, or add an expect()`
         : `Test${label} has no assertions — it will always pass`,
-      line: node.loc?.start.line ?? 0,
+      line: call.loc?.start.line ?? 0,
       category: 'ai-slop',
       suggestion: 'Add at least one expect() that verifies the behaviour described in the test name'
     }]
   }
   return []
+}
+
+export function noAssertion(
+  node: TSESTree.Node,
+  tsIndex?: TsProjectIndex,
+  fileReceiverTypes?: Map<string, string>
+): Issue[] {
+  if (node.type === 'Program') {
+    simpleTraverse(node, {
+      enter(n) {
+        if (n.type === 'CallExpression' && isTestCall(n, { includeSpecify: false })) {
+          handledByProgram.add(n)
+        }
+      }
+    })
+    const issues: Issue[] = []
+    walkActiveTests(node, { includeSpecify: false }, call => {
+      issues.push(...checkTestNoAssertion(call, tsIndex, fileReceiverTypes))
+    })
+    return issues
+  }
+  if (node.type !== 'CallExpression' || handledByProgram.has(node)) return []
+  if (!isTestCall(node, { includeSpecify: false })) return []
+  return checkTestNoAssertion(node, tsIndex, fileReceiverTypes)
 }

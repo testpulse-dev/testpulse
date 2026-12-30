@@ -56,7 +56,7 @@ export function analyzeSourceForPlayground(
       tests = detailed.testCount
     }
   } catch (err) {
-    parseError = oneLine(err instanceof Error ? err.message : String(err))
+    parseError = oneLine(redactSecrets(err instanceof Error ? err.message : String(err)))
   }
 
   const credentialLines = new Set(
@@ -90,10 +90,13 @@ export function analyzeSourceForPlayground(
     const inline = checkInlineSuppression(directives, issue.line, issue.rule, false)
     if (inline.suppressed) continue
 
+    const category = issue.category ?? meta?.category
     issues.push({
       ...issue,
+      ...(category ? { category } : {}),
       message: oneLine(redactSecrets(issue.message)),
       ...(issue.suggestion ? { suggestion: oneLine(redactSecrets(issue.suggestion)) } : {}),
+      ...(issue.scenarioName ? { scenarioName: oneLine(redactSecrets(issue.scenarioName)) } : {}),
       ...(meta?.description ? { description: meta.description } : {})
     })
   }

@@ -84,6 +84,22 @@ export function buildDigestFlakyTopQuery(
       WHERE r.project_id = ${projectId} AND r.created_at >= ${startIso}::timestamptz
       ORDER BY r.created_at DESC, r.id DESC
       LIMIT ${maxRuns}
+    ),
+    per_run AS (
+      SELECT
+        raw.run_id,
+        raw.suite,
+        COALESCE(raw.classname, '') AS classname_key,
+        MIN(raw.classname) AS classname,
+        raw.name,
+        CASE
+          WHEN bool_or(raw.status IN ('fail', 'error')) THEN 'fail'
+          WHEN bool_or(raw.status = 'pass') THEN 'pass'
+          ELSE 'skip'
+        END AS status
+      FROM scenario_runs raw
+      INNER JOIN recent_window_runs rr ON rr.id = raw.run_id
+      GROUP BY raw.run_id, raw.suite, COALESCE(raw.classname, ''), raw.name
     )
     SELECT
       sr.suite,
@@ -94,9 +110,8 @@ export function buildDigestFlakyTopQuery(
         NULLIF(count(*) FILTER (WHERE sr.status IN ('pass', 'fail', 'error')), 0)
       ) * 100)::int AS pass_rate,
       count(*)::int AS appearances
-    FROM scenario_runs sr
-    INNER JOIN recent_window_runs rr ON rr.id = sr.run_id
-    GROUP BY sr.suite, COALESCE(sr.classname, ''), sr.name
+    FROM per_run sr
+    GROUP BY sr.suite, sr.classname_key, sr.name
     HAVING count(*) >= 3
       AND count(*) FILTER (WHERE sr.status = 'pass') > 0
       AND count(*) FILTER (WHERE sr.status IN ('fail', 'error')) > 0

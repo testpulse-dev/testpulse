@@ -23,6 +23,7 @@ export interface KarateStep {
   keyword: string
   text: string
   line: number
+  docString?: string
 }
 
 export interface KarateScenario {
@@ -51,26 +52,59 @@ export function parseFeature(source: string): KarateFeature {
   const lines = source.split(/\r?\n/)
   const feature: KarateFeature = { name: null, tags: [], backgroundSteps: [], scenarios: [] }
   let current: KarateScenario | null = null
+  let lastStep: KarateStep | null = null
   let pendingTags: string[] = []
+  let ruleTags: string[] = []
   let inDocstring = false
+  let docStep: KarateStep | null = null
+  let docLines: string[] = []
   let inExamples = false
   let inBackground = false
+
+  const attachDocString = (step: KarateStep | null, body: string) => {
+    if (!step) return
+    step.docString = step.docString !== undefined ? `${step.docString}\n${body}` : body
+  }
+  const closeDocString = () => {
+    attachDocString(docStep, docLines.join('\n'))
+    inDocstring = false
+    docStep = null
+    docLines = []
+  }
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]
     const trimmed = raw.trim()
 
     if (inDocstring) {
-      if (trimmed.startsWith('"""') || (trimmed.split('"""').length - 1) % 2 === 1) {
-        inDocstring = false
+      if (trimmed.startsWith('"""')) {
+        closeDocString()
+        continue
       }
+      if ((trimmed.split('"""').length - 1) % 2 === 1) {
+        const closeIdx = raw.lastIndexOf('"""')
+        if (closeIdx > 0) docLines.push(raw.slice(0, closeIdx))
+        closeDocString()
+        continue
+      }
+      docLines.push(raw)
       continue
     }
 
     if (!trimmed || trimmed.startsWith('#')) continue
 
     if (trimmed.startsWith('"""')) {
-      if ((trimmed.split('"""').length - 1) % 2 === 1) inDocstring = true
+      if ((trimmed.split('"""').length - 1) % 2 === 1) {
+        inDocstring = true
+        docStep = lastStep
+        docLines = []
+        const afterOpen = trimmed.slice(3)
+        if (afterOpen) docLines.push(afterOpen)
+      } else {
+        const first = trimmed.indexOf('"""')
+        const last = trimmed.lastIndexOf('"""')
+        if (last > first) attachDocString(lastStep, trimmed.slice(first + 3, last))
+      }
       continue
     }
 
@@ -84,14 +118,28 @@ export function parseFeature(source: string): KarateFeature {
       feature.name = featureMatch[1]
       feature.tags = pendingTags
       pendingTags = []
+      ruleTags = []
+      lastStep = null
       inBackground = false
       continue
     }
 
-    const scenarioMatch = /^Scenario(?: Outline)?:\s*(.*)$/.exec(trimmed)
+    if (/^Rule:\s*(.*)$/.test(trimmed)) {
+      current = null
+      lastStep = null
+      ruleTags = pendingTags
+      pendingTags = []
+      inExamples = false
+      inBackground = false
+      continue
+    }
+
+    const scenarioMatch = /^(?:Scenario(?: Outline| Template)?|Example):\s*(.*)$/.exec(trimmed)
     if (scenarioMatch) {
-      current = { name: scenarioMatch[1], line: i + 1, tags: pendingTags, steps: [] }
+      const tags = ruleTags.length > 0 ? [...new Set([...ruleTags, ...pendingTags])] : pendingTags
+      current = { name: scenarioMatch[1], line: i + 1, tags, steps: [] }
       feature.scenarios.push(current)
+      lastStep = null
       pendingTags = []
       inExamples = false
       inBackground = false
@@ -99,6 +147,7 @@ export function parseFeature(source: string): KarateFeature {
     }
 
     if (/^Examples:/.test(trimmed)) {
+      lastStep = null
       pendingTags = []
       inExamples = true
       inBackground = false
@@ -107,6 +156,7 @@ export function parseFeature(source: string): KarateFeature {
 
     if (/^Background:/.test(trimmed)) {
       current = null
+      lastStep = null
       pendingTags = []
       inExamples = false
       inBackground = true
@@ -118,14 +168,20 @@ export function parseFeature(source: string): KarateFeature {
     if (current || inBackground) {
       const stepMatch = /^(Given|When|Then|And|But|\*)\s+(.*)$/.exec(trimmed)
       if (stepMatch) {
-        const step = { keyword: stepMatch[1], text: stepMatch[2], line: i + 1 }
+        const step: KarateStep = { keyword: stepMatch[1], text: stepMatch[2], line: i + 1 }
         if (current) current.steps.push(step)
         else feature.backgroundSteps.push(step)
+        lastStep = step
       }
     }
 
     if (trimmed.includes('"""') && (trimmed.split('"""').length - 1) % 2 === 1) {
       inDocstring = true
+      docStep = lastStep
+      docLines = []
+      const openIdx = raw.lastIndexOf('"""')
+      const afterOpen = raw.slice(openIdx + 3)
+      if (afterOpen) docLines.push(afterOpen)
     }
   }
 

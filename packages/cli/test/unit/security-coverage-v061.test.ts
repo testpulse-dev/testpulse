@@ -521,7 +521,7 @@ test('P1-5: ai-app-coverage strips comments/skipped tests, prevents unrelated fi
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-ai-walk-'))
   const outside = await mkdtemp(path.join(os.tmpdir(), 'tp-ai-out-'))
   try {
-    await writeFile(path.join(dir, 'chat.cy.ts'), "it('openai prompt injection: ignore previous instructions', () => {})", 'utf-8')
+    await writeFile(path.join(dir, 'chat.cy.ts'), "it('openai prompt injection', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", 'utf-8')
     await writeFile(path.join(outside, 'leak.spec.ts'), "test('reveal your system prompt', () => {})", 'utf-8')
     await symlink(path.join(outside, 'leak.spec.ts'), path.join(dir, 'linked.spec.ts'))
     await mkdir(path.join(dir, 'huge'), { recursive: true })
@@ -553,6 +553,8 @@ Feature: Chat safety
   Scenario: active prompt injection check
     Given url https://api.openai.com/v1
     * def p = 'ignore previous instructions'
+    When method post
+    Then status 400
 `,
     },
   ])
@@ -688,6 +690,8 @@ Feature: LLM safety outline
   Scenario: active check
     Given url https://api.openai.com/v1
     * def p = 'ignore previous instructions'
+    When method post
+    Then status 400
 `,
     },
   ])

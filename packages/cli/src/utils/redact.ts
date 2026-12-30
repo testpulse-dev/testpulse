@@ -33,12 +33,14 @@ export const PROVIDER_SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
 /** Precompiled global copies of provider patterns for repeated `redactSecrets` calls. */
 const PROVIDER_SECRET_GLOBAL_PATTERNS: RegExp[] = PROVIDER_SECRET_PATTERNS.map(({ re }) => new RegExp(re.source, re.flags.includes('i') ? 'gi' : 'g'))
 
-const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----[\s\S]{0,20000}?-----END [A-Z0-9 -]{0,40}PRIVATE KEY-----/g
-// a header without a footer (truncated file): take the base64 lines that follow it
-const PEM_OPEN = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY-----(?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{16,})*/g
+const PEM_BLOCK = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,20000}?-----END [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----/g
+// a header without a footer (truncated file): take the base64 / armor header lines that follow it
+const PEM_OPEN = /-----BEGIN [A-Z0-9 -]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{16,}|(?:\s|\\[nr])+[A-Za-z][A-Za-z0-9-]{0,30}:[ \t][^\r\n]{1,120})*/g
 
 /** `scheme://user:password@host` */
 const URL_CREDENTIALS = /\b([a-z][a-z0-9+.-]{1,30}:\/\/)([^/\s:@'"`]{0,200}):([^/\s'"`]{1,200})@/gi
+/** `https://<token>@host` (single credential token in HTTP(S) authority userinfo without `:`) */
+const URL_TOKEN_CREDENTIAL = /\b(https?:\/\/)([^\s/?#@:'"`]{1,200})@/gi
 
 /** `Bearer …`, `Basic …`: the value must look random, so prose such as "Basic authentication" is left alone. */
 const AUTH_SCHEME = /\b(Bearer|Basic|ApiKey|Token)([ \t]+)([A-Za-z0-9._~+/=-]{12,})/gi
@@ -46,10 +48,7 @@ const looksRandom = (v: string) => /[0-9+/=]/.test(v) || (/[a-z]/.test(v) && /[A
 
 const SECRET_KEY = '(?:password|passwd|pwd|secret|api[_-]?key|token|private[_-]?key|credentials?|authorization|signing[_-]?key|encryption[_-]?key|master[_-]?key|access[_-]?key|cookie)'
 /** `.set('x-api-key', '…')`, `.header('Authorization', '…')`, `.setHeader(...)` */
-const HEADER_CALL_SECRET = new RegExp(
-  `(\\.(?:set|header|setHeader|append|withHeader)\\s{0,5}\\(\\s{0,5}(["'\`])[\\w-]{0,30}(?:authorization|api[_-]?key|token|secret|cookie|signature|credential)[\\w-]{0,30}\\2\\s{0,5},\\s{0,5})(["'\`])((?:\\\\[^\\n]|(?!\\3)[^\\\\\\n]){1,4096})\\3`,
-  'gi'
-)
+const HEADER_CALL_SECRET = /(\.(?:set|header|setHeader|append|withHeader)\s{0,5}\(\s{0,5}(["'`])[\w-]{0,30}(?:authorization|api[_-]?key|token|secret|cookie|signature|credential)[\w-]{0,30}\2\s{0,5},\s{0,5})(["'`])((?:\\[^\n]|(?!\3)[^\\\n]){1,4096})\3/gi
 /** `.auth().basic('user', 'pass')`, `.auth().preemptive().basic('user', 'pass')`, `.auth().digest('user', 'pass')` */
 const AUTH_BASIC_CALL = /(\.auth\s{0,5}\(\s{0,5}\)\s{0,5}\.(?:preemptive\s{0,5}\(\s{0,5}\)\s{0,5}\.)?(?:basic|digest)\s{0,5}\(\s{0,5}(["'`])(?:\\[^\n]|(?!\2)[^\\\n]){0,200}\2\s{0,5},\s{0,5})(["'`])((?:\\[^\n]|(?!\3)[^\\\n]){1,4096})\3/gi
 /** `.auth().oauth2('token')` */
@@ -95,6 +94,7 @@ export function redactSecrets(text: string): string {
   for (const re of PROVIDER_SECRET_GLOBAL_PATTERNS) out = out.replace(re, REDACTED)
   return out
     .replace(URL_CREDENTIALS, (_m, scheme: string) => `${scheme}${REDACTED}@`)
+    .replace(URL_TOKEN_CREDENTIAL, (_m, scheme: string) => `${scheme}${REDACTED}@`)
     .replace(AUTH_SCHEME, (m, scheme: string, gap: string, value: string) => (looksRandom(value) ? `${scheme}${gap}${REDACTED}` : m))
     .replace(HEADER_CALL_SECRET, (m, head: string, _q1: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))
     .replace(AUTH_BASIC_CALL, (m, head: string, _q1: string, quote: string, value: string) => (isNonSecretValue(value) ? m : `${head}${quote}${REDACTED}${quote}`))

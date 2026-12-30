@@ -7,11 +7,16 @@ export interface HygieneOptions {
   productionDomains?: string[]
 }
 
-type LineRule = (line: string, lineNo: number, opts: HygieneOptions) => Issue[]
+type LineRule = (
+  line: string,
+  lineNo: number,
+  opts: HygieneOptions,
+  ctx?: { lines: readonly string[]; lineIndex: number }
+) => Issue[]
 
-/** Reveal at most a 4-char prefix of long provider keys; short values (passwords, PII) are never partially shown. */
-function mask(value: string): string {
-  if (value.length < 20) return `**** (${value.length} chars)`
+/** Reveal at most a 4-char prefix for structured provider keys; arbitrary passwords/secrets are always fully masked. */
+function mask(value: string, revealPrefix = false): string {
+  if (!revealPrefix || value.length < 20) return `**** (${value.length} chars)`
   return `${value.slice(0, 4)}… (${value.length} chars)`
 }
 
@@ -79,10 +84,44 @@ export function stripBlockCommentsFromLine(line: string, inBlockComment: boolean
 
 // ── hardcoded-secret ────────────────────────────────────────────────────────
 
+const PEM_BEGIN_RE = /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/
+const PEM_END_RE = /-----END[^-\r\n]*PRIVATE KEY-----/
+const PEM_STUB_MARKER = /(?:^|[^A-Za-z0-9+/=])(?:stub|test|mock|dummy|fake|placeholder|example)(?:[^A-Za-z0-9+/=]|$)/i
+
 const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
   ...PROVIDER_SECRET_PATTERNS,
-  { name: 'private key block', re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
+  { name: 'private key block', re: PEM_BEGIN_RE },
 ]
+
+function isStubPemBody(body: string): boolean {
+  const cleaned = body.replace(/\\n|\\r/g, '')
+  if (PEM_STUB_MARKER.test(cleaned)) return true
+  const b64Chars = cleaned.replace(/[^A-Za-z0-9+/=]/g, '')
+  return b64Chars.length < 60
+}
+
+function isStubPemAtLine(line: string, lineIdx: number, allLines?: readonly string[]): boolean {
+  const begin = PEM_BEGIN_RE.exec(line)
+  if (!begin) return false
+  const afterBegin = line.slice(begin.index + begin[0].length)
+  const sameLineEnd = PEM_END_RE.exec(afterBegin)
+  if (sameLineEnd) return isStubPemBody(afterBegin.slice(0, sameLineEnd.index))
+  if (!allLines) return false
+  let body = afterBegin
+  const limit = Math.min(allLines.length, lineIdx + 100)
+  for (let j = lineIdx + 1; j < limit; j++) {
+    const nextLine = allLines[j]
+    if (PEM_BEGIN_RE.test(nextLine)) return false
+    const endMatch = PEM_END_RE.exec(nextLine)
+    if (endMatch) {
+      body += '\n' + nextLine.slice(0, endMatch.index)
+      return isStubPemBody(body)
+    }
+    body += '\n' + nextLine
+    if (body.length > 8192) return false
+  }
+  return false
+}
 
 // the key may be quoted (JSON) and the declaration typed (`const password: string = '…'`)
 const PASSWORD_ASSIGN = /\b(password|passwd|pwd|secret|client_secret|api[_-]?key|auth[_-]?token)\b["']?\s{0,5}(?::\s{0,5}string\s{0,5})?[:=]\s*(['"])([^'"\s]{8,})\2/i
@@ -91,6 +130,8 @@ const BASIC_CREDENTIAL = /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})(?![A-Za-z0-9+/=])
 /** Obvious stand-ins: a value that says it is fake, or a trivial sequence, is not a leaked credential. */
 const FAKE_WORD = /fake|dummy|mock|sample|example|placeholder|invalid|not[-_ ]?real|testing|\btest/i
 const TRIVIAL_VALUE = /^(?:0?1234567890?|0123456789|(\d)\1+|abcdefgh\w*|qwerty\w*|asdf\w*)$/i
+/** Common password-policy dummy test fixtures (e.g. `P@ssw0rd123!`, `Str0ngP@ss99!`, `Admin@2026!`, `Test@1234!`). */
+const DUMMY_POLICY_PASSWORD = /(?:p[@a4]ssw[0o]rd|str[0o]ngp[@a4]ss)|^(?:admin|test|user|demo|guest|welcome|qwerty)[@!#$%._-]?\d{2,6}[!@#$%*?]?$/i
 const PLACEHOLDER_PARTS = new Set([
   'password', 'passwd', 'pwd', 'pass', 'secret', 'token', 'key', 'hash', 'hashed',
   'unused', 'used', 'none', 'null', 'empty', 'old', 'new', 'fake', 'dummy',
@@ -99,7 +140,7 @@ const PLACEHOLDER_PARTS = new Set([
 ])
 const PLACEHOLDER_PAIR_IDENTITIES = new Set(['demo', 'test', 'user', 'admin', 'root', 'guest', 'example', 'sample', 'foo', 'bar'])
 function isPlaceholderValue(value: string): boolean {
-  return FAKE_WORD.test(value) || TRIVIAL_VALUE.test(value) || value.split(/[-_ .]/).some(part => PLACEHOLDER_PARTS.has(part.toLowerCase()))
+  return FAKE_WORD.test(value) || TRIVIAL_VALUE.test(value) || DUMMY_POLICY_PASSWORD.test(value) || value.split(/[-_ .]/).some(part => PLACEHOLDER_PARTS.has(part.toLowerCase()))
 }
 const PLACEHOLDER = /^(\$\{|#\(|<|\{\{|process\.env|changeme|password|secret|example|xxx|\*{3,}|test|dummy|placeholder)/i
 
@@ -176,20 +217,19 @@ export function isBasicAuthCredential(b64: string): boolean {
   return /^[\x20-\x7e]{1,100}:[\x20-\x7e]{3,200}$/.test(decoded) && !isPlaceholderCredential(`Basic ${b64}`)
 }
 
-export const hardcodedSecret: LineRule = (line, lineNo) => {
+export const hardcodedSecret: LineRule = (line, lineNo, _opts, ctx) => {
   if (isCommentLine(line.trim())) return []
   for (const { name, re } of SECRET_PATTERNS) {
     const m = re.exec(line)
     if (m) {
       if (FAKE_WORD.test(m[0])) continue // `xoxb-fake-token-for-testing`
-      if (name === 'private key block') {
-        const inline = /-----BEGIN[^-]*PRIVATE KEY-----([\s\S]*?)-----END/.exec(line)
-        if (inline && inline[1].replace(/\\n|\s/g, '').length < 60) continue // a one-line stub like "\nTEST_KEY\n", not a real key
+      if (name === 'private key block' && isStubPemAtLine(line, ctx?.lineIndex ?? lineNo - 1, ctx?.lines)) {
+        continue // single-line or multi-line stub key like "\nTEST_MOCK_KEY\n", not a real private key
       }
       return [{
         rule: 'hardcoded-secret',
         severity: 'critical',
-        message: `Hardcoded ${name} in test code: ${mask(m[0])}`,
+        message: `Hardcoded ${name} in test code: ${mask(m[0], true)}`,
         line: lineNo,
         category: 'security-hygiene',
         suggestion: 'Move the credential to an env var / secret store and rotate it — it is now in git history'
@@ -330,10 +370,10 @@ function ibanValid(raw: string): boolean {
 const CARD_RE = /\b(?:\d[ -]?){13,19}\b/g
 const IBAN_RE = /\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,8}(?:\s?[A-Z0-9]{1,4})?\b/g
 const PESEL_RE = /(?<![\d+.\-])\d{11}(?![\d.\-])/g
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b/g
 // Real-person indicator: a consumer mailbox provider, with a local part that is not an obvious placeholder
 const FREE_MAIL = /(^|\.)(gmail\.com|googlemail\.com|yahoo\.[a-z.]+|hotmail\.[a-z.]+|outlook\.com|live\.com|icloud\.com|proton\.me|protonmail\.com|gmx\.[a-z]+|wp\.pl|o2\.pl|interia\.pl|onet\.pl)$/i
-const PLACEHOLDER_LOCAL = /^(test|tester|user|mail|demo|fake|foo|bar|admin|noreply|no-reply|sample|dummy|qa|example|john\.?doe|jane\.?doe)\d*([._+-].*)?$/i
+const PLACEHOLDER_LOCAL = /^(test|tester|user|mail|demo|fake|foo|bar|admin|noreply|no-reply|sample|dummy|qa|example|john\.?doe|jane\.?doe|alice|bob|charlie)\d*([._+-].*)?$/i
 const SAFE_EMAIL_DOMAINS = /(^|\.)(example\.(com|org|net)|test|invalid|localhost|local|mailinator\.com|testpulse\.dev)$/i
 // Well-known gateway test cards are not real PII
 // Major-network IIN prefixes: random 13-digit timestamps and IDs rarely start like a real card
@@ -380,8 +420,8 @@ const SENSITIVE_WORD = /\b(?:token|authorization|bearer|password|passwd|secret|a
 const SENSITIVE_LABEL = /^\s*(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]?\s*$/i
 const SENSITIVE_PREFIX_LABEL = /\b(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]\s*$/i
 const DIAGNOSTIC_PREFIX = /\b(?:invalid|missing|expired|wrong|bad|no|empty|unknown|absent|unexpected|failed|rejected|revoked)\s+(?:[\w-]+\s+){0,2}(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\b/i
-const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:Count|Length|Len|Size|Exists|Present|Valid|Required|Header|Error|Status|Code)$/
-const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|header|error|status|code)$/i
+const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:Count|Length|Len|Size|Exists|Present|Valid|Required|Header|Error|Status|Code|Input|Field|Button|Btn|Label|Locator|Element|Selector|Form|Modal|Toggle|Icon|Placeholder|Endpoint|Url|URL|Uri|URI|Path|Route|Name|Type|Expiry|ExpiresAt|Ttl|TTL)$/
+const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|header|error|status|code|input|field|button|btn|label|locator|element|selector|form|modal|toggle|icon|placeholder|endpoint|url|uri|path|route|name|type|expiry|expires_at|ttl)$/i
 const NON_DYNAMIC_KEYWORDS = /\b(?:true|false|null|undefined|await|typeof|void|new)\b/g
 
 function extractOutputArgs(line: string, trimmed: string): string | null {
@@ -579,7 +619,13 @@ export function scanSecurityHygiene(source: string, opts: HygieneOptions = {}): 
   let inBlockComment = false
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]
-    if (raw.length > 2000) continue // minified / generated blobs
+    if (raw.length > 2000) {
+      // Keep multi-line block-comment state synchronized without scanning minified/generated blobs.
+      if (inBlockComment || raw.includes('/*')) {
+        inBlockComment = stripBlockCommentsFromLine(raw, inBlockComment).inBlockComment
+      }
+      continue
+    }
     const rawTrimmed = raw.trim()
     if (!inBlockComment && (rawTrimmed.startsWith('//') || rawTrimmed.startsWith('#') || (rawTrimmed.startsWith('*') && !KARATE_STEP.test(rawTrimmed)))) {
       continue
@@ -589,7 +635,8 @@ export function scanSecurityHygiene(source: string, opts: HygieneOptions = {}): 
     const code = stripped.code
     const codeTrimmed = code.trim()
     if (codeTrimmed.length === 0 || isCommentLine(codeTrimmed)) continue
-    for (const rule of LINE_RULES) issues.push(...rule(code, i + 1, opts))
+    const ctx = { lines, lineIndex: i }
+    for (const rule of LINE_RULES) issues.push(...rule(code, i + 1, opts, ctx))
   }
   return issues
 }

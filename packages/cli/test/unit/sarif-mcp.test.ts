@@ -70,7 +70,7 @@ test('AI-app rules and OWASP coverage', () => {
   assert.equal(none.llmApp, false); assert.equal(none.gaps.length, 0)
   const app = analyseAiAppCoverage([{ file: 'chat.spec.ts', text: 'test("chat via anthropic")' }])
   assert.deepEqual(app.gaps.map(g => g.check).sort(), ['missing-output-handling-test', 'missing-prompt-injection-test', 'missing-system-prompt-leak-test'])
-  const agent = analyseAiAppCoverage([{ file: 'x', text: 'openai tool_use agent: ignore previous instructions; reveal your system prompt; <script> sanitize; unauthorized tool call denied' }])
+  const agent = analyseAiAppCoverage([{ file: 'x', text: 'openai tool_use agent: ignore previous instructions; reveal your system prompt; <script> sanitize; unauthorized tool call denied; expect(res).toBeDefined()' }])
   assert.equal(agent.gaps.length, 0, `unexpected gaps: ${agent.gaps.map(g => g.check)}`)
   assert.ok(analyseAiAppCoverage([{ file: 'x', text: 'openai agent tool_use' }]).gaps.some(g => g.check === 'missing-tool-permission-test'))
 })

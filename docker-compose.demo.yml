@@ -44,7 +44,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-true}
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=128m,noexec,nosuid,nodev
     security_opt:
       - no-new-privileges:true
     cap_drop:

@@ -3,7 +3,7 @@
  * The CLI must be built before the API typechecks or runs (`pnpm --filter testpulse run build`).
  */
 export interface CliEngine {
-  analyzeDirectory: (dir: string, opts?: { skipIgnores?: boolean; rootBoundary?: string }) => Promise<{
+  analyzeDirectory: (dir: string, opts?: { skipIgnores?: boolean; rootBoundary?: string; maxFiles?: number }) => Promise<{
     results: Array<{ file: string; tests?: number; parseError?: string; issues: Array<{ line: number; rule: string; severity: string; message: string; fingerprint?: string; scenarioName?: string }> }>
     endpoints?: Array<{ verb: string; path: string; file?: string; line?: number; scenarioName?: string }>
   }>

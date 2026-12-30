@@ -9,17 +9,17 @@ import { commentedOutAssertion } from '../rules/commented-out-assertion.js'
 import { vacuousLoopAssertion } from '../rules/vacuous-loop-assertion.js'
 import { broadStatusAssertion } from '../rules/broad-status-assertion.js'
 import { extractReceiverTypes, extractTestCases, getTestCallback } from './playwright-model.js'
-import { isBodyStatusNode, isValidHttpStatus } from './playwright-api.js'
+import { extractCallContext, isBodyStatusNode, isPayloadSubject, isValidHttpStatus } from './http-status-match.js'
 import { isJsxFile } from './jsx.js'
 import type { TsProjectIndex } from './ts-project.js'
 import {
   buildParentMap,
+  countTestsInAst,
   getBooleanProp,
   getPropertyNode,
   getStringProp,
   getTestTitle,
   isExpectAssertionCall,
-  isTestCall,
   numericArrayLiteral,
   rootIdentifierName,
   sliceRange,
@@ -27,11 +27,16 @@ import {
   unwrapExpectPropertyAssertion,
   unwrapTs,
   urlFromArg,
+  walkActiveTests,
 } from './ts-ast-utils.js'
 
 const HTTP_METHOD_RE = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i
 const HEALTH_NAME = /\b(health|ping|liveness|readiness|alive|status page)\b/i
 const ACCEPTANCE_NAME = /\b(accepts?|accepted|allows?|allowed|boundary|boundaries|at (min|max)|minimum|maximum)\b/i
+const CYPRESS_SUITE_OR_TEST_RE = /\b(?:it|test|describe|context|specify|xdescribe|xcontext|xit|xtest)(?:\.[a-zA-Z_]\w*){0,3}[ \t]*\(/
+const CY_EQ_CHAINER_RE = /^(?:(?:to\.)?(?:be\.)?)?(?:eq|equal|eql|deep\.equal)$/
+const CY_ONE_OF_CHAINER_RE = /^(?:(?:to\.)?be\.)?oneOf$/
+const CY_FIND_BY_RE = /^find(?:All)?By[A-Z]/
 
 const ASSERTING_HELPER = /^(expect|assert|verify|ensure|should)([A-Z_]|$)|^to(Be|Have|Contain|Equal|Match)([A-Z_]|$)|^waitFor(?!Timeout\b)/
 const NAMED_ASSERTERS = new Set(['toPass'])
@@ -39,12 +44,28 @@ const CYPRESS_BUILTIN_ROOTS = new Set([
   'cy', 'Cypress', 'expect', 'assert', 'it', 'test', 'specify', 'describe', 'context',
   'console', 'Math', 'JSON', 'Date', 'Promise', 'Object', 'Array', 'String', 'Number'
 ])
+const CYPRESS_NON_ASSERTING_COMMANDS = new Set([
+  'visit', 'get', 'getAllLocalStorage', 'getAllSessionStorage', 'getAllCookies',
+  'click', 'dblclick', 'rightclick', 'type', 'clear', 'submit',
+  'wait', 'intercept', 'request', 'fixture', 'viewport', 'reload', 'go',
+  'log', 'task', 'exec', 'readFile', 'writeFile', 'screenshot',
+  'scrollTo', 'scrollIntoView', 'focus', 'blur', 'focused',
+  'check', 'uncheck', 'select', 'selectFile', 'trigger', 'hover',
+  'invoke', 'its', 'then', 'within', 'wrap', 'as', 'alias', 'spread', 'each', 'end',
+  'pause', 'debug', 'clock', 'tick', 'spy', 'stub',
+  'setCookie', 'getCookie', 'getCookies', 'clearCookie', 'clearCookies',
+  'clearLocalStorage', 'clearAllLocalStorage', 'clearAllSessionStorage', 'clearAllCookies',
+  'session', 'origin', 'url', 'title', 'location', 'hash', 'window', 'document', 'root', 'shadow',
+  'eq', 'first', 'last', 'find', 'filter', 'not', 'children', 'parent', 'parents', 'parentsUntil',
+  'siblings', 'next', 'nextAll', 'nextUntil', 'prev', 'prevAll', 'prevUntil', 'closest',
+  'press'
+])
 
 /** Detect Cypress test files by naming convention, import, or `cy.*` usage inside Mocha/Cypress tests. */
 export function looksLikeCypress(filePath: string, source: string): boolean {
   if (/\.cy\.[cm]?[jt]sx?$/i.test(filePath)) return true
   if (/(?:import\s+|from\s+|require\s*\(\s*)['"]cypress['"]/.test(source)) return true
-  return /\b(?:it|test|describe|context|specify)\s*\(/.test(source) && /\bcy\.[a-zA-Z_]/.test(source)
+  return CYPRESS_SUITE_OR_TEST_RE.test(source) && /\bcy\.[a-zA-Z_]/.test(source)
 }
 
 function calleeLeaf(call: TSESTree.CallExpression): string | null {
@@ -114,9 +135,9 @@ function parseCyRequestCall(
   let cur: TSESTree.CallExpression = call
   for (;;) {
     const p = parents.get(cur)
-    if (!p || p.type !== 'MemberExpression' || p.object !== cur) break
+    if (p?.type !== 'MemberExpression' || p.object !== cur) break
     const gp = parents.get(p)
-    if (!gp || gp.type !== 'CallExpression' || gp.callee !== p) break
+    if (gp?.type !== 'CallExpression' || gp.callee !== p) break
     cur = gp
     if (p.property.type === 'Identifier') {
       chainCalls.push({ method: p.property.name, call: cur })
@@ -169,6 +190,24 @@ function extractStatusFromExpectBlock(body: TSESTree.Node, source: string): {
           const { subject, negated } = chain
           const subjectText = sliceRange(source, subject)
           const arg0 = inner.arguments[0] ? unwrapTs(inner.arguments[0] as TSESTree.Node) : undefined
+          const arg1 = inner.arguments[1] ? unwrapTs(inner.arguments[1] as TSESTree.Node) : undefined
+
+          // expect(res).to.have.property('status', 401)
+          if (
+            matcher === 'property' &&
+            !isPayloadSubject(subject) &&
+            arg0?.type === 'Literal' &&
+            typeof arg0.value === 'string' &&
+            /^(status|statusCode)$/i.test(arg0.value)
+          ) {
+            assertsStatus = true
+            if (!negated && arg1?.type === 'Literal' && isValidHttpStatus(arg1.value)) {
+              status = status ?? arg1.value
+              if (arg1.value >= 200 && arg1.value < 300) hasSuccessStatus = true
+              if (arg1.value >= 400 && arg1.value < 600) hasErrorStatus = true
+            }
+            return
+          }
 
           if (['include', 'includes', 'contain', 'contains'].includes(matcher)) {
             const argText = sliceRange(source, arg0)
@@ -279,11 +318,11 @@ function analyzeCyRequestChain(req: CyRequestCall, source: string): {
         const isTopLevelStatusIts =
           itsPath.length === 1 && itsPath[0] !== null && /^(status|statusCode)$/i.test(itsPath[0])
         if (isTopLevelStatusIts) {
-          if (!isNegated && ['eq', 'equal', 'eql'].includes(chainer) && a1?.type === 'Literal' && isValidHttpStatus(a1.value)) {
+          if (!isNegated && CY_EQ_CHAINER_RE.test(chainer) && a1?.type === 'Literal' && isValidHttpStatus(a1.value)) {
             if (status === null) status = a1.value
             if (a1.value >= 200 && a1.value < 300) hasSuccessStatus = true
             if (a1.value >= 400 && a1.value < 600) hasErrorStatus = true
-          } else if (!isNegated && chainer === 'be.oneOf') {
+          } else if (!isNegated && CY_ONE_OF_CHAINER_RE.test(chainer)) {
             const nums = numericArrayLiteral(a1)
             const rep = nums ? normalizeHomogeneousStatusSet(nums) : null
             if (rep !== null) {
@@ -340,41 +379,47 @@ export function extractCypressEndpoints(source: string, filePath: string, prePar
 
   const out: EndpointCoverage[] = []
 
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node)) return
-      const callNode = node as TSESTree.CallExpression
-      const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
-      const callback = getTestCallback(callNode)
-      if (testName === null || !callback) return
+  walkActiveTests(ast, { includeSpecify: true }, callNode => {
+    const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
+    const callback = getTestCallback(callNode)
+    if (testName === null || !callback) return
 
-      const parents = buildParentMap(callback.body as TSESTree.Node)
-      const testSource = sliceRange(source, callback.body)
+    const parents = buildParentMap(callback.body as TSESTree.Node)
+    const reqs: CyRequestCall[] = []
 
-      simpleTraverse(callback.body as TSESTree.Node, {
-        enter(inner) {
-          if (inner.type !== 'CallExpression' || !isCyCall(inner, 'request')) return
-          const req = parseCyRequestCall(inner, parents, source)
-          if (!req) return
+    simpleTraverse(callback.body as TSESTree.Node, {
+      enter(inner) {
+        if (inner.type !== 'CallExpression' || !isCyCall(inner, 'request')) return
+        const req = parseCyRequestCall(inner, parents, source)
+        if (req) reqs.push(req)
+      }
+    })
 
-          const analyzed = analyzeCyRequestChain(req, source)
-          const kinds = classifyOutcome({
-            status: analyzed.status,
-            scenarioName: testName,
-            contextText: `${req.optionsText}\n${testSource}`
-          })
+    const callsForCtx = reqs.map(r => ({
+      node: r.node,
+      topNode: r.chainCalls.at(-1)?.call ?? r.node,
+      optionsText: r.optionsText,
+    }))
 
-          out.push({
-            verb: req.verb,
-            path: req.url,
-            file: filePath,
-            line: req.line,
-            scenarioName: testName,
-            via: 'direct',
-            kinds,
-            status: analyzed.status
-          })
-        }
+    for (let idx = 0; idx < reqs.length; idx++) {
+      const req = reqs[idx]
+      const analyzed = analyzeCyRequestChain(req, source)
+      const contextText = extractCallContext(callsForCtx[idx], callback.body as TSESTree.Node, source, callsForCtx)
+      const kinds = classifyOutcome({
+        status: analyzed.status,
+        scenarioName: testName,
+        contextText
+      })
+
+      out.push({
+        verb: req.verb,
+        path: req.url,
+        file: filePath,
+        line: req.line,
+        scenarioName: testName,
+        via: 'direct',
+        kinds,
+        status: analyzed.status
       })
     }
   })
@@ -383,14 +428,7 @@ export function extractCypressEndpoints(source: string, filePath: string, prePar
 }
 
 export function countCypressTests(ast: TSESTree.Program): number {
-  let count = 0
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node)) return
-      if (getTestTitle((node as TSESTree.CallExpression).arguments[0] as TSESTree.Node | undefined) !== null) count++
-    }
-  })
-  return count
+  return countTestsInAst(ast, { includeSpecify: true })
 }
 
 function isOnCyRequestChain(node: TSESTree.CallExpression): boolean {
@@ -457,7 +495,8 @@ function inspectCypressTest(
         }
       }
 
-      // .should(...) or .and(...)
+      // .should(...), .and(...), built-in asserting Cypress commands (cy.contains / cy.findBy*), and custom cy.* commands
+      const root = rootIdentifierName(inner)
       if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier') {
         const prop = callee.property.name
         if (prop === 'should' || prop === 'and') {
@@ -465,11 +504,24 @@ function inspectCypressTest(
           if (!isOnCyRequestChain(inner)) {
             nonRequestShouldPositions.push(pos)
           }
+        } else if (root === 'cy') {
+          if (prop === 'contains' || CY_FIND_BY_RE.test(prop)) {
+            hasAssertion = true
+            if (!isOnCyRequestChain(inner)) {
+              nonRequestShouldPositions.push(pos)
+            }
+          } else if (!CYPRESS_NON_ASSERTING_COMMANDS.has(prop)) {
+            if (ASSERTING_HELPER.test(prop) || NAMED_ASSERTERS.has(prop)) {
+              hasAssertion = true
+              hasHelperAssertion = true
+            } else {
+              callsProjectCode = true
+            }
+          }
         }
       }
 
       // expect(...) matcher or assert(...) / assert.<method>(...)
-      const root = rootIdentifierName(inner)
       if (root === 'assert' || isExpectAssertionCall(inner)) {
         hasAssertion = true
       }
@@ -616,25 +668,24 @@ export function parseCypressDetailed(
       issues.push(...tautologicalAssertion(node))
       issues.push(...broadStatusAssertion(node))
       issues.push(...swallowedError(node, parent as TSESTree.Node | undefined, source))
+    }
+  })
 
-      // Per-test Cypress no-assertion and status-only-success
-      if (isTestCall(node)) {
-        const callNode = node as TSESTree.CallExpression
-        const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
-        const callback = getTestCallback(callNode)
-        if (testName !== null && callback) {
-          const { noAssertionIssue, statusOnlyIssue } = inspectCypressTest(
-            callNode,
-            testName,
-            callback.body,
-            source,
-            tsIndex,
-            fileReceiverTypes
-          )
-          if (noAssertionIssue) issues.push(noAssertionIssue)
-          if (statusOnlyIssue) issues.push(statusOnlyIssue)
-        }
-      }
+  // Per-test Cypress no-assertion and status-only-success (pruning skipped suites & skipped tests)
+  walkActiveTests(ast, { includeSpecify: true }, callNode => {
+    const testName = getTestTitle(callNode.arguments[0] as TSESTree.Node | undefined)
+    const callback = getTestCallback(callNode)
+    if (testName !== null && callback) {
+      const { noAssertionIssue, statusOnlyIssue } = inspectCypressTest(
+        callNode,
+        testName,
+        callback.body,
+        source,
+        tsIndex,
+        fileReceiverTypes
+      )
+      if (noAssertionIssue) issues.push(noAssertionIssue)
+      if (statusOnlyIssue) issues.push(statusOnlyIssue)
     }
   })
 

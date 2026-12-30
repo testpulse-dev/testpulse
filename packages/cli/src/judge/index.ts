@@ -1,5 +1,4 @@
 import { createHash } from 'crypto'
-import { existsSync } from 'fs'
 import { mkdir, readFile, realpath, stat, writeFile } from 'fs/promises'
 import os from 'os'
 import path from 'path'
@@ -95,6 +94,9 @@ function listTests(source: string, filePath: string): Array<{ name: string; line
 
 export async function judgeFile(filePath: string, staticIssues: Issue[], opts: JudgeOptions): Promise<JudgedFile | null> {
   const st = await stat(filePath)
+  if (!st.isFile()) {
+    throw new Error(`File ${filePath} is not a regular file`)
+  }
   if (st.size > MAX_FILE_BYTES) {
     throw new Error(`File ${filePath} exceeds ${MAX_FILE_BYTES} byte limit`)
   }
@@ -122,16 +124,19 @@ export async function judgeFile(filePath: string, staticIssues: Issue[], opts: J
   const cacheInput = `${PROMPT_VERSION}|${provider}|${opts.model}|${untrustedSection}`
   const key = createHash('sha256').update(cacheInput).digest('hex')
   const cacheFile = opts.cacheDir ? path.join(opts.cacheDir, `${key}.json`) : null
-  if (cacheFile && existsSync(cacheFile)) {
+  if (cacheFile) {
     try {
-      const rawCached: unknown = JSON.parse(await readFile(cacheFile, 'utf-8'))
-      if (Array.isArray(rawCached)) {
-        const cached = validateEvaluations({ evaluations: rawCached })
-        if (cached.length > 0 && cached.length === rawCached.length) {
-          return { file: filePath, evaluations: attachLines(cached, safeTests), cached: true }
+      const cacheSt = await stat(cacheFile)
+      if (cacheSt.isFile() && cacheSt.size <= MAX_FILE_BYTES) {
+        const rawCached: unknown = JSON.parse(await readFile(cacheFile, 'utf-8'))
+        if (Array.isArray(rawCached)) {
+          const cached = validateEvaluations({ evaluations: rawCached })
+          if (cached.length > 0 && cached.length === rawCached.length) {
+            return { file: filePath, evaluations: attachLines(cached, safeTests), cached: true }
+          }
         }
       }
-    } catch { /* corrupt cache entry: fall through and re-judge */ }
+    } catch { /* missing or corrupt cache entry: fall through and re-judge */ }
   }
 
   const boundaryNonce = createBoundaryNonce()
@@ -144,8 +149,8 @@ export async function judgeFile(filePath: string, staticIssues: Issue[], opts: J
     baseUrl: opts.baseUrl,
     boundaryNonce
   })
-  if (cacheFile && evals.length > 0) {
-    await mkdir(opts.cacheDir!, { recursive: true })
+  if (opts.cacheDir && cacheFile && evals.length > 0) {
+    await mkdir(opts.cacheDir, { recursive: true })
     await writeFile(cacheFile, JSON.stringify(evals))
   }
   return { file: filePath, evaluations: attachLines(evals, safeTests), cached: false }

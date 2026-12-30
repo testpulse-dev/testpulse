@@ -507,47 +507,13 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
   let buffer = ''
   let bufferBytes = 0
   let discardUntilNewline = false
+  let pendingTail = ''
+  let pendingTailOffset = 0
   let pendingCount = 0
   let paused = false
   let ended = false
   let finished = false
   let pending = Promise.resolve()
-
-  const enqueueLine = (line: string) => {
-    if (!line.trim()) return
-    pendingCount++
-    if (pendingCount >= MAX_PENDING_REQUESTS && !paused) {
-      paused = true
-      input.pause()
-    }
-    pending = pending.then(async () => {
-      let parsed: JsonRpcRequest | undefined
-      try {
-        try {
-          parsed = JSON.parse(line) as JsonRpcRequest
-        } catch {
-          send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
-          return
-        }
-        try {
-          const res = await handleRpcMessage(parsed, { workspaceRoot, toolTimeoutMs })
-          if (res) send(res)
-        } catch (err) {
-          const message = redactSecrets(err instanceof Error ? err.message : String(err))
-          errOut.write(`testpulse mcp error: ${message}\n`)
-          if (parsed && typeof parsed === 'object' && parsed.id !== undefined) {
-            send({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Internal error' } })
-          }
-        }
-      } finally {
-        pendingCount--
-        if (paused && pendingCount < MAX_PENDING_REQUESTS && !ended) {
-          paused = false
-          input.resume()
-        }
-      }
-    })
-  }
 
   await new Promise<void>(resolve => {
     const finish = () => {
@@ -562,20 +528,84 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
       })
     }
 
-    input.setEncoding('utf-8')
-    input.on('data', (chunk: string) => {
-      let offset = 0
-      while (offset < chunk.length) {
-        const nl = chunk.indexOf('\n', offset)
+    const tryFinish = () => {
+      if (!ended || pendingTailOffset < pendingTail.length) return
+      if (!discardUntilNewline && buffer.trim()) {
+        const trailing = buffer
+        buffer = ''
+        bufferBytes = 0
+        enqueueLine(trailing)
+      } else {
+        buffer = ''
+        bufferBytes = 0
+      }
+      finish()
+    }
+
+    const enqueueLine = (line: string) => {
+      if (!line.trim()) return
+      pendingCount++
+      if (pendingCount >= MAX_PENDING_REQUESTS && !paused) {
+        paused = true
+        input.pause()
+      }
+      pending = pending.then(async () => {
+        let parsed: JsonRpcRequest | undefined
+        try {
+          try {
+            parsed = JSON.parse(line) as JsonRpcRequest
+          } catch {
+            send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+            return
+          }
+          try {
+            const res = await handleRpcMessage(parsed, { workspaceRoot, toolTimeoutMs })
+            if (res) send(res)
+          } catch (err) {
+            const message = redactSecrets(err instanceof Error ? err.message : String(err))
+            errOut.write(`testpulse mcp error: ${message}\n`)
+            if (parsed && typeof parsed === 'object' && parsed.id !== undefined) {
+              send({ jsonrpc: '2.0', id: parsed.id, error: { code: -32603, message: 'Internal error' } })
+            }
+          }
+        } finally {
+          pendingCount--
+          if (pendingTailOffset < pendingTail.length) {
+            drainTail()
+          } else if (paused && pendingCount < MAX_PENDING_REQUESTS && !ended) {
+            paused = false
+            input.resume()
+          } else if (ended) {
+            tryFinish()
+          }
+        }
+      })
+    }
+
+    const drainTail = () => {
+      while (pendingTailOffset < pendingTail.length) {
+        if (pendingCount >= MAX_PENDING_REQUESTS) {
+          if (!paused) {
+            paused = true
+            input.pause()
+          }
+          break
+        }
+
+        const nl = pendingTail.indexOf('\n', pendingTailOffset)
         if (discardUntilNewline) {
-          if (nl === -1) return
+          if (nl === -1) {
+            pendingTailOffset = pendingTail.length
+            break
+          }
           discardUntilNewline = false
-          offset = nl + 1
+          pendingTailOffset = nl + 1
           continue
         }
 
         if (nl === -1) {
-          const piece = chunk.slice(offset)
+          const piece = pendingTail.slice(pendingTailOffset)
+          pendingTailOffset = pendingTail.length
           bufferBytes += Buffer.byteLength(piece, 'utf-8')
           if (bufferBytes > MAX_LINE_BYTES) {
             buffer = ''
@@ -585,11 +615,11 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
           } else {
             buffer += piece
           }
-          return
+          break
         }
 
-        const piece = chunk.slice(offset, nl)
-        offset = nl + 1
+        const piece = pendingTail.slice(pendingTailOffset, nl)
+        pendingTailOffset = nl + 1
         const lineBytes = bufferBytes + Buffer.byteLength(piece, 'utf-8')
         if (lineBytes > MAX_LINE_BYTES) {
           buffer = ''
@@ -602,14 +632,45 @@ export async function startMcpStdioServer(opts: McpServerOptions = {}): Promise<
         bufferBytes = 0
         enqueueLine(line)
       }
+
+      if (pendingTailOffset >= pendingTail.length) {
+        pendingTail = ''
+        pendingTailOffset = 0
+        if (paused && pendingCount < MAX_PENDING_REQUESTS && !ended) {
+          paused = false
+          input.resume()
+        }
+        if (ended) tryFinish()
+      } else if (pendingTailOffset > 65_536) {
+        pendingTail = pendingTail.slice(pendingTailOffset)
+        pendingTailOffset = 0
+      }
+    }
+
+    input.setEncoding('utf-8')
+    input.on('data', (chunk: string) => {
+      if (pendingTailOffset >= pendingTail.length) {
+        pendingTail = chunk
+        pendingTailOffset = 0
+      } else {
+        if (pendingTailOffset > 0) {
+          pendingTail = pendingTail.slice(pendingTailOffset)
+          pendingTailOffset = 0
+        }
+        pendingTail += chunk
+      }
+      drainTail()
     })
     input.on('end', () => {
       ended = true
-      if (!discardUntilNewline && buffer.trim()) enqueueLine(buffer)
+      tryFinish()
+    })
+    input.on('error', () => {
+      pendingTail = ''
+      pendingTailOffset = 0
       buffer = ''
       bufferBytes = 0
       finish()
     })
-    input.on('error', finish)
   })
 }
