@@ -68,7 +68,7 @@ export async function runBaseline(argv: string[]): Promise<void> {
   if (values.prune === true) {
     let existing: BaselineFile | null
     try {
-      existing = await readBaselineFile(baselineFile)
+      existing = await readBaselineFile(baselineFile, explicitOutput ? undefined : { rootBoundary: root })
     } catch (err) {
       console.error(oneLine(redactSecrets(err instanceof Error ? err.message : String(err))))
       process.exit(2)

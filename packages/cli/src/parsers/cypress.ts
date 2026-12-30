@@ -68,6 +68,13 @@ const CYPRESS_ACTION_COMMANDS = new Set([
   'focus', 'blur', 'dblclick', 'rightclick', 'submit', 'selectFile'
 ])
 
+const CYPRESS_CHAIN_PASSTHROUGH_COMMANDS = new Set([
+  'first', 'last', 'eq', 'parent', 'parents', 'parentsUntil', 'closest',
+  'find', 'filter', 'scrollIntoView', 'children', 'siblings',
+  'next', 'nextAll', 'nextUntil', 'prev', 'prevAll', 'prevUntil',
+  'not', 'its', 'invoke', 'as', 'contains'
+])
+
 function cyRequestFailOnStatusCodeFalse(call: TSESTree.CallExpression): boolean {
   const arg0 = call.arguments[0] ? unwrapTs(call.arguments[0] as TSESTree.Node) : undefined
   return arg0?.type === 'ObjectExpression' && getBooleanProp(arg0, 'failOnStatusCode') === false
@@ -78,14 +85,22 @@ function isChainedIntoActionCommand(
   parents: WeakMap<TSESTree.Node, TSESTree.Node>
 ): boolean {
   let cur: TSESTree.Node = call
-  let p = parents.get(cur)
-  while (p && (p.type === 'ChainExpression' || p.type === 'TSNonNullExpression')) {
-    cur = p
-    p = parents.get(cur)
+  for (let steps = 0; steps < 20; steps++) {
+    let p = parents.get(cur)
+    while (p && (p.type === 'ChainExpression' || p.type === 'TSNonNullExpression')) {
+      cur = p
+      p = parents.get(cur)
+    }
+    if (p?.type !== 'MemberExpression' || p.object !== cur) return false
+    const nextProp = extractMemberPropName(p)
+    if (!nextProp) return false
+    if (CYPRESS_ACTION_COMMANDS.has(nextProp)) return true
+    if (!CYPRESS_CHAIN_PASSTHROUGH_COMMANDS.has(nextProp)) return false
+    const nextCall = parents.get(p)
+    if (nextCall?.type !== 'CallExpression' || nextCall.callee !== p) return false
+    cur = nextCall
   }
-  if (p?.type !== 'MemberExpression' || p.object !== cur) return false
-  const nextProp = extractMemberPropName(p)
-  return nextProp !== null && CYPRESS_ACTION_COMMANDS.has(nextProp)
+  return false
 }
 
 /** Detect Cypress test files by naming convention, import, or `cy.*` usage inside Mocha/Cypress tests. */

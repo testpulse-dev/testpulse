@@ -4,7 +4,7 @@ import { noHardWait } from '../rules/no-hard-wait.js'
 import { noAssertion } from '../rules/no-assertion.js'
 import { noCssSelector } from '../rules/no-css-selector.js'
 import { noGenericName } from '../rules/no-generic-name.js'
-import { collectPlaywrightVars, missingAwait } from '../rules/missing-await.js'
+import { createMissingAwaitContext, missingAwait } from '../rules/missing-await.js'
 import { playwrightTestOnly } from '../rules/playwright-test-only.js'
 import { playwrightConditionalInTest } from '../rules/playwright-conditional-in-test.js'
 import { playwrightHardcodedTimeout } from '../rules/playwright-hardcoded-timeout.js'
@@ -44,7 +44,7 @@ export function parsePlaywrightDetailed(
   })
 
   const fileReceiverTypes = extractReceiverTypes(ast)
-  const playwrightVars = collectPlaywrightVars(ast)
+  const missingAwaitCtx = createMissingAwaitContext(ast)
   const issues: Issue[] = []
 
   // Per-node rules — run on every active AST node, pruning entire skipped-describe subtrees
@@ -52,7 +52,7 @@ export function parsePlaywrightDetailed(
     issues.push(...noHardWait(node))
     issues.push(...noCssSelector(node))
     issues.push(...noGenericName(node))
-    issues.push(...missingAwait(node, parent, playwrightVars))
+    issues.push(...missingAwait(node, parent, missingAwaitCtx))
     issues.push(...playwrightTestOnly(node))
     issues.push(...playwrightHardcodedTimeout(node))
     issues.push(...tautologicalAssertion(node))

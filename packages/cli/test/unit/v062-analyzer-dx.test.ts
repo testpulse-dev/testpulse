@@ -12,6 +12,8 @@ import { parseJunitFile } from '../../src/junit.js'
 import { parsePlaywrightDetailed } from '../../src/parsers/playwright.js'
 import { analyzeSourceForPlayground } from '../../src/playground-engine.js'
 import { securityCoverageToSarif, toJson, toSarif, toSarifUri } from '../../src/reporter/sarif.js'
+import { securityCoverageToHtml, toHtml } from '../../src/reporter/html.js'
+import { securityCoverageToMarkdown, toMarkdown } from '../../src/reporter/markdown.js'
 import { RULE_REGISTRY } from '../../src/rule-registry.js'
 import { readBaselineFile } from '../../src/utils/baseline.js'
 import { loadConfig } from '../../src/utils/config.js'
@@ -841,4 +843,139 @@ test('R2 #9: analyse -v/--version, resolveDefaultTargetPath, rules category list
     const checkSyntax = spawnSync(process.execPath, ['--check', path.join(dir, 'index.js')], { encoding: 'utf-8', shell: false })
     assert.equal(checkSyntax.status, 0, `stripped JS syntax invalid: ${checkSyntax.stderr}\n${strippedJs}`)
   })
+})
+
+test('R2-polish #1/#6b/#6c/#6d: package.json test parity, baseline --prune rootBoundary, CJS require fixtures & depth cache, and HTML/Markdown redaction', async () => {
+  // #1: packages/cli/package.json test script cleans, compiles, and strips dist comments before running tests
+  const pkg = JSON.parse(await readFile(path.join(cliRoot, 'package.json'), 'utf-8')) as {
+    scripts: Record<string, string>
+  }
+  assert.equal(
+    pkg.scripts.test,
+    'node scripts/clean.mjs && tsc && node scripts/strip-dist-comments.mjs && node scripts/run-tests.mjs'
+  )
+
+  // #6b: baseline --prune rejects auto-discovered escaping symlink while explicit --output remains allowed
+  await withTempProject({
+    'outside/baseline.json': JSON.stringify({
+      version: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      count: 0,
+      entries: []
+    }),
+    'repo/e2e/a.spec.ts': "import { test, expect } from '@playwright/test'\ntest('ok', async () => { expect(1 + 1).toBe(2) })\n"
+  }, async (dir) => {
+    const repoDir = path.join(dir, 'repo')
+    const outsideFile = path.join(dir, 'outside', 'baseline.json')
+    const linkDir = path.join(repoDir, '.testpulse')
+    const linkFile = path.join(linkDir, 'baseline.json')
+    await mkdir(linkDir, { recursive: true })
+    await symlink(outsideFile, linkFile)
+
+    const autoPrune = runSrcCli(['baseline', 'e2e', '--prune'], repoDir)
+    assert.equal(autoPrune.code, 2, `auto-discovered symlink baseline --prune must exit 2, got ${autoPrune.code}: ${autoPrune.out} ${autoPrune.err}`)
+
+    const explicitPrune = runSrcCli(['baseline', 'e2e', '--prune', '--output', linkFile], repoDir)
+    assert.equal(explicitPrune.code, 0, `explicit --output baseline --prune must succeed: ${explicitPrune.out} ${explicitPrune.err}`)
+  })
+
+  // #6c: CommonJS require('./fixtures') AND 3-hop chain does not poison fixtureCache for shallower direct import
+  await withTempProject({
+    'pw-base.ts': "export { test, expect } from '@playwright/test'\n",
+    'f3.ts': "export { test, expect } from './pw-base'\n",
+    'f2.ts': "export { test, expect } from './f3'\n",
+    'f1.ts': "export { test, expect } from './f2'\n",
+    'cjs-base.js': "const pw = require('@playwright/test')\nmodule.exports = { test: pw.test, expect: pw.expect }\n",
+    'e2e/a-deep-chain.spec.ts': [
+      "import { test, expect } from '../f1'",
+      "test('3 hops away', async ({ checkoutPage }) => {",
+      '  await checkoutPage.open()',
+      '  expect(1).toBe(1)',
+      '})'
+    ].join('\n'),
+    'e2e/z-direct-f3.spec.ts': [
+      "import { test, expect } from '../f3'",
+      "test('direct f3 after deep chain', async ({ checkoutPage }) => {",
+      '  await checkoutPage.open()',
+      '  expect(1).toBe(1)',
+      '})'
+    ].join('\n'),
+    'e2e/z-direct-f2.spec.ts': [
+      "import { test, expect } from '../f2'",
+      "test('direct f2 after deep chain', async ({ checkoutPage }) => {",
+      '  await checkoutPage.open()',
+      '  expect(1).toBe(1)',
+      '})'
+    ].join('\n'),
+    'e2e/cjs.spec.js': [
+      "const { test, expect } = require('../cjs-base')",
+      "test('cjs fixture test', async ({ checkoutPage }) => {",
+      '  await checkoutPage.open()',
+      '  expect(1).toBe(1)',
+      '})'
+    ].join('\n')
+  }, async (dir) => {
+    const out = await analyzeDirectory(dir, { skipIgnores: true })
+    const names = out.results.map(r => path.basename(r.file)).sort()
+    assert.ok(names.includes('z-direct-f3.spec.ts'), `f3 must not be cache-poisoned by 3-hop chain, got ${JSON.stringify(names)}`)
+    assert.ok(names.includes('z-direct-f2.spec.ts'), `f2 must not be cache-poisoned by 3-hop chain, got ${JSON.stringify(names)}`)
+    assert.ok(names.includes('cjs.spec.js'), `CommonJS require('../cjs-base') must be recognized, got ${JSON.stringify(names)}`)
+  })
+
+  // #6d: html.ts & markdown.ts defense-in-depth redactSecrets on message, suggestion, scenarioName, parseError, and security coverage
+  const ghToken = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+  const rawResults = [{
+    file: '/repo/e2e/a.spec.ts',
+    issues: [{
+      rule: 'no-assertion',
+      severity: 'critical' as const,
+      message: `leaked ${ghToken}`,
+      suggestion: `remove ${ghToken}`,
+      scenarioName: `scenario ${ghToken}`,
+      line: 3
+    }],
+    parseError: `syntax fail near ${ghToken}`
+  }]
+  const scoreDetails = {
+    score: 50,
+    grade: 'D' as const,
+    version: 2,
+    tests: 1,
+    cleanFilesPercent: 0,
+    findingsPer100Tests: 100
+  }
+  const html = toHtml(rawResults, '/repo', 50, scoreDetails)
+  assert.ok(!html.includes(ghToken), 'toHtml must redact secrets across message/suggestion/scenarioName/parseError/data-search')
+  assert.ok(html.includes('[REDACTED]'))
+
+  const md = toMarkdown(rawResults, '/repo', 50, scoreDetails)
+  assert.ok(!md.includes(ghToken), 'toMarkdown must redact secrets across message/suggestion/scenarioName/parseError')
+  assert.ok(md.includes('\\[REDACTED\\]'))
+
+  const secRep = {
+    rows: [{
+      verb: 'GET',
+      path: '/orders',
+      secured: true,
+      applicable: { unauth: true, forbidden: false, 'cross-user': false, 'invalid-input': false },
+      covered: { unauth: false, forbidden: false, 'cross-user': false, 'invalid-input': false },
+      testedAt: [{ file: '/repo/e2e/a.spec.ts', line: 10, scenarioName: `uses ${ghToken}`, kinds: ['happy' as const] }]
+    }],
+    gaps: [{
+      check: 'missing-unauthenticated-test' as const,
+      severity: 'critical' as const,
+      verb: 'GET',
+      path: '/orders',
+      detail: `missing 401 for ${ghToken}`,
+      line: 10
+    }],
+    applicableChecks: 1,
+    satisfiedChecks: 0,
+    coveragePct: 0
+  }
+  const secHtml = securityCoverageToHtml(secRep, '/repo/openapi.yaml', '/repo')
+  assert.ok(!secHtml.includes(ghToken), 'securityCoverageToHtml must redact detail and scenarioName')
+  const secMd = securityCoverageToMarkdown(secRep)
+  assert.ok(!secMd.includes(ghToken), 'securityCoverageToMarkdown must redact detail')
 })

@@ -53,7 +53,7 @@ export interface McpTool {
 
 export interface McpFinding {
   tool: string
-  check: 'tool-poisoning' | 'hidden-characters' | 'excessive-permissions' | 'unconstrained-input' | 'missing-annotations' | 'no-contract-test' | 'tool-list-truncated'
+  check: 'tool-poisoning' | 'hidden-characters' | 'excessive-permissions' | 'unconstrained-input' | 'missing-annotations' | 'no-contract-test' | 'tool-list-truncated' | 'schema-truncated'
   severity: 'critical' | 'warning' | 'info'
   detail: string
 }
@@ -102,13 +102,14 @@ const ALWAYS_DANGEROUS_NAME = /(?:(?:^|[_-])(?:exec|eval|drop|kill)(?:$|[_-])|sh
 const READ_COMPATIBLE_RISKY_NAME = /(?:^|[_-])(?:query|evaluate)(?:$|[_-])/i
 const DESC_CONTRADICTS_READ_ONLY = /\b(write|writes|modify|modifies|mutate|mutates|update|updates|insert|inserts|delete|deletes|drop|drops|remove|removes|overwrite|overwrites|execute\s+(?:arbitrary|any\s+command|shell|commands?)|arbitrary\s+(?:command|code|shell))\b/i
 const NEGATED_CLAUSE_RE =
-  /\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never|cannot|can't|will\s+not|won't|must\s+not|mustn't|should\s+not|shouldn't|not\s+able\s+to|unable\s+to)\b[^,.:;!?\n\u2013\u2014]{0,200}?(?=\b(?:and|when|while|but|however|although|except|yet|though)\b|[,.:;!?\n\u2013\u2014]|$)/gi
+  /\b(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|never|cannot|can't|will\s+not|won't|must\s+not|mustn't|should\s+not|shouldn't|not\s+able\s+to|unable\s+to)\b[^,.:;!?()/\n\u2013\u2014]{0,200}?(?=\b(?:and|when|while|but|however|although|except|yet|though)\b|[,.:;!?()/\n\u2013\u2014]|$)/gi
 const FREEFORM_PARAM = /^(command|cmd|shell_command|script|code|sql|sql_query|query|path|file(path|name)?|file_path|directory|url|target_url|uri|expression)$/i
 const MAX_MCP_BYTES = 5 * 1024 * 1024
 const MAX_SCHEMA_DEPTH = 16
 const MAX_SCHEMA_VISITS = 5_000
 const MAX_TOOLS = 2_000
 const TRUNCATED_TOOL_COUNTS = new WeakMap<readonly McpTool[], number>()
+const TRUNCATED_SCHEMAS = new WeakSet<object>()
 
 function normaliseToolName(name: string): string {
   return name
@@ -235,6 +236,7 @@ export function buildMinimalStdioEnv(
 
 interface SchemaVisitBudget {
   visits: number
+  truncated?: boolean
 }
 
 function normaliseSchemaRecord(
@@ -244,7 +246,10 @@ function normaliseSchemaRecord(
 ): Record<string, McpToolSchemaProperty> {
   const out: Record<string, McpToolSchemaProperty> = {}
   for (const [k, v] of Object.entries(raw)) {
-    if (budget.visits >= MAX_SCHEMA_VISITS) break
+    if (budget.visits >= MAX_SCHEMA_VISITS) {
+      budget.truncated = true
+      break
+    }
     const child = normaliseSchema(v, depth + 1, budget)
     if (child) out[k] = child
   }
@@ -258,7 +263,10 @@ function normaliseSchemaArray(
 ): McpToolSchemaProperty[] {
   const out: McpToolSchemaProperty[] = []
   for (const item of raw) {
-    if (budget.visits >= MAX_SCHEMA_VISITS) break
+    if (budget.visits >= MAX_SCHEMA_VISITS) {
+      budget.truncated = true
+      break
+    }
     const child = normaliseSchema(item, depth + 1, budget)
     if (child) out.push(child)
   }
@@ -266,7 +274,11 @@ function normaliseSchemaArray(
 }
 
 function normaliseSchema(node: unknown, depth: number, budget: SchemaVisitBudget): McpToolSchemaProperty | undefined {
-  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || !isPlainObject(node)) return undefined
+  if (!isPlainObject(node)) return undefined
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS) {
+    budget.truncated = true
+    return undefined
+  }
   budget.visits++
   const out: McpToolSchemaProperty = {}
   if (typeof node.type === 'string') out.type = node.type
@@ -313,8 +325,12 @@ function normaliseTools(raw: unknown): McpTool[] {
     const tool: McpTool = { name: item.name }
     if (typeof item.description === 'string') tool.description = item.description
     if (isPlainObject(item.inputSchema)) {
-      const schema = normaliseSchema(item.inputSchema, 0, { visits: 0 })
-      if (schema) tool.inputSchema = schema
+      const schemaBudget: SchemaVisitBudget = { visits: 0 }
+      const schema = normaliseSchema(item.inputSchema, 0, schemaBudget)
+      if (schema) {
+        if (schemaBudget.truncated) TRUNCATED_SCHEMAS.add(schema)
+        tool.inputSchema = schema
+      }
     }
     if (isPlainObject(item.annotations)) {
       tool.annotations = {
@@ -332,7 +348,11 @@ function normaliseTools(raw: unknown): McpTool[] {
 }
 
 function collectStrings(value: unknown, out: string[], seen: WeakSet<object>, depth: number, budget: SchemaVisitBudget): void {
-  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || value == null) return
+  if (value == null) return
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS) {
+    budget.truncated = true
+    return
+  }
   if (typeof value === 'string') {
     budget.visits++
     out.push(value)
@@ -344,19 +364,31 @@ function collectStrings(value: unknown, out: string[], seen: WeakSet<object>, de
   budget.visits++
   if (Array.isArray(value)) {
     for (const item of value) {
-      if (budget.visits >= MAX_SCHEMA_VISITS) break
+      if (budget.visits >= MAX_SCHEMA_VISITS) {
+        budget.truncated = true
+        break
+      }
       collectStrings(item, out, seen, depth + 1, budget)
     }
     return
   }
-  for (const v of Object.values(value as Record<string, unknown>)) {
-    if (budget.visits >= MAX_SCHEMA_VISITS) break
-    collectStrings(v, out, seen, depth + 1, budget)
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (budget.visits >= MAX_SCHEMA_VISITS) {
+      budget.truncated = true
+      break
+    }
+    out.push(k)
+    if (typeof v !== 'string' && (v == null || typeof v !== 'object')) budget.visits++
+    else collectStrings(v, out, seen, depth + 1, budget)
   }
 }
 
 function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<object>, depth: number, budget: SchemaVisitBudget): void {
-  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS || !isPlainObject(schema)) return
+  if (!isPlainObject(schema)) return
+  if (depth > MAX_SCHEMA_DEPTH || budget.visits >= MAX_SCHEMA_VISITS) {
+    budget.truncated = true
+    return
+  }
   if (seen.has(schema)) return
   seen.add(schema)
   budget.visits++
@@ -369,15 +401,23 @@ function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<obje
   for (const mapKey of ['properties', '$defs', 'definitions'] as const) {
     const rec = schema[mapKey]
     if (isPlainObject(rec)) {
-      for (const prop of Object.values(rec)) {
-        if (budget.visits >= MAX_SCHEMA_VISITS) break
-        collectSchemaStrings(prop, out, seen, depth + 1, budget)
+      for (const [key, prop] of Object.entries(rec)) {
+        if (budget.visits >= MAX_SCHEMA_VISITS) {
+          budget.truncated = true
+          break
+        }
+        out.push(key)
+        if (isPlainObject(prop)) collectSchemaStrings(prop, out, seen, depth + 1, budget)
+        else budget.visits++
       }
     }
   }
   if (Array.isArray(schema.items)) {
     for (const item of schema.items) {
-      if (budget.visits >= MAX_SCHEMA_VISITS) break
+      if (budget.visits >= MAX_SCHEMA_VISITS) {
+        budget.truncated = true
+        break
+      }
       collectSchemaStrings(item, out, seen, depth + 1, budget)
     }
   } else if (isPlainObject(schema.items)) {
@@ -387,7 +427,10 @@ function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<obje
     const arr = schema[arrKey]
     if (Array.isArray(arr)) {
       for (const item of arr) {
-        if (budget.visits >= MAX_SCHEMA_VISITS) break
+        if (budget.visits >= MAX_SCHEMA_VISITS) {
+          budget.truncated = true
+          break
+        }
         collectSchemaStrings(item, out, seen, depth + 1, budget)
       }
     }
@@ -395,6 +438,18 @@ function collectSchemaStrings(schema: unknown, out: string[], seen: WeakSet<obje
   if (isPlainObject(schema.additionalProperties)) {
     collectSchemaStrings(schema.additionalProperties, out, seen, depth + 1, budget)
   }
+}
+
+function isUnconstrainedString(def: McpToolSchemaProperty, depth = 0): boolean {
+  if (depth > 4 || def.enum || def.const !== undefined || def.pattern || def.maxLength !== undefined) return false
+  if (def.type === 'string') return true
+  for (const key of ['anyOf', 'oneOf'] as const) {
+    const branches = def[key]
+    if (Array.isArray(branches) && branches.some(b => isPlainObject(b) && isUnconstrainedString(b, depth + 1))) {
+      return true
+    }
+  }
+  return false
 }
 
 export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[] {
@@ -416,8 +471,22 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
     const props = isPlainObject(t.inputSchema?.properties) ? t.inputSchema.properties : {}
     const texts: string[] = [t.name, desc]
     if (typeof t.annotations?.title === 'string') texts.push(t.annotations.title)
-    if (isPlainObject(t.inputSchema)) collectSchemaStrings(t.inputSchema, texts, new WeakSet<object>(), 0, { visits: 0 })
+    let schemaTruncated = false
+    if (isPlainObject(t.inputSchema)) {
+      const schemaBudget: SchemaVisitBudget = { visits: 0 }
+      collectSchemaStrings(t.inputSchema, texts, new WeakSet<object>(), 0, schemaBudget)
+      schemaTruncated = Boolean(schemaBudget.truncated || TRUNCATED_SCHEMAS.has(t.inputSchema))
+    }
     const blob = texts.join('\n')
+
+    if (schemaTruncated) {
+      out.push({
+        tool: t.name,
+        check: 'schema-truncated',
+        severity: 'critical',
+        detail: `Tool inputSchema exceeded inspection limits (depth > ${MAX_SCHEMA_DEPTH} or > ${MAX_SCHEMA_VISITS} nodes) — part of the schema was not inspected`
+      })
+    }
 
     const reasons = POISON_PATTERNS.filter(p => p.re.test(blob)).map(p => p.why)
     if (hasLongBase64Blob(blob)) reasons.push('long base64-like blob in description')
@@ -451,7 +520,7 @@ export function analyseTools(tools: McpTool[], testedText?: string): McpFinding[
 
     for (const [param, def] of Object.entries(props)) {
       if (!def || typeof def !== 'object') continue
-      if (FREEFORM_PARAM.test(param) && def.type === 'string' && !def.enum && !def.pattern && def.maxLength === undefined) {
+      if (FREEFORM_PARAM.test(param) && isUnconstrainedString(def)) {
         out.push({ tool: t.name, check: 'unconstrained-input', severity: 'warning', detail: `Parameter "${param}" is a free-form string with no enum/pattern/maxLength — injection / traversal surface` })
       }
     }

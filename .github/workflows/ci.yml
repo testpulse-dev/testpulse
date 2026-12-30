@@ -55,6 +55,7 @@ jobs:
         run: pnpm --filter testpulse run typecheck
       - name: Unit, end-to-end and corpus regression tests
         run: pnpm --filter testpulse run test
+      - run: pnpm --filter testpulse run build
       - name: Pack, install into an empty project and run it
         run: node scripts/check-package.mjs
 

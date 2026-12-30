@@ -2,6 +2,7 @@ import path from 'path'
 import { MIN_TESTS, type ScoreResult } from '../scoring.js'
 import type { SecurityCoverageReport, SecurityGap } from '../security/coverage.js'
 import type { AnalysisResult, IssueSeverity } from '../types.js'
+import { redactSecrets } from '../utils/redact.js'
 import type { JsonReportMeta } from './sarif.js'
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -423,13 +424,16 @@ export function toHtml(
       <div class="finding-list">
         ${flatFindings.map(({ rel, issue }) => {
           const line = Math.max(1, issue.line)
-          const searchHay = [rel, issue.rule, issue.category ?? '', issue.scenarioName ?? '', issue.message, issue.suggestion ?? ''].join(' ')
+          const message = redactSecrets(issue.message)
+          const suggestion = issue.suggestion ? redactSecrets(issue.suggestion) : undefined
+          const scenarioName = issue.scenarioName ? redactSecrets(issue.scenarioName) : undefined
+          const searchHay = [rel, issue.rule, issue.category ?? '', scenarioName ?? '', message, suggestion ?? ''].join(' ')
           const categoryTag = issue.category ? ` <span class="mono rule-tag">${escapeHtml(issue.category)}</span>` : ''
-          const scenarioHtml = issue.scenarioName
-            ? `<div class="scenario">Scenario: <strong>${escapeHtml(issue.scenarioName)}</strong></div>`
+          const scenarioHtml = scenarioName
+            ? `<div class="scenario">Scenario: <strong>${escapeHtml(scenarioName)}</strong></div>`
             : ''
-          const suggestionHtml = issue.suggestion
-            ? `<div class="suggestion">&rarr; ${escapeHtml(issue.suggestion)}</div>`
+          const suggestionHtml = suggestion
+            ? `<div class="suggestion">&rarr; ${escapeHtml(suggestion)}</div>`
             : ''
           return `<article class="finding" data-filter-item="1" data-severity="${escapeHtml(issue.severity)}" data-search="${escapeHtml(searchHay)}">
             <div class="finding-top">
@@ -438,7 +442,7 @@ export function toHtml(
               <span class="mono rule-tag">${escapeHtml(issue.rule)}</span>${categoryTag}
             </div>
             ${scenarioHtml}
-            <div class="message">${escapeHtml(issue.message)}</div>
+            <div class="message">${escapeHtml(message)}</div>
             ${suggestionHtml}
           </article>`
         }).join('\n        ')}
@@ -450,7 +454,7 @@ export function toHtml(
     : `<section class="card">
         <h2>Could Not Be Analysed (${failed.length})</h2>
         <ul class="parse-errors">
-          ${failed.map(r => `<li><span class="mono">${escapeHtml(toRelPath(rootDir, r.file))}</span>: ${escapeHtml(r.parseError ?? '')}</li>`).join('\n          ')}
+          ${failed.map(r => `<li><span class="mono">${escapeHtml(toRelPath(rootDir, r.file))}</span>: ${escapeHtml(redactSecrets(r.parseError ?? ''))}</li>`).join('\n          ')}
         </ul>
       </section>`
 
@@ -568,7 +572,7 @@ export function securityCoverageToHtml(
               const endpoint = `${row.verb} ${row.path}`
               const hints = row.testedAt.slice(0, 3).map(t => {
                 const rel = toRelPath(rootDir, t.file)
-                return `${rel}:${t.line} (${t.scenarioName})`
+                return `${rel}:${t.line} (${redactSecrets(t.scenarioName)})`
               })
               const extra = row.testedAt.length > 3 ? ` +${row.testedAt.length - 3} more` : ''
               const hintsHtml = hints.length > 0
@@ -604,7 +608,8 @@ export function securityCoverageToHtml(
         ${sortedGaps.map(gap => {
           const endpoint = `${gap.verb} ${gap.path}`
           const loc = gapLocation(gap, specRel, rootDir)
-          const searchHay = [gap.check, endpoint, gap.detail, loc].join(' ')
+          const detail = redactSecrets(gap.detail)
+          const searchHay = [gap.check, endpoint, detail, loc].join(' ')
           return `<article class="finding" data-filter-item="1" data-severity="${escapeHtml(gap.severity)}" data-search="${escapeHtml(searchHay)}">
             <div class="finding-top">
               <span class="badge badge-${escapeHtml(gap.severity)}">${escapeHtml(gap.severity)}</span>
@@ -612,7 +617,7 @@ export function securityCoverageToHtml(
               <span class="mono rule-tag">${escapeHtml(gap.check)}</span>
               <span class="mono rule-tag">${escapeHtml(loc)}</span>
             </div>
-            <div class="message">${escapeHtml(gap.detail)}</div>
+            <div class="message">${escapeHtml(detail)}</div>
           </article>`
         }).join('\n        ')}
       </div>

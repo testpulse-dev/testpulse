@@ -1147,3 +1147,132 @@ test('R2 #6: swallowed-error keeps expect(deleteOrder(1)).resolves.toBe(true).ca
   assert.equal(hits[0].severity, 'critical')
   assert.equal(hits[0].line, 5)
 })
+
+test('R2-polish #4: missing-await ignores browser-context evaluate callbacks and parameter-shadowed DOM vars while catching all stored-locator cases', () => {
+  const safeSrc = `
+    import { test, expect } from '@playwright/test'
+
+    function syncClickDom(btn: HTMLButtonElement) {
+      btn.click()
+      btn.focus()
+    }
+
+    const syncArrow = (el: HTMLElement, row: HTMLElement) => {
+      el.click()
+      row.focus()
+    }
+
+    test('browser evaluate callbacks and shadowed params produce 0 missing-await FPs', async ({ page, frame }) => {
+      const btn = page.getByRole('button', { name: 'Save' })
+      const el = page.locator('#target')
+      const row = page.getByRole('row').first()
+      await page.evaluate((el) => {
+        el.click()
+        el.focus()
+      })
+      await frame.evaluate(() => {
+        const node = document.querySelector('button')!
+        node.click()
+        node.focus()
+      })
+      await btn.evaluate((node) => {
+        node.click()
+        node.focus()
+      })
+      await row.evaluateAll((nodes) => {
+        nodes.forEach((n) => { n.click() })
+      })
+      await page.evaluateHandle((el) => {
+        el.focus()
+        return el
+      })
+      await page.$eval('#btn', (el) => {
+        el.click()
+        el.focus()
+      })
+      await page.$$eval('.item', (els) => {
+        els[0].click()
+      })
+      const items: HTMLButtonElement[] = []
+      items.forEach((btn) => {
+        btn.click()
+      })
+      syncClickDom(items[0])
+      syncArrow(items[0], items[0])
+      await expect(el).toBeVisible()
+    })
+  `
+  assert.deepEqual(
+    parsePlaywright(safeSrc, 'eval-and-shadow.spec.ts').filter(i => i.rule === 'missing-await'),
+    [],
+    'browser evaluate callbacks and shadowed params must not trigger missing-await'
+  )
+
+  const badStoredSrc = `
+    import { test, expect } from '@playwright/test'
+    test('all 10 stored-locator cases still fire critical missing-await', async ({ page, context }) => {
+      const tab = await context.newPage()
+      tab.goto('/checkout')
+      const upload = page.locator('input[type="file"]')
+      upload.setInputFiles('doc.pdf')
+      const modal = page.getByRole('dialog')
+      modal.isVisible()
+      const row = page.getByRole('row').first()
+      row.click()
+      const submitBtn = page.getByRole('button', { name: 'Submit' })
+      submitBtn.click()
+      const emailInput = page.locator('#email')
+      emailInput.fill('qa@example.com')
+      const childRow = row.filter({ hasText: 'Order #1' })
+      childRow.click()
+      const main = page.mainFrame()
+      main.goto('/frame')
+      const embedded = page.frameLocator('iframe')
+      embedded.click()
+      const card = page.getByTestId('card')
+      card.dblclick()
+      await expect(page.getByRole('main')).toBeVisible()
+    })
+  `
+  const badHits = parsePlaywright(badStoredSrc, 'stored-locators.spec.ts').filter(i => i.rule === 'missing-await')
+  assert.deepEqual(
+    badHits.map(h => h.line),
+    [5, 7, 9, 11, 13, 15, 17, 19, 21, 23]
+  )
+  assert.ok(badHits.every(h => h.severity === 'critical'))
+})
+
+test('R2-polish #6a: Cypress isChainedIntoActionCommand walks traversal/query commands before action while keeping .should/terminal intact', () => {
+  const src = `
+    describe('cypress chained action precision', () => {
+      it('cy.contains().first().click() stays critical no-assertion', () => {
+        cy.visit('/form')
+        cy.contains('Submit').first().click()
+      })
+      it('cy.contains() through traversal commands into click() stays critical no-assertion', () => {
+        cy.visit('/table')
+        cy.contains('Order #1').parent().closest('tr').find('button').eq(0).scrollIntoView().click()
+      })
+      it('cy.findByRole() through children().last().as().click() stays critical no-assertion', () => {
+        cy.visit('/list')
+        cy.findByRole('list').children().last().as('lastItem').click()
+      })
+      it('cy.contains().first().should() satisfies assertion', () => {
+        cy.visit('/form')
+        cy.contains('Submit').first().should('be.visible')
+      })
+      it('terminal cy.contains().first() satisfies assertion', () => {
+        cy.visit('/form')
+        cy.contains('Saved').first()
+      })
+    })
+  `
+  const out = parseCypressDetailed(src, 'chained-action.cy.ts')
+  const noAsserts = out.issues.filter(i => i.rule === 'no-assertion')
+  assert.equal(
+    noAsserts.length,
+    3,
+    `expected 3 critical no-assertion findings, got: ${noAsserts.map(i => `${i.severity}:${i.message}`).join(' | ')}`
+  )
+  assert.ok(noAsserts.every(i => i.severity === 'critical'))
+})

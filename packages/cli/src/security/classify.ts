@@ -32,6 +32,7 @@ function canStartRegex(text: string, slashIdx: number): boolean {
   while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j--
   if (j < 0) return true
   const ch = text[j]
+  if (ch === '<' && j === slashIdx - 1 && /[A-Za-z_>$]/.test(text[slashIdx + 1] ?? '')) return false
   if ('([=,;:!?&|+{}\n~^-*%<>'.includes(ch)) return true
   if (/[A-Za-z_$]/.test(ch)) {
     let start = j

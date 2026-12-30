@@ -113,7 +113,7 @@ const PW_BROKEN_SUFFIX_RE = /\.(?:spec|e2e|pw)\.[cm]?[jt]sx?$/i
 const E2E_ONLY_SUFFIX_RE = /\.(?:e2e|pw)\.[cm]?[jt]sx?$/i
 const PLAYWRIGHT_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]@playwright\/(?:test|experimental-ct-[\w-]+)['"]/
 const LOCAL_TEST_IMPORT_RE =
-  /import[ \t]+(?:type[ \t]+)?\{[^}'"]{1,300}\btest\b[^}'"]{0,300}\}[ \t]+from[ \t]+['"](\.\.?\/[^'"\r\n]{1,500})['"]/g
+  /import[ \t]+(?:type[ \t]+)?\{[^}'"]{1,300}\btest\b[^}'"]{0,300}\}[ \t]+from[ \t]+['"](\.\.?\/[^'"\r\n]{1,500})['"]|\b(?:const|let|var)[ \t]+(?:\{[^}'"]{1,300}\btest\b[^}'"]{0,300}\}|test)[ \t]*=[ \t]*require[ \t]*\([ \t]*['"](\.\.?\/[^'"\r\n]{1,500})['"][ \t]*\)/g
 const TESTING_LIBRARY_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]@testing-library\//
 const SUPERTEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"]supertest['"]/
 const VITEST_OR_JEST_IMPORT_RE = /(?:from\s+|require\s*\(\s*)['"](?:vitest|@jest\/globals)['"]/
@@ -161,50 +161,68 @@ async function readFileWithinLimit(absolutePath: string, size: number): Promise<
   }
 }
 
+const MAX_FIXTURE_DEPTH = 2
+
 async function isPlaywrightFixtureModule(
   filePath: string,
   boundaryReal: string | null,
   fixtureCache: Map<string, boolean>,
-  depth = 0
-): Promise<boolean> {
-  if (depth > 2 || /\.d\.[cm]?ts$/i.test(filePath) || hasSkippedSegment(filePath)) return false
+  depth = 0,
+  visiting = new Set<string>()
+): Promise<{ found: boolean; uncertain: boolean }> {
+  if (depth > MAX_FIXTURE_DEPTH) return { found: false, uncertain: true }
+  if (/\.d\.[cm]?ts$/i.test(filePath) || hasSkippedSegment(filePath)) return { found: false, uncertain: false }
   let candReal: string
   let size: number
   try {
     const st = await lstat(filePath)
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) return false
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FILE_BYTES) return { found: false, uncertain: false }
     candReal = await realpath(filePath)
-    if (boundaryReal !== null && !isInsideBoundary(candReal, boundaryReal)) return false
+    if (boundaryReal !== null && !isInsideBoundary(candReal, boundaryReal)) return { found: false, uncertain: false }
     size = st.size
   } catch {
-    return false
+    return { found: false, uncertain: false }
   }
   const cached = fixtureCache.get(candReal)
-  if (cached !== undefined) return cached
-  fixtureCache.set(candReal, false)
+  if (cached !== undefined) return { found: cached, uncertain: false }
+  if (visiting.has(candReal)) return { found: false, uncertain: true }
+  visiting.add(candReal)
 
-  const src = await readFileWithinLimit(filePath, size)
-  if (src === null) return false
-  const clean = stripCommentsForClassification(src)
-  if (PLAYWRIGHT_IMPORT_RE.test(clean)) {
-    fixtureCache.set(candReal, true)
-    return true
-  }
-  if (depth < 2) {
+  try {
+    const src = await readFileWithinLimit(filePath, size)
+    if (src === null) {
+      fixtureCache.set(candReal, false)
+      return { found: false, uncertain: false }
+    }
+    const clean = stripCommentsForClassification(src)
+    if (PLAYWRIGHT_IMPORT_RE.test(clean)) {
+      fixtureCache.set(candReal, true)
+      return { found: true, uncertain: false }
+    }
     const re = new RegExp(RELATIVE_IMPORT_RE.source, 'g')
     let match: RegExpExecArray | null
+    let uncertain = false
     while ((match = re.exec(clean)) !== null) {
       const spec = match[1] ?? match[2] ?? match[3]
       if (!spec) continue
+      if (depth >= MAX_FIXTURE_DEPTH) {
+        uncertain = true
+        break
+      }
       for (const nextCand of candidateTargetsForSpecifier(filePath, spec)) {
-        if (await isPlaywrightFixtureModule(nextCand, boundaryReal, fixtureCache, depth + 1)) {
+        const sub = await isPlaywrightFixtureModule(nextCand, boundaryReal, fixtureCache, depth + 1, visiting)
+        if (sub.found) {
           fixtureCache.set(candReal, true)
-          return true
+          return { found: true, uncertain: false }
         }
+        if (sub.uncertain) uncertain = true
       }
     }
+    if (!uncertain) fixtureCache.set(candReal, false)
+    return { found: false, uncertain }
+  } finally {
+    visiting.delete(candReal)
   }
-  return false
 }
 
 async function importsPlaywrightFixture(
@@ -216,10 +234,10 @@ async function importsPlaywrightFixture(
   const re = new RegExp(LOCAL_TEST_IMPORT_RE.source, 'g')
   let match: RegExpExecArray | null
   while ((match = re.exec(codeNoComments)) !== null) {
-    const spec = match[1]
+    const spec = match[1] ?? match[2]
     if (!spec) continue
     for (const candidate of candidateTargetsForSpecifier(absolutePath, spec)) {
-      if (await isPlaywrightFixtureModule(candidate, boundaryReal, fixtureCache)) return true
+      if ((await isPlaywrightFixtureModule(candidate, boundaryReal, fixtureCache)).found) return true
     }
     if (/fixture/i.test(spec) && PLAYWRIGHT_POM_FIXTURE_RE.test(codeNoComments)) {
       return true

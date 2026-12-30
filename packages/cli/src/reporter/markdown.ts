@@ -2,6 +2,7 @@ import path from 'path'
 import { MIN_TESTS, type ScoreResult } from '../scoring.js'
 import type { SecurityCoverageReport } from '../security/coverage.js'
 import type { AnalysisResult, IssueSeverity } from '../types.js'
+import { redactSecrets } from '../utils/redact.js'
 import type { JsonReportMeta } from './sarif.js'
 
 const MAX_FINDING_ROWS = 200
@@ -74,10 +75,13 @@ export function toMarkdown(
     const shown = flatFindings.slice(0, MAX_FINDING_ROWS)
     for (const { rel, issue } of shown) {
       const line = Math.max(1, issue.line)
-      const msg = issue.scenarioName
-        ? `[${escapeMdCell(issue.scenarioName)}] ${escapeMdCell(issue.message)}`
-        : escapeMdCell(issue.message)
-      const suggestion = issue.suggestion ? escapeMdCell(issue.suggestion) : '—'
+      const message = redactSecrets(issue.message)
+      const scenarioName = issue.scenarioName ? redactSecrets(issue.scenarioName) : undefined
+      const suggestionText = issue.suggestion ? redactSecrets(issue.suggestion) : undefined
+      const msg = scenarioName
+        ? `[${escapeMdCell(scenarioName)}] ${escapeMdCell(message)}`
+        : escapeMdCell(message)
+      const suggestion = suggestionText ? escapeMdCell(suggestionText) : '—'
       lines.push(
         `| ${escapeMdCell(issue.severity)} | \`${escapeMdCell(rel)}\` | ${line} | \`${escapeMdCell(issue.rule)}\` | ${msg} | ${suggestion} |`
       )
@@ -93,7 +97,7 @@ export function toMarkdown(
     lines.push(`### Could Not Be Analysed (${failed.length})`)
     lines.push('')
     for (const r of failed) {
-      lines.push(`- \`${escapeMdCell(toRelPath(rootDir, r.file))}\`: ${escapeInlineMd(r.parseError ?? '')}`)
+      lines.push(`- \`${escapeMdCell(toRelPath(rootDir, r.file))}\`: ${escapeInlineMd(redactSecrets(r.parseError ?? ''))}`)
     }
     lines.push('')
   }
@@ -163,7 +167,7 @@ export function securityCoverageToMarkdown(
     lines.push('| --- | --- | --- | --- |')
     for (const g of gaps.slice(0, MAX_FINDING_ROWS)) {
       lines.push(
-        `| ${escapeMdCell(g.severity)} | \`${escapeMdCell(g.check)}\` | \`${escapeMdCell(`${g.verb} ${g.path}`)}\` | ${escapeMdCell(g.detail)} |`
+        `| ${escapeMdCell(g.severity)} | \`${escapeMdCell(g.check)}\` | \`${escapeMdCell(`${g.verb} ${g.path}`)}\` | ${escapeMdCell(redactSecrets(g.detail))} |`
       )
     }
     if (gaps.length > MAX_FINDING_ROWS) {

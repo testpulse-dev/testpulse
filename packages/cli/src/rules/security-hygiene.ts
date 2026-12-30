@@ -401,6 +401,7 @@ export const realLookingPii: LineRule = (line, lineNo) => {
 
 const OUTPUT_CALL_OPEN = /\b(?:console\.(?:log|info|debug|warn|error)|print|System\.out\.println|testInfo\.attach|karate\.log)\s*\(/g
 const KARATE_PRINT_PREFIX = /^\*\s+print\b/i
+const SENSITIVE_HINT = /token|auth|bearer|passw|secret|api|cookie/i
 const SENSITIVE_WORD = /\b(?:token|authorization|auth(?:\s*|[_-])headers?|bearer|password|passwd|secret|api(?:\s*|[_-])key|cookie)\b/i
 const SENSITIVE_LABEL = /^\s*(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]?\s*$/i
 const SENSITIVE_PREFIX_LABEL = /\b(?:token|authorization|bearer|password|passwd|secret|api[_-]?key|cookie)\s*[:=]\s*$/i
@@ -409,7 +410,7 @@ const NON_SECRET_IDENT_CASE = /^(?:has|is|no|missing|invalid|expired)[A-Z_]|(?:C
 const NON_SECRET_IDENT_SNAKE = /^(?:has|is|no|missing|invalid|expired)_|_(?:count|length|len|size|exists|present|valid|required|error|status|code|input|field|button|btn|label|locator|element|selector|form|modal|toggle|icon|placeholder|endpoint|url|uri|path|route|name|type|expiry|expires_at|ttl)$/i
 const NON_DYNAMIC_KEYWORDS = /\b(?:true|false|null|undefined|await|typeof|void|new)\b/g
 
-function extractParenArgs(line: string, start: number): string {
+function extractParenArgs(line: string, start: number): { args: string; endIdx: number } {
   let depth = 1
   let quote: string | null = null
   let i = start
@@ -429,11 +430,11 @@ function extractParenArgs(line: string, start: number): string {
     if (ch === '(') depth++
     else if (ch === ')') {
       depth--
-      if (depth === 0) return line.slice(start, i)
+      if (depth === 0) return { args: line.slice(start, i), endIdx: i + 1 }
     }
     i++
   }
-  return line.slice(start)
+  return { args: line.slice(start), endIdx: line.length }
 }
 
 function extractAllOutputArgs(line: string, trimmed: string): string[] {
@@ -444,12 +445,17 @@ function extractAllOutputArgs(line: string, trimmed: string): string[] {
   OUTPUT_CALL_OPEN.lastIndex = 0
   let m: RegExpExecArray | null
   while ((m = OUTPUT_CALL_OPEN.exec(line)) !== null) {
-    calls.push(extractParenArgs(line, m.index + m[0].length))
+    const { args, endIdx } = extractParenArgs(line, m.index + m[0].length)
+    calls.push(args)
+    OUTPUT_CALL_OPEN.lastIndex = endIdx
   }
   return calls
 }
 
 function analyzeOutputArgs(args: string): { nonLiteral: string; literals: string[]; hasInterpolation: boolean } {
+  if (!args.includes("'") && !args.includes('"') && !args.includes('`')) {
+    return { nonLiteral: args, literals: [], hasInterpolation: false }
+  }
   let nonLiteral = ''
   const literals: string[] = []
   let hasInterpolation = false
@@ -533,6 +539,7 @@ function isNonSecretIdentifier(ident: string): boolean {
 }
 
 function hasSensitiveIdentifier(expr: string): boolean {
+  if (!SENSITIVE_HINT.test(expr)) return false
   for (const m of expr.matchAll(/[A-Za-z_$][\w$-]*/g)) {
     const ident = m[0]
     if (isNonSecretIdentifier(ident)) continue
@@ -554,9 +561,9 @@ export const secretInTestOutput: LineRule = (line, lineNo) => {
   const argList = extractAllOutputArgs(line, trimmed)
   for (const args of argList) {
     const { nonLiteral, literals, hasInterpolation } = analyzeOutputArgs(args)
-    const hasDynamicExpr = hasInterpolation || /[A-Za-z_$][\w$]*/.test(nonLiteral.replace(NON_DYNAMIC_KEYWORDS, ' '))
-    if (!hasDynamicExpr) continue
-    if (!hasSensitiveIdentifier(nonLiteral) && !literals.some(isSensitiveLiteralLabel)) continue
+    const hasSensitiveIdent = hasSensitiveIdentifier(nonLiteral)
+    if (!hasSensitiveIdent && !literals.some(isSensitiveLiteralLabel)) continue
+    if (!hasSensitiveIdent && !hasInterpolation && !/[A-Za-z_$][\w$]*/.test(nonLiteral.replace(NON_DYNAMIC_KEYWORDS, ' '))) continue
     return [{
       rule: 'secret-in-test-output',
       severity: 'warning',
