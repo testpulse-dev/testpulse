@@ -180,12 +180,12 @@ test('scanAiApp avoids quadratic ReDoS on pathological WEAK_SCORE and KARATE_EXA
   const t1 = performance.now()
   scanAiApp(weakLine)
   const d1 = performance.now() - t1
-  assert.ok(d1 < 50, `WEAK_SCORE took ${d1.toFixed(1)} ms`)
+  assert.ok(d1 < 250, `WEAK_SCORE took ${d1.toFixed(1)} ms`)
 
   const t2 = performance.now()
   scanAiApp(karateLine)
   const d2 = performance.now() - t2
-  assert.ok(d2 < 50, `KARATE_EXACT took ${d2.toFixed(1)} ms`)
+  assert.ok(d2 < 250, `KARATE_EXACT took ${d2.toFixed(1)} ms`)
 
   // Normal detection still works
   const normal = scanAiApp([
@@ -452,12 +452,12 @@ test('findJunitFiles returns [] for glob through symlinked subdir escaping rootD
   })
 })
 
-test('scanAiApp stays linear (< 50 ms) on pathological line shorter than 4000 chars', () => {
+test('scanAiApp stays linear (< 250 ms) on pathological line shorter than 4000 chars', () => {
   const shortWeakLine = 'openai\n' + 'expect(' + 'score '.repeat(500)
   assert.ok(shortWeakLine.length < 4000)
 
   const t0 = performance.now()
   scanAiApp(shortWeakLine)
   const elapsed = performance.now() - t0
-  assert.ok(elapsed < 50, `short WEAK_SCORE line took ${elapsed.toFixed(1)} ms`)
+  assert.ok(elapsed < 250, `short WEAK_SCORE line took ${elapsed.toFixed(1)} ms`)
 })

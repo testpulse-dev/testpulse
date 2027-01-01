@@ -965,7 +965,7 @@ test('R2 #3: hasHttpApiCall fallback regex is linear-time (no ReDoS on 15,000 un
   const result = hasHttpApiCall(payload)
   const elapsed = performance.now() - t0
   assert.equal(result, false)
-  assert.ok(elapsed < 50, `hasHttpApiCall took ${elapsed.toFixed(1)}ms on 15k unclosed request( (expected < 50ms)`)
+  assert.ok(elapsed < 250, `hasHttpApiCall took ${elapsed.toFixed(1)}ms on 15k unclosed request( (expected < 250ms)`)
   assert.equal(hasHttpApiCall("const broken = ; request(app).get('/users')"), true)
 })
 

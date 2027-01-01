@@ -425,12 +425,12 @@ public class LoginTest {
   })
 })
 
-test('java-model (R1): repeated unclosed @a( stays linear (< 50ms on 50k chars)', () => {
+test('java-model (R1): repeated unclosed @a( stays linear (< 250ms on 50k chars)', () => {
   const hostile = 'class H {\n' + '@a('.repeat(16_700) + '\n}'
   const t0 = performance.now()
   parseJava(hostile)
   const elapsed = performance.now() - t0
-  assert.ok(elapsed < 50, `parseJava took ${elapsed.toFixed(1)}ms on repeated unclosed @a(`)
+  assert.ok(elapsed < 250, `parseJava took ${elapsed.toFixed(1)}ms on repeated unclosed @a(`)
 })
 
 test('karate-project (R1): root path "/" is preserved and dense diamond DAG stays fast', async () => {

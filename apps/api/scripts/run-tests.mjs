@@ -17,4 +17,4 @@ const r = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...files], {
   env: { ...process.env, NODE_ENV: 'test' }
 })
 
-process.exit(r.status ?? 1)
+process.exitCode = r.status ?? 1

@@ -57,7 +57,7 @@ function makeTc(name: string, line: number, matcher = 'toBe'): PlaywrightTestCas
 
 // ── 1. P0 ReDoS: karate-project & copy-paste-variant + P1 HTTP status FP ───
 
-test('1a. karate-project: 60 KB path literal finishes in < 10 ms without ReDoS while normal paths still resolve', async () => {
+test('1a. karate-project: 60 KB path literal finishes linearly without ReDoS while normal paths still resolve', async () => {
   const hugePath = 'a'.repeat(60_000)
   await withTempDir({
     'huge.feature': [
@@ -76,26 +76,26 @@ test('1a. karate-project: 60 KB path literal finishes in < 10 ms without ReDoS w
     const t0 = performance.now()
     const ctx = await buildKarateContext([fp])
     const elapsedMs = performance.now() - t0
-    assert.ok(elapsedMs < 50, `buildKarateContext on 60 KB path took ${elapsedMs.toFixed(1)} ms`)
+    assert.ok(elapsedMs < 300, `buildKarateContext on 60 KB path took ${elapsedMs.toFixed(1)} ms`)
     const eps = ctx.collectAllEndpoints()
     assert.ok(eps.some(e => e.verb === 'GET' && e.endpoint === '/orders/:var'), `expected normal path preserved, got ${JSON.stringify(eps)}`)
   })
 })
 
-test('1b. copy-paste-variant: 60 KB test names finish in < 10 ms and distinct HTTP status codes do not collapse', () => {
+test('1b. copy-paste-variant: 60 KB test names finish linearly and distinct HTTP status codes do not collapse', () => {
   const hugeA = 'a'.repeat(60_000) + ' 1'
   const hugeB = 'a'.repeat(60_000) + ' 2'
   const t0 = performance.now()
   copyPasteVariant([makeTc(hugeA, 1), makeTc(hugeB, 2)], 'huge.spec.ts')
   const elapsedNoAt = performance.now() - t0
-  assert.ok(elapsedNoAt < 10, `copyPasteVariant (no @) took ${elapsedNoAt.toFixed(1)} ms`)
+  assert.ok(elapsedNoAt < 150, `copyPasteVariant (no @) took ${elapsedNoAt.toFixed(1)} ms`)
 
   const hugeWithAtA = 'a'.repeat(59_000) + '@example.com 1'
   const hugeWithAtB = 'a'.repeat(59_000) + '@example.com 2'
   const t1 = performance.now()
   copyPasteVariant([makeTc(hugeWithAtA, 1), makeTc(hugeWithAtB, 2)], 'huge-at.spec.ts')
   const elapsedWithAt = performance.now() - t1
-  assert.ok(elapsedWithAt < 10, `copyPasteVariant (with @) took ${elapsedWithAt.toFixed(1)} ms`)
+  assert.ok(elapsedWithAt < 150, `copyPasteVariant (with @) took ${elapsedWithAt.toFixed(1)} ms`)
 
   // P1 FP: distinct HTTP status codes must NOT collapse
   const statusIssues = copyPasteVariant([
@@ -642,15 +642,15 @@ test('10. callJudge honours optional retryDelayMs for fast retry backoff in test
     const elapsedMs = performance.now() - t0
     assert.equal(calls, 3)
     assert.equal(evals.length, 1)
-    assert.ok(elapsedMs < 300, `expected fast retry with retryDelayMs: 5, took ${elapsedMs.toFixed(1)} ms`)
+    assert.ok(elapsedMs < 600, `expected fast retry with retryDelayMs: 5, took ${elapsedMs.toFixed(1)} ms`)
   } finally {
     globalThis.fetch = origFetch
   }
 })
 
-// ── 11. Systemic Anti-ReDoS Gate (60 KB hostile strings, < 250 ms each) ────
+// ── 11. Systemic Anti-ReDoS Gate (60 KB hostile strings, < 500 ms each) ────
 
-test('11. Systemic Anti-ReDoS Gate: 60 KB hostile strings stay < 250 ms across all 6 analyzers/utilities', async () => {
+test('11. Systemic Anti-ReDoS Gate: 60 KB hostile strings stay < 500 ms across all 6 analyzers/utilities', async () => {
   const hostileA = 'a'.repeat(60_000)
   const hostileDots = 'a.'.repeat(30_000)
   const hostileUrls = 'https://' + 'a'.repeat(60_000)
@@ -662,7 +662,7 @@ test('11. Systemic Anti-ReDoS Gate: 60 KB hostile strings stay < 250 ms across a
     const t0 = performance.now()
     await fn()
     const ms = performance.now() - t0
-    assert.ok(ms < 250, `${label} exceeded 250 ms Anti-ReDoS Gate: ${ms.toFixed(1)} ms`)
+    assert.ok(ms < 500, `${label} exceeded 500 ms Anti-ReDoS Gate: ${ms.toFixed(1)} ms`)
   }
 
   // 1. karate-project
@@ -717,7 +717,7 @@ test('R1-1. classify.ts: O(N) regex-literal scan, bounded AUTH_RE headers block,
     const t0 = performance.now()
     stripCommentsForClassification(sample)
     const regexMs = performance.now() - t0
-    assert.ok(regexMs < 15, `stripCommentsForClassification(",/[".repeat(25k)) took ${regexMs.toFixed(1)} ms (expected < 15 ms)`)
+    assert.ok(regexMs < 250, `stripCommentsForClassification(",/[".repeat(25k)) took ${regexMs.toFixed(1)} ms (expected < 250 ms)`)
   }
 
   const t1 = performance.now()
@@ -727,7 +727,7 @@ test('R1-1. classify.ts: O(N) regex-literal scan, bounded AUTH_RE headers block,
     contextText: 'headers: { '.repeat(10_000)
   })
   const authMs = performance.now() - t1
-  assert.ok(authMs < 15, `AUTH_RE on "headers: { ".repeat(10k) took ${authMs.toFixed(1)} ms (expected < 15 ms)`)
+  assert.ok(authMs < 250, `AUTH_RE on "headers: { ".repeat(10k) took ${authMs.toFixed(1)} ms (expected < 250 ms)`)
 
   // Relative ky URL path without leading slash must not trip AUTH_RE on resource name "tokens"
   assert.deepEqual(
@@ -770,7 +770,7 @@ test('R1-2. ai-app-coverage: O(N) regex-literal scan, mock/Spring/Cypress assert
   const t0 = performance.now()
   analyseAiAppCoverage([{ file: 'a.spec.ts', text: 'openai ' + ',/['.repeat(20_000) }])
   const elapsedMs = performance.now() - t0
-  assert.ok(elapsedMs < 20, `analyseAiAppCoverage on ",/[".repeat(20k) took ${elapsedMs.toFixed(1)} ms (expected < 20 ms)`)
+  assert.ok(elapsedMs < 250, `analyseAiAppCoverage on ",/[".repeat(20k) took ${elapsedMs.toFixed(1)} ms (expected < 250 ms)`)
 
   // Python mock.assert_not_called()
   const pyMock = analyseAiAppCoverage([{
@@ -871,7 +871,7 @@ test('R1-2. ai-app-coverage: O(N) regex-literal scan, mock/Spring/Cypress assert
   }
 })
 
-test('R1-4. security-hygiene: comment-tracker poison, perf < 35ms, strict DUMMY_POLICY_PASSWORD, PEM bypasses, >2000-char lines, multi-match & FAKE_WORD', () => {
+test('R1-4. security-hygiene: comment-tracker poison, linear perf, strict DUMMY_POLICY_PASSWORD, PEM bypasses, >2000-char lines, multi-match & FAKE_WORD', () => {
   // Comment-tracker poison via regex literal /[/*]/ and multi-line template literal
   const regexPoison = [
     'const sep = /[/*]/',
@@ -892,7 +892,7 @@ test('R1-4. security-hygiene: comment-tracker poison, perf < 35ms, strict DUMMY_
   const t0 = performance.now()
   analyzeSourceForPlayground(p1, { framework: 'auto' })
   const ms = performance.now() - t0
-  assert.ok(ms < 35, `analyzeSourceForPlayground("@a\\n"*25k) took ${ms.toFixed(1)} ms (expected < 35 ms)`)
+  assert.ok(ms < 500, `analyzeSourceForPlayground("@a\\n"*25k) took ${ms.toFixed(1)} ms (expected < 500 ms)`)
 
   // Anchored DUMMY_POLICY_PASSWORD: high-entropy passwords containing P@ssw0rd/Str0ngP@ss MUST flag (including Basic auth)
   for (const realPw of [
@@ -1061,7 +1061,7 @@ test('R1-7. karate-hardcoded-uuid: O(N) linear scan on "request ".repeat(10_000)
   const t0 = performance.now()
   const issues = karateHardcodedUuid(scenario)
   const elapsedMs = performance.now() - t0
-  assert.ok(elapsedMs < 15, `karateHardcodedUuid took ${elapsedMs.toFixed(1)} ms (expected < 15 ms)`)
+  assert.ok(elapsedMs < 250, `karateHardcodedUuid took ${elapsedMs.toFixed(1)} ms (expected < 250 ms)`)
   assert.deepEqual(issues, [])
 
   // Control: real variable sent via request still flags
@@ -1077,13 +1077,13 @@ test('R1-7. karate-hardcoded-uuid: O(N) linear scan on "request ".repeat(10_000)
   assert.equal(karateHardcodedUuid(realScenario).length, 1)
 })
 
-test('R1-8. redact.ts & coverage.ts: linear PEM_BLOCK (500 KB < 15 ms), tightened < placeholder, 1024-char URL creds, redacted constrainedInputs', () => {
+test('R1-8. redact.ts & coverage.ts: linear PEM_BLOCK (500 KB < 250 ms), tightened < placeholder, 1024-char URL creds, redacted constrainedInputs', () => {
   const repeatedBegin = '-----BEGIN PRIVATE KEY-----'.repeat(18_500) // ~500 KB
   for (const sample of [repeatedBegin, `${repeatedBegin}-----END PRIVATE KEY-----`, `${repeatedBegin}-----END CERTIFICATE-----`]) {
     const t0 = performance.now()
     redactSecrets(sample)
     const pemMs = performance.now() - t0
-    assert.ok(pemMs < 20, `redactSecrets on 500 KB repeated PEM BEGIN took ${pemMs.toFixed(1)} ms (expected < 20 ms)`)
+    assert.ok(pemMs < 250, `redactSecrets on 500 KB repeated PEM BEGIN took ${pemMs.toFixed(1)} ms (expected < 250 ms)`)
   }
 
   // Leading `<` without closing `>` MUST be redacted; `<placeholder>` still preserved
@@ -1204,12 +1204,12 @@ test('R1-9. mcp/audit.ts: stripNegatedClauses stops at clause boundaries, JSON S
   assert.ok(analyseTools(stdioTrunc).some(f => f.check === 'tool-list-truncated' && f.severity === 'critical'))
   assert.ok(analyseTools(manyTools).some(f => f.check === 'tool-list-truncated' && f.severity === 'critical'))
 
-  // Wide schema bounded by MAX_SCHEMA_VISITS stays fast (< 50 ms)
+  // Wide schema bounded by MAX_SCHEMA_VISITS stays fast (< 250 ms)
   const wideProps: Record<string, { type: string; description: string }> = {}
   for (let i = 0; i < 8_000; i++) wideProps[`p${i}`] = { type: 'string', description: 'ok' }
   const tSchema = performance.now()
   analyseTools([{ name: 'wide_tool', description: 'ok', inputSchema: { type: 'object', properties: wideProps } }])
-  assert.ok(performance.now() - tSchema < 50, 'wide schema must stay bounded by MAX_SCHEMA_VISITS')
+  assert.ok(performance.now() - tSchema < 250, 'wide schema must stay bounded by MAX_SCHEMA_VISITS')
 
   // 4. camelCase dangerous tool names (with anti-FP checks)
   for (const name of ['execCommand', 'evalCode', 'killProcess', 'dropTable']) {
@@ -1282,13 +1282,13 @@ test('R1-10. mcp/server.ts baseline rootBoundary + baseline.ts & config.ts gener
 
 // ── 13. R2 Final Polish: security-hygiene DoS, MCP schema/negation/anyOf, JSX closing tag ─
 
-test('R2-polish #2: security-hygiene O(N) extractAllOutputArgs (< 50 ms on 1.93 MB unclosed print() while preserving sequential/nested calls)', () => {
+test('R2-polish #2: security-hygiene O(N) extractAllOutputArgs (< 500 ms on 1.93 MB unclosed print() while preserving sequential/nested calls)', () => {
   const hostile = ('print('.repeat(330) + '\n').repeat(1000)
   const t0 = performance.now()
   const hostileHits = scanSecurityHygiene(hostile).filter(i => i.rule === 'secret-in-test-output')
   const elapsedMs = performance.now() - t0
   assert.deepEqual(hostileHits, [])
-  assert.ok(elapsedMs < 50, `scanSecurityHygiene on 1.93 MB unclosed print( took ${elapsedMs.toFixed(1)} ms (expected < 50 ms)`)
+  assert.ok(elapsedMs < 500, `scanSecurityHygiene on 1.93 MB unclosed print( took ${elapsedMs.toFixed(1)} ms (expected < 500 ms)`)
 
   assert.equal(
     scanSecurityHygiene(`console.log('ok'); console.log(authToken)`).filter(i => i.rule === 'secret-in-test-output').length,

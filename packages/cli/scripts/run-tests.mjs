@@ -27,4 +27,4 @@ if (onCi) {
     shown++
   })
 }
-process.exit(r.status ?? 1)
+process.exitCode = r.status ?? 1

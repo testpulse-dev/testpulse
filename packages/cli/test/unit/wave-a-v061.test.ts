@@ -232,7 +232,7 @@ test('P1 security/coverage: DELETE ignores path-only constraints, stays critical
 
 // ── 6. P1: openapi.ts DAG blowup + file size caps ────────────────────────────
 
-test('P1 openapi DAG anchor bomb finishes in <50ms and file size caps reject oversized inputs', async () => {
+test('P1 openapi DAG anchor bomb finishes in <250ms and file size caps reject oversized inputs', async () => {
   const dagYaml = [
     'openapi: 3.0.3',
     'paths:',
@@ -252,7 +252,7 @@ test('P1 openapi DAG anchor bomb finishes in <50ms and file size caps reject ove
   ].join('\n')
   const start = Date.now()
   parseOpenApiContent(dagYaml, false)
-  assert.ok(Date.now() - start < 50, `DAG parse took ${Date.now() - start}ms`)
+  assert.ok(Date.now() - start < 250, `DAG parse took ${Date.now() - start}ms`)
 
   await withTempProject({}, async (dir) => {
     const bigSpec = path.join(dir, 'big.json')

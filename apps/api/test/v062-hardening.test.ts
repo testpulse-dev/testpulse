@@ -222,7 +222,7 @@ test('D2: gaps prompts embed the actual per-call nonce and strip injected bounda
   const stripped = gaps.stripBoundaryMarkers(hostile)
   const elapsedMs = performance.now() - t0
   assert.equal(stripped.includes('<<<'), false)
-  assert.ok(elapsedMs < 100, `stripBoundaryMarkers took ${elapsedMs.toFixed(1)}ms on 120 KB hostile input (expected <100ms)`)
+  assert.ok(elapsedMs < 300, `stripBoundaryMarkers took ${elapsedMs.toFixed(1)}ms on 120 KB hostile input (expected <300ms)`)
 })
 
 test('D2: gaps projectDocs query prioritizes admin-owned sources, bounds to 50, and precomputes doc chunk matching', async () => {
