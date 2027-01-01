@@ -20,7 +20,7 @@ const MAX_OUTPUT_CHARS = 60_000
 const TRUNC_SUFFIX = '\n… output truncated'
 const FETCH_TIMEOUT_MS = 15_000
 const CLI_SUBCOMMANDS = new Set([
-  'ai-coverage', 'audit-mcp', 'baseline', 'init', 'judge', 'judge-eval', 'mcp', 'security-coverage',
+  'ai-coverage', 'audit-mcp', 'baseline', 'init', 'judge', 'judge-eval', 'mcp', 'rules', 'security-coverage',
   'ingest-openapi', 'ingest-docs', 'scan-codebase'
 ])
 
@@ -151,18 +151,18 @@ export function parseInputs(env) {
     failOnSecurityGap,
     apiUrl: env.TP_API_URL || '',
     project: env.TP_PROJECT || '',
-    version: env.TP_VERSION || '~0.6.1',
+    version: env.TP_VERSION || '0.6.2',
     localCli: env.TP_LOCAL_CLI || ''
   }
   if (i.path.startsWith('-')) throw new Error('path must not start with "-"')
   if (CLI_SUBCOMMANDS.has(i.path)) throw new Error(`path "${i.path}" collides with a CLI subcommand; prefix it with "./${i.path}"`)
-  if (i.openapi && i.openapi.startsWith('-')) throw new Error('openapi must not start with "-"')
-  if (i.junit && i.junit.startsWith('-')) throw new Error('junit must not start with "-"')
-  if (i.project && i.project.startsWith('-')) throw new Error('project must not start with "-"')
+  if (i.openapi?.startsWith('-')) throw new Error('openapi must not start with "-"')
+  if (i.junit?.startsWith('-')) throw new Error('junit must not start with "-"')
+  if (i.project?.startsWith('-')) throw new Error('project must not start with "-"')
   if (!Number.isInteger(i.minScore) || i.minScore < 0 || i.minScore > 100) throw new Error('min-score must be an integer between 0 and 100')
   if (!Number.isInteger(i.minSecurityCoverage) || i.minSecurityCoverage < 0 || i.minSecurityCoverage > 100) throw new Error('min-security-coverage must be an integer between 0 and 100')
   if (!['critical', 'warning', 'none'].includes(i.failOnSecurityGap)) throw new Error('fail-on-security-gap must be critical, warning, or none')
-  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver range or dist-tag such as ~0.6.1, ^0.6 or latest')
+  if (!/^[A-Za-z0-9.~^*_-]+$/.test(i.version)) throw new Error('testpulse-version must be a semver version, range, or dist-tag such as 0.6.2, ^0.6 or latest')
   if (i.changedSince && !/^(?!-)[A-Za-z0-9_./~^@-]+$/.test(i.changedSince)) throw new Error('changed-since must be a plain git ref')
   if ((i.apiUrl && !i.project) || (!i.apiUrl && i.project)) throw new Error('api-url and project must be set together')
   if (i.apiUrl) {
@@ -204,7 +204,7 @@ function cleanupTmp(tmp, sarifFile, keepSarif) {
   try {
     const resolvedTmp = path.resolve(tmp)
     const resolvedSarif = keepSarif && sarifFile ? path.resolve(sarifFile) : null
-    if (resolvedSarif && resolvedSarif.startsWith(`${resolvedTmp}${path.sep}`) && existsSync(resolvedSarif)) {
+    if (resolvedSarif?.startsWith(`${resolvedTmp}${path.sep}`) && existsSync(resolvedSarif)) {
       for (const entry of readdirSync(tmp)) {
         const full = path.resolve(tmp, entry)
         if (full !== resolvedSarif) rmSync(full, { recursive: true, force: true })
@@ -259,8 +259,22 @@ export async function main(env = process.env, deps = {}) {
     if (inp.localCli) {
       cli = inp.localCli
     } else {
-      // no install scripts and no tokens: nothing in the dependency tree needs either
-      const install = run('npm', ['install', '--prefix', tmp, '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', `testpulse@${inp.version}`], { env: safeEnv })
+      // no install scripts, no ambient .npmrc/registry override, and no tokens: nothing in the dependency tree needs any of them
+      const install = run(
+        'npm',
+        [
+          'install',
+          '--prefix', tmp,
+          '--registry=https://registry.npmjs.org',
+          `--userconfig=${os.devNull}`,
+          '--ignore-scripts',
+          '--no-audit',
+          '--no-fund',
+          '--loglevel=error',
+          `testpulse@${inp.version}`
+        ],
+        { env: safeEnv }
+      )
       if (install.code !== 0) { fail(`could not install testpulse@${inp.version}: ${install.stderr.trim().split('\n').slice(-3).join(' ')}`); return state }
       cli = path.join(tmp, 'node_modules', 'testpulse', 'dist', 'index.js')
     }
@@ -367,6 +381,9 @@ export async function main(env = process.env, deps = {}) {
       } catch (e) { warn(`could not post the PR comment: ${e.message}`) }
     }
 
+    if (Array.isArray(report.files) && report.files.length > 0 && report.files.every(f => Boolean(f.parseError))) {
+      fail(`All ${report.files.length} analysed test file(s) failed to parse`)
+    }
     if (inp.failOnCritical && critical > 0) fail(`${critical} critical issue(s) found (fail-on-critical)`)
     if (inp.minScore > 0 && score < inp.minScore) fail(`score ${score} is below min-score ${inp.minScore}`)
     if (secReport) {
@@ -416,7 +433,7 @@ async function upsertComment({ fetchFn, apiBase, repo, pr, token, body, warn }) 
   let existing = null
   let nextUrl = `${api}/${pr}/comments?per_page=100`
   for (let page = 0; page < 20 && nextUrl; page++) {
-    const list = await fetchFn(nextUrl, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    const list = await fetchFn(nextUrl, { headers, redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
     if (!list.ok) { warn(`could not read PR comments (${list.status}); the token may be read-only on forks`); return }
     const comments = await list.json()
     if (!Array.isArray(comments)) { warn('could not read PR comments: unexpected response format'); return }
@@ -426,8 +443,8 @@ async function upsertComment({ fetchFn, apiBase, repo, pr, token, body, warn }) 
     nextUrl = nextPageUrl(list.headers?.get?.('link'), expectedOrigin, warn)
   }
   const res = existing
-    ? await fetchFn(`${api}/comments/${existing.id}`, { method: 'PATCH', headers, body: JSON.stringify({ body }), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-    : await fetchFn(`${api}/${pr}/comments`, { method: 'POST', headers, body: JSON.stringify({ body }), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    ? await fetchFn(`${api}/comments/${existing.id}`, { method: 'PATCH', headers, body: JSON.stringify({ body }), redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    : await fetchFn(`${api}/${pr}/comments`, { method: 'POST', headers, body: JSON.stringify({ body }), redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
   if (!res.ok) warn(`could not write the PR comment (${res.status})`)
 }
 

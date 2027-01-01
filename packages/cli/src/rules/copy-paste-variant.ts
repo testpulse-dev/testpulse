@@ -5,14 +5,15 @@ function fileBaseName(filePath: string): string {
   return filePath.split(/[\\/]/).pop() ?? filePath
 }
 
+const EMAIL_RE = /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}/g
+const HTTP_STATUS_RE = /^[1-5]\d\d$/
+
 /** Replace string/number literals so we can detect structural duplicates. */
 function normalizeName(name: string): string {
-  return name
-    .replace(/['"][^'"]*['"]/g, '__STR__')
-    .replace(/\b\d+(\.\d+)?\b/g, '__NUM__')
-    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '__EMAIL__')
-    .trim()
-    .toLowerCase()
+  let s = name.slice(0, 2000).replace(/['"][^'"]*['"]/g, '__STR__')
+  if (s.includes('@')) s = s.replace(EMAIL_RE, '__EMAIL__')
+  s = s.replace(/\b\d+(?:\.\d+)?\b/g, m => (HTTP_STATUS_RE.test(m) ? m : '__NUM__'))
+  return s.trim().toLowerCase()
 }
 
 function assertSignature(tc: PlaywrightTestCase): string {
@@ -28,8 +29,12 @@ export function copyPasteVariant(testCases: PlaywrightTestCase[], filePath: stri
     const sig = assertSignature(tc)
     if (!sig) continue
     const key = `${normalizeName(tc.name)}|||${sig}`
-    if (!groups.has(key)) groups.set(key, [])
-    groups.get(key)!.push(tc)
+    let group = groups.get(key)
+    if (!group) {
+      group = []
+      groups.set(key, group)
+    }
+    group.push(tc)
   }
 
   const issues: Issue[] = []

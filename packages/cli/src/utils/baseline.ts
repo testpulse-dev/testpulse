@@ -1,8 +1,8 @@
 import { realpathSync, type Stats } from 'fs'
-import { lstat, mkdir, readFile, writeFile } from 'fs/promises'
+import { lstat, mkdir, readFile, stat, writeFile } from 'fs/promises'
 import path from 'path'
 import type { AnalysisResult, Issue } from '../types.js'
-import { isInsideBoundary } from './walk.js'
+import { isInsideBoundary, resolveRealIfInside } from './walk.js'
 
 const MAX_BASELINE_BYTES = 2 * 1024 * 1024
 
@@ -32,14 +32,6 @@ export function createDirectoryScopeMatcher(scanDir: string, rootDir: string): (
     const resolvedEntry = path.resolve(canonRoot, entryFile.replace(/\\/g, '/'))
     return isInsideBoundary(resolvedEntry, canonScan)
   }
-}
-
-/**
- * Returns true when a baseline or ignore entry belongs to `scanDir` relative to `rootDir`.
- * Legacy entries without a `file` field are only in scope on full root scans.
- */
-export function isEntryInDirectoryScope(entryFile: string | undefined, scanDir: string, rootDir: string): boolean {
-  return createDirectoryScopeMatcher(scanDir, rootDir)(entryFile)
 }
 
 /** Collect normalized POSIX paths (relative to `rootDir`) for results that had a `parseError`. */
@@ -108,18 +100,25 @@ export function createBaselineFile(results: AnalysisResult[], rootDir: string, n
   }
 }
 
-export async function readBaselineFile(filePath: string): Promise<BaselineFile | null> {
+export async function readBaselineFile(
+  filePath: string,
+  opts?: { rootBoundary?: string }
+): Promise<BaselineFile | null> {
+  const bounded = opts?.rootBoundary !== undefined
   let st: Stats
   try {
-    st = await lstat(filePath)
+    st = bounded ? await lstat(filePath) : await stat(filePath)
   } catch (err) {
     if (err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
       return null
     }
     throw new Error(`Invalid baseline file at ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
   }
-  if (st.isSymbolicLink() || !st.isFile()) {
+  if ((bounded && st.isSymbolicLink()) || !st.isFile()) {
     throw new Error(`Invalid baseline file at ${filePath}: not a regular file`)
+  }
+  if (opts?.rootBoundary !== undefined && (await resolveRealIfInside(filePath, opts.rootBoundary)) === null) {
+    throw new Error(`Invalid baseline file at ${filePath}: escapes workspace boundary`)
   }
   if (st.size > MAX_BASELINE_BYTES) {
     throw new Error(`Invalid baseline file at ${filePath}: exceeds ${MAX_BASELINE_BYTES} byte limit`)
@@ -135,8 +134,8 @@ export async function readBaselineFile(filePath: string): Promise<BaselineFile |
   let parsed: unknown
   try {
     parsed = JSON.parse(raw) as unknown
-  } catch (err) {
-    throw new Error(`Invalid baseline file at ${filePath}: invalid JSON (${err instanceof Error ? err.message : String(err)})`)
+  } catch {
+    throw new Error(`Invalid baseline file at ${filePath}: invalid JSON syntax`)
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`Invalid baseline file at ${filePath}: expected a JSON object`)
@@ -179,10 +178,6 @@ export async function readBaselineFile(filePath: string): Promise<BaselineFile |
 export async function writeBaselineFile(filePath: string, baseline: BaselineFile): Promise<void> {
   await mkdir(path.dirname(filePath), { recursive: true })
   await writeFile(filePath, JSON.stringify(baseline, null, 2) + '\n', 'utf-8')
-}
-
-export function baselineFingerprintSet(baseline: BaselineFile): Set<string> {
-  return new Set(baseline.entries.map(e => e.fingerprint))
 }
 
 function countFingerprints(fingerprints: Iterable<string>): Map<string, number> {

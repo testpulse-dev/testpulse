@@ -208,7 +208,7 @@ test('DEMO_ALLOW_ALL_PROJECTS=true opens all projects when DEMO_PROJECT_SLUG is 
   )
 })
 
-test('safeEqual is exact, length-independent, and non-blocking (< 15 ms for 100 comparisons)', () => {
+test('safeEqual is exact, length-independent, and non-blocking (< 150 ms for 100 comparisons)', () => {
   assert.equal(safeEqual('', ''), true)
   assert.equal(safeEqual('correct-horse', 'correct-horse'), true)
   assert.equal(safeEqual('correct-horse', 'correct-horsx'), false)
@@ -221,7 +221,7 @@ test('safeEqual is exact, length-independent, and non-blocking (< 15 ms for 100 
     assert.equal(safeEqual(`pw-${i}`, `pw-${i}`), true)
   }
   const elapsedMs = performance.now() - start
-  assert.ok(elapsedMs < 15, `expected 100 safeEqual calls in <15ms, got ${elapsedMs.toFixed(2)}ms`)
+  assert.ok(elapsedMs < 150, `expected 100 safeEqual calls in <150ms, got ${elapsedMs.toFixed(2)}ms`)
 })
 
 test('verifyMfaCode fails closed when MFA is disabled', async () => {

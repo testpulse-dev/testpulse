@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fetchDigest, sendDigestToSlack, type DigestReport } from '../api.js'
 import { formatMs } from '../format.js'
 
@@ -10,31 +10,48 @@ export function DigestPanel({ project, readOnly = false }: { project: string; re
   const [sending, setSending] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const sendAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    if (!open || !project) return
-    let cancelled = false
+    return () => { sendAbortRef.current?.abort() }
+  }, [])
+
+  useEffect(() => {
+    if (!open || !project) {
+      setDigest(null)
+      setLoading(false)
+      return
+    }
+    const controller = new AbortController()
+    setDigest(null)
     setLoading(true)
     setError(null)
-    fetchDigest(project, days)
-      .then(d => { if (!cancelled) setDigest(d) })
-      .catch(e => { if (!cancelled) setError(String(e)) })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
+    fetchDigest(project, days, controller.signal)
+      .then(d => { if (!controller.signal.aborted) setDigest(d) })
+      .catch(e => { if (!controller.signal.aborted) setError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
   }, [open, project, days])
 
   async function send() {
+    sendAbortRef.current?.abort()
+    const controller = new AbortController()
+    sendAbortRef.current = controller
     setSending(true)
     setMessage(null)
     setError(null)
     try {
-      const res = await sendDigestToSlack(project, days)
+      const res = await sendDigestToSlack(project, days, controller.signal)
+      if (controller.signal.aborted) return
       if (res.error) setError(res.error)
       else setMessage('Digest delivered to Slack.')
     } catch (e) {
-      setError(String(e))
+      if (!controller.signal.aborted) setError(String(e))
     } finally {
-      setSending(false)
+      if (sendAbortRef.current === controller) {
+        sendAbortRef.current = null
+        setSending(false)
+      }
     }
   }
 

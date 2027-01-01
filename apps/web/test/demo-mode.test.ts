@@ -21,7 +21,7 @@ test('demo read-only session helpers bypass LoginGate, select demo project, and 
   const authed: SessionState = { configured: true, authenticated: true }
   assert.equal(isDemoReadOnly(authed), false)
   assert.equal(canEnterDashboard(authed), true)
-  assert.equal(initialViewForSession(authed), 'about')
+  assert.equal(initialViewForSession(authed), 'dashboard')
   assert.equal(shouldShowAdminFeatures(authed), true)
 
   const demoDefault: SessionState = { configured: false, authenticated: false, demoReadOnly: true }

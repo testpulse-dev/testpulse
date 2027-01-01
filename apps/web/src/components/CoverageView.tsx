@@ -47,30 +47,45 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
   }, [project])
 
   useEffect(() => {
-    if (!project) return
-    let cancelled = false
+    if (!project) {
+      setReport(null)
+      setSuggestions([])
+      setTrend([])
+      setHistory([])
+      setLoading(false)
+      setError(null)
+      setAnalysisRunning(false)
+      setAnalysisError(null)
+      setLastResult(null)
+      return
+    }
+    const controller = new AbortController()
+    setReport(null)
+    setSuggestions([])
+    setTrend([])
+    setHistory([])
     setLoading(true)
     setError(null)
     setAnalysisRunning(false)
     setAnalysisError(null)
     setLastResult(null)
     Promise.all([
-      fetchCoverage(project),
-      fetchGapSuggestions(project).catch(() => [] as GapSuggestion[]),
-      fetchCoverageTrend(project).catch(() => [] as CoverageTrendPoint[]),
-      fetchCoverageHistory(project).catch(() => [] as CoverageHistoryEntry[])
+      fetchCoverage(project, controller.signal),
+      fetchGapSuggestions(project, controller.signal).catch(() => [] as GapSuggestion[]),
+      fetchCoverageTrend(project, controller.signal).catch(() => [] as CoverageTrendPoint[]),
+      fetchCoverageHistory(project, controller.signal).catch(() => [] as CoverageHistoryEntry[])
     ])
       .then(([r, s, t, h]) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         setReport(r)
         setSuggestions(s)
         setTrend(t)
         setHistory(h)
       })
-      .catch(e => { if (!cancelled) setError(String(e)) })
-      .finally(() => { if (!cancelled) setLoading(false) })
+      .catch(e => { if (!controller.signal.aborted) setError(String(e)) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => {
-      cancelled = true
+      controller.abort()
       analyzeAbortRef.current?.abort()
       analyzeAbortRef.current = null
     }
@@ -124,9 +139,10 @@ export function CoverageView({ project, readOnly = false }: { project: string; r
           Upload an OpenAPI / Swagger spec to start measuring coverage:
         </p>
         <pre className="command">
-          testpulse ingest-openapi ./openapi.yaml \
-{'\n    '}--push http://localhost:3001 \
-{'\n    '}--project {project}
+          npx testpulse ingest-openapi ./openapi.yaml \
+{'\n    '}--push https://your-testpulse-api \
+{'\n    '}--project {project} \
+{'\n    '}--token "$TESTPULSE_TOKEN"
         </pre>
         <p className="muted small">
           The spec's operations (tagged by the first path segment or the <code>tags</code> field) become the target surface.

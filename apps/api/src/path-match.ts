@@ -1,16 +1,29 @@
 /**
  * Matches endpoint calls found in tests against coverage targets from a spec. Both sides are normalised, so the
- * spellings of a path parameter (`{id}`, `:userId`, `:var`, `:uuid`, `#(id)`, a literal number or UUID) are equal.
+ * spellings of a path parameter (`{id}`, `:userId`, `:var`, `:uuid`, `#(id)`, literal numbers, UUIDs, MongoDB
+ * ObjectIds, ULIDs, or prefixed IDs like `usr_12345` / `cus_NffrFeUfNV2Hib`) are equal.
  * A call may carry a base prefix the spec leaves out: an unresolved base URL, `/api`, `/rest`, `/v1`, or one of
  * COVERAGE_BASE_PATHS. Any other extra segment means it is a different endpoint (`/admin/users` is not `/users`).
  */
-const PARAMETER = /^(?:\{.*\}|:.*|#\(.*\)|\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+const TEMPLATE_PARAMETER = /^(?:\{.*\}|:.*|#\(.*\))$/
+const LITERAL_ID = /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-f0-9]{24}|[0-9A-HJKMNP-TV-Z]{26})$/i
+const PREFIXED_DIGIT_ID = /^[a-z]{2,8}_\d{3,}$/
+const PREFIXED_MIXED_ID = /^[a-z]{2,6}_(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{10,}$/
 const BASE_SEGMENT = /^(?::id|api|rest|v\d+)$/i
 const ROOT_PREFIX_SEGMENT = /^(?:api|rest|v\d+)$/i
 
+function isParameterSegment(segment: string): boolean {
+  return (
+    TEMPLATE_PARAMETER.test(segment) ||
+    LITERAL_ID.test(segment) ||
+    PREFIXED_DIGIT_ID.test(segment) ||
+    PREFIXED_MIXED_ID.test(segment)
+  )
+}
+
 export function normalisePath(raw: string): string {
   const segments = raw.replace(/^https?:\/\/[^/]+/i, '').replace(/\?.*$/, '').split('/').filter(Boolean)
-  return '/' + segments.map(s => (PARAMETER.test(s) ? ':id' : s)).join('/')
+  return `/${segments.map(s => (isParameterSegment(s) ? ':id' : s)).join('/')}`
 }
 
 export function configuredBasePaths(raw: string | undefined = process.env.COVERAGE_BASE_PATHS): string[] {

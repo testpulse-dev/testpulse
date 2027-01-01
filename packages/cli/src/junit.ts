@@ -99,7 +99,7 @@ function parseDuration(time: string | undefined): number | null {
   if (!time) return null
   const n = Number(time)
   if (!Number.isFinite(n)) return null
-  return Math.round(n * 1000)
+  return Math.max(0, Math.round(n * 1000))
 }
 
 function parseStatus(tc: RawTestCase): 'pass' | 'fail' | 'skip' | 'error' {

@@ -1,45 +1,42 @@
+import type { Stats } from 'fs'
 import { readFile, stat } from 'fs/promises'
 import path from 'path'
-import { parseArgs } from 'util'
 import { analyseTools, listToolsHttp, listToolsStdio, tokenizeCommand } from '../mcp/audit.js'
 import { oneLine } from '../utils/text.js'
 import { walkFiles } from '../utils/walk.js'
+import { parseStrictArgs } from './shared.js'
 
 const MAX_TEST_FILE_BYTES = 2 * 1024 * 1024
 const TEST_EXTENSIONS = ['.ts', '.js', '.py', '.java', '.feature', '.json'] as const
 const USAGE = 'Usage: testpulse audit-mcp (--stdio "<command args>" | --url <endpoint>) [--env KEY=VAL] [--tests <dir>] [--fail-on critical]\nNote: --stdio runs the given command on this machine; only audit servers you trust enough to start.'
 
 export async function runAuditMcp(argv: string[]): Promise<void> {
-  let values: { stdio?: string; url?: string; tests?: string; env?: string[]; 'fail-on'?: string; help?: boolean }
-  try {
-    values = parseArgs({
-      args: argv,
-      options: {
-        stdio: { type: 'string' },
-        url: { type: 'string' },
-        tests: { type: 'string' },
-        env: { type: 'string', multiple: true },
-        'fail-on': { type: 'string' },
-        help: { type: 'boolean', short: 'h' }
-      },
-      strict: true,
-      allowPositionals: true
-    }).values
-  } catch (err) {
-    console.error(`Invalid arguments: ${err instanceof Error ? err.message : String(err)}\n\n${USAGE}`)
-    process.exit(2)
-  }
+  const { values, positionals } = parseStrictArgs(argv, {
+    stdio: { type: 'string' },
+    url: { type: 'string' },
+    tests: { type: 'string' },
+    env: { type: 'string', multiple: true },
+    'fail-on': { type: 'string' },
+    help: { type: 'boolean', short: 'h' }
+  }, USAGE)
 
   if (values.help) {
     console.log(USAGE)
     return
   }
 
+  if (positionals.length > 0) {
+    console.error(`Unexpected extra argument(s): ${positionals.join(' ')}\n\n${USAGE}`)
+    process.exit(2)
+  }
+
   const stdio = typeof values.stdio === 'string' ? values.stdio : undefined
   const url = typeof values.url === 'string' ? values.url : undefined
   const testsDir = typeof values.tests === 'string' ? values.tests : undefined
+  const rawEnv = values.env as unknown
+  const envEntries = Array.isArray(rawEnv) ? rawEnv.filter((x): x is string => typeof x === 'string') : []
   const extraEnv: Record<string, string> = {}
-  for (const entry of values.env ?? []) {
+  for (const entry of envEntries) {
     const eq = entry.indexOf('=')
     if (eq <= 0) {
       console.error('--env must be KEY=VAL')
@@ -62,13 +59,16 @@ export async function runAuditMcp(argv: string[]): Promise<void> {
     process.exit(2)
   }
 
-  let tools
+  let tools: Awaited<ReturnType<typeof listToolsStdio>>
   try {
     if (stdio) {
       const [cmd, ...cmdArgs] = tokenizeCommand(stdio)
       tools = await listToolsStdio(cmd, cmdArgs, undefined, Object.keys(extraEnv).length > 0 ? { env: extraEnv } : undefined)
+    } else if (url) {
+      tools = await listToolsHttp(url)
     } else {
-      tools = await listToolsHttp(url!)
+      console.error(USAGE)
+      process.exit(2)
     }
   } catch (err) {
     console.error(`audit-mcp failed: ${err instanceof Error ? err.message : err}`)
@@ -78,7 +78,7 @@ export async function runAuditMcp(argv: string[]): Promise<void> {
   let testedText: string | undefined
   if (testsDir) {
     const base = path.resolve(process.cwd(), testsDir)
-    let st
+    let st: Stats
     try {
       st = await stat(base)
     } catch {

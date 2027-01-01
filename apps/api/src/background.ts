@@ -21,8 +21,8 @@ export async function drainBackgroundTasks(
   const timedOut = await Promise.race([
     Promise.allSettled(snapshot).then(() => false),
     new Promise<true>(resolve => {
+      // Keep the timer ref'd until clearTimeout() runs so Node does not resolve the event loop early during drain.
       timer = setTimeout(() => resolve(true), timeoutMs)
-      timer.unref?.()
     })
   ])
   if (timer) clearTimeout(timer)

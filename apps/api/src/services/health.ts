@@ -3,7 +3,7 @@ import { db } from '../db/index.js'
 import { coverageTargets, runEndpoints, scenarioRuns } from '../db/schema.js'
 import { historyRunLimit, recentRunIdsUpTo } from '../db/history.js'
 import { indexTargets } from '../path-match.js'
-import { diffScenarioStatuses, findPreviousScenarios } from './scenarios.js'
+import { diffScenarioStatuses, findPreviousScenarios, perRunScenarioStatusCte } from './scenarios.js'
 
 export interface HealthComponent {
   name: string
@@ -20,25 +20,20 @@ export function buildFlakyCountQuery(
   maxRuns = historyRunLimit()
 ) {
   return sql`
-    WITH recent_runs AS (
-      SELECT r.id
-      FROM runs r
-      WHERE r.project_id = ${projectId}
-        AND (r.created_at, r.id) <= (SELECT ref_run.created_at, ref_run.id FROM runs ref_run WHERE ref_run.id = ${runId})
-      ORDER BY r.created_at DESC, r.id DESC
-      LIMIT ${maxRuns}
-    ),
+    WITH ${perRunScenarioStatusCte(projectId, {
+      maxRuns,
+      runFilter: sql`(r.created_at, r.id) <= (SELECT ref_run.created_at, ref_run.id FROM runs ref_run WHERE ref_run.id = ${runId})`
+    })},
     grouped AS (
       SELECT
         sr.suite,
-        COALESCE(sr.classname, '') AS classname_key,
+        sr.classname_key,
         sr.name,
         count(*)::int AS appearances,
         count(*) FILTER (WHERE sr.status = 'pass')::int AS passes,
         count(*) FILTER (WHERE sr.status IN ('fail', 'error'))::int AS fails
-      FROM scenario_runs sr
-      INNER JOIN recent_runs rr ON rr.id = sr.run_id
-      GROUP BY sr.suite, COALESCE(sr.classname, ''), sr.name
+      FROM per_run sr
+      GROUP BY sr.suite, sr.classname_key, sr.name
     )
     SELECT
       count(*) FILTER (WHERE appearances >= ${minRuns} AND passes > 0 AND fails > 0)::int AS flaky_count,

@@ -1,19 +1,23 @@
 import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
+import { isBodyStatusNode, isPayloadSubject } from './http-status-match.js'
 import {
+  countTestsInAst,
   getTestTitle,
-  isSkippedTestCall,
-  isTestCall,
+  isDescribeBlockCall,
   rootIdentifierName,
   sliceRange,
   unwrapExpectChain,
   unwrapTs,
+  walkActiveTests,
 } from './ts-ast-utils.js'
 
 export interface AssertInfo {
   matcher: string       // 'toBe', 'toMatchSnapshot', 'toBeDefined', …
   subjectExpr: string   // best-effort stringification of the expect() subject
   line: number
+  rangeKey?: string     // `${range[0]}:${range[1]}` of the enclosing CallExpression
+  isStatusSubject?: boolean // explicit override: true for resolved HTTP status vars, false for payload fields (body.status / res.data.ok)
 }
 
 export interface HelperCallInfo {
@@ -224,14 +228,7 @@ export function getTestCallback(call: TSESTree.CallExpression): TestCallbackNode
 
 /** Count active Playwright/Jest test declarations from an already-parsed AST. */
 export function countPlaywrightTests(ast: TSESTree.Program): number {
-  let count = 0
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node, { includeSpecify: false })) return
-      if (getTestTitle((node as TSESTree.CallExpression).arguments[0] as TSESTree.Node | undefined) !== null) count++
-    }
-  })
-  return count
+  return countTestsInAst(ast, { includeSpecify: false })
 }
 
 function isNonEmptyLiteralExpr(node: TSESTree.Node | null | undefined): boolean {
@@ -239,31 +236,6 @@ function isNonEmptyLiteralExpr(node: TSESTree.Node | null | undefined): boolean 
   const u = unwrapTs(node)
   if (u.type === 'ArrayExpression') return u.elements.length > 0
   if (u.type === 'ObjectExpression') return u.properties.length > 0
-  return false
-}
-
-function isDescribeBlockCall(call: TSESTree.CallExpression): boolean {
-  if (isSkippedTestCall(call, { includeSpecify: true })) return false
-  const names: string[] = []
-  let cur: TSESTree.Node = call.callee
-  for (let i = 0; i < 6; i++) {
-    if (cur.type === 'Identifier') { names.push(cur.name); break }
-    if (cur.type === 'MemberExpression' && !cur.computed && cur.property.type === 'Identifier') {
-      names.push(cur.property.name)
-      cur = cur.object
-      continue
-    }
-    return false
-  }
-  names.reverse()
-  if (names.length === 0) return false
-  const [first, ...rest] = names
-  if (first === 'describe' || first === 'context') {
-    return rest.every(m => m === 'only' || m === 'serial' || m === 'parallel')
-  }
-  if ((first === 'test' || first === 'it') && rest[0] === 'describe') {
-    return rest.slice(1).every(m => m === 'only' || m === 'serial' || m === 'parallel')
-  }
   return false
 }
 
@@ -315,149 +287,149 @@ export function extractTestCases(
   const fileBindings = new Map<string, boolean>()
   collectScopeLiteralBindings(ast, fileBindings)
 
-  simpleTraverse(ast as TSESTree.Node, {
-    enter(node) {
-      if (!isTestCall(node, { includeSpecify })) return
-      const call = node as TSESTree.CallExpression
-      const testName = getTestTitle(call.arguments[0] as TSESTree.Node | undefined)
-      if (testName === null) return
+  walkActiveTests(ast, { includeSpecify }, call => {
+    const testName = getTestTitle(call.arguments[0] as TSESTree.Node | undefined)
+    if (testName === null) return
 
-      const callback = getTestCallback(call)
-      if (!callback) return
+    const callback = getTestCallback(call)
+    if (!callback) return
 
-      const localBindings = new Map<string, boolean>(fileBindings)
-      simpleTraverse(callback.body as TSESTree.Node, {
-        enter(inner) {
-          if (inner.type === 'VariableDeclarator' && inner.id.type === 'Identifier') {
-            localBindings.set(inner.id.name, isNonEmptyLiteralExpr(inner.init))
-          }
+    const localBindings = new Map<string, boolean>(fileBindings)
+    simpleTraverse(callback.body as TSESTree.Node, {
+      enter(inner) {
+        if (inner.type === 'VariableDeclarator' && inner.id.type === 'Identifier') {
+          localBindings.set(inner.id.name, isNonEmptyLiteralExpr(inner.init))
         }
-      })
-
-      const tc: PlaywrightTestCase = {
-        name: testName,
-        line: call.loc?.start.line ?? 0,
-        ...(call.range ? { rangeKey: `${call.range[0]}:${call.range[1]}` } : {}),
-        asserts: [],
-        hasErrorPattern: false,
-        hasNegativeAssertion: false,
-        hasSuccessStatusAssertion: false,
-        hasErrorStatusAssertion: false,
-        vacuousLoops: [],
-        hasHelperAssertion: false,
-        helperCalls: [],
-        receiverTypes: extractReceiverTypes(callback)
       }
+    })
 
-      simpleTraverse(callback.body as TSESTree.Node, {
-        enter(inner) {
-          // .matcher(…) where the chain roots in expect()
-          if (
-            inner.type === 'CallExpression' &&
-            inner.callee.type === 'MemberExpression' &&
-            inner.callee.property.type === 'Identifier'
-          ) {
-            const matcher = inner.callee.property.name
-            const expectInfo = unwrapExpectChain(inner.callee.object as TSESTree.Node)
+    const helperCalls: HelperCallInfo[] = []
+    const tc: PlaywrightTestCase = {
+      name: testName,
+      line: call.loc?.start.line ?? 0,
+      ...(call.range ? { rangeKey: `${call.range[0]}:${call.range[1]}` } : {}),
+      asserts: [],
+      hasErrorPattern: false,
+      hasNegativeAssertion: false,
+      hasSuccessStatusAssertion: false,
+      hasErrorStatusAssertion: false,
+      vacuousLoops: [],
+      hasHelperAssertion: false,
+      helperCalls,
+      receiverTypes: extractReceiverTypes(callback)
+    }
 
-            if (expectInfo !== null) {
-              const { subject, negated } = expectInfo
-              const firstArg = inner.arguments[0]
-              const numArg = firstArg && firstArg.type === 'Literal' && typeof firstArg.value === 'number' ? firstArg.value : undefined
-              const subjectCode = bestEffortCode(subject)
-              if (negated || NEGATIVE_MATCHERS.has(matcher) && !(matcher === 'toHaveCount' && numArg !== 0)) tc.hasNegativeAssertion = true
-              if (!negated && (matcher === 'toBeOK' || (/status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)))) {
-                tc.hasSuccessStatusAssertion = true
-              }
-              if (!negated && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
-                tc.hasErrorStatusAssertion = true
-              }
-              tc.asserts.push({
-                matcher,
-                subjectExpr: subjectCode,
-                line: inner.loc?.start.line ?? 0
-              })
-              if (ERROR_MATCHERS.has(matcher)) tc.hasErrorPattern = true
+    simpleTraverse(callback.body as TSESTree.Node, {
+      enter(inner) {
+        // .matcher(…) where the chain roots in expect()
+        if (
+          inner.type === 'CallExpression' &&
+          inner.callee.type === 'MemberExpression' &&
+          inner.callee.property.type === 'Identifier'
+        ) {
+          const matcher = inner.callee.property.name
+          const expectInfo = unwrapExpectChain(inner.callee.object as TSESTree.Node)
+
+          if (expectInfo !== null) {
+            const { subject, negated } = expectInfo
+            const firstArg = inner.arguments[0]
+            const numArg = firstArg?.type === 'Literal' && typeof firstArg.value === 'number' ? firstArg.value : undefined
+            const subjectCode = bestEffortCode(subject)
+            const bodyOrPayload = isBodyStatusNode(subject) || isPayloadSubject(subject)
+            if (negated || NEGATIVE_MATCHERS.has(matcher) && !(matcher === 'toHaveCount' && numArg !== 0)) tc.hasNegativeAssertion = true
+            if (!negated && (matcher === 'toBeOK' || (!bodyOrPayload && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 200 && numArg < 300 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)))) {
+              tc.hasSuccessStatusAssertion = true
             }
-          }
-
-          // for (const x of list) { expect(...) } with no emptiness check on `list` passes on an empty list
-          if (inner.type === 'ForOfStatement' && inner.right.range && inner.body.range) {
-            const listText = sliceRange(source, inner.right).trim()
-            const bodyText = sliceRange(source, inner.body)
-            if (loopAssertRe.test(bodyText) && callback.range) {
-              const whole = sliceRange(source, callback)
-              const esc = listText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-              const checked = new RegExp(`${esc}\\s*\\)?\\.length|expect\\(\\s*${esc}\\s*\\)\\.(?:toHaveLength|not\\.toEqual|not\\.toHaveLength|toBeGreaterThan|to\\.have\\.length)`).test(whole)
-              const rightNode = unwrapTs(inner.right)
-              let nonEmptyLiteral = isNonEmptyLiteralExpr(rightNode)
-              if (!nonEmptyLiteral && rightNode.type === 'Identifier') {
-                nonEmptyLiteral = localBindings.get(rightNode.name) === true
-              } else if (
-                !nonEmptyLiteral &&
-                rightNode.type === 'CallExpression' &&
-                rightNode.callee.type === 'MemberExpression' &&
-                rightNode.callee.object.type === 'Identifier' &&
-                rightNode.callee.object.name === 'Object' &&
-                rightNode.callee.property.type === 'Identifier' &&
-                (rightNode.callee.property.name === 'entries' || rightNode.callee.property.name === 'keys' || rightNode.callee.property.name === 'values')
-              ) {
-                const target = rightNode.arguments[0] ? unwrapTs(rightNode.arguments[0] as TSESTree.Node) : undefined
-                if (isNonEmptyLiteralExpr(target)) nonEmptyLiteral = true
-                else if (target?.type === 'Identifier') nonEmptyLiteral = localBindings.get(target.name) === true
-              }
-              if (!checked && !nonEmptyLiteral) tc.vacuousLoops.push(inner.loc?.start.line ?? 0)
+            if (!negated && !bodyOrPayload && /status/i.test(subjectCode) && numArg !== undefined && numArg >= 400 && ['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
+              tc.hasErrorStatusAssertion = true
             }
-          }
-
-          // page-object style helpers that assert internally: expectFoo(), poPage.assertBar()
-          if (inner.type === 'CallExpression') {
-            const c = inner.callee
-            const leaf = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && c.property.type === 'Identifier' ? c.property.name : ''
-            const root = rootIdentifierName(inner)
-            if (HELPER_ASSERTION.test(leaf)) tc.hasHelperAssertion = true
-            else if (PAGE_OBJECT_MATCHER.test(leaf) && root !== 'expect') tc.hasHelperAssertion = true
-
-            if (leaf && root !== 'expect' && root !== 'assert' && !MODEL_BUILTIN_METHODS.has(leaf)) {
-              if (c.type === 'Identifier') {
-                if (!MODEL_BUILTIN_ROOTS.has(c.name)) {
-                  tc.helperCalls!.push({ receiver: null, method: c.name })
-                }
-              } else if (c.type === 'MemberExpression' && c.property.type === 'Identifier') {
-                if (c.object.type === 'Identifier') {
-                  if (!MODEL_BUILTIN_ROOTS.has(c.object.name)) {
-                    tc.helperCalls!.push({ receiver: c.object.name, method: leaf })
-                  }
-                } else if (c.object.type === 'NewExpression' && c.object.callee.type === 'Identifier') {
-                  tc.helperCalls!.push({ receiver: c.object.callee.name, method: leaf })
-                } else if (root && !MODEL_BUILTIN_ROOTS.has(root)) {
-                  tc.helperCalls!.push({ receiver: null, method: leaf })
-                }
-              }
-            }
-          }
-
-          // .rejects accessor
-          if (
-            inner.type === 'MemberExpression' &&
-            inner.property.type === 'Identifier' &&
-            inner.property.name === 'rejects'
-          ) {
-            tc.hasErrorPattern = true
+            tc.asserts.push({
+              matcher,
+              subjectExpr: subjectCode,
+              line: inner.loc?.start.line ?? 0,
+              ...(inner.range ? { rangeKey: `${inner.range[0]}:${inner.range[1]}` } : {}),
+              ...(bodyOrPayload ? { isStatusSubject: false } : {})
+            })
+            if (ERROR_MATCHERS.has(matcher)) tc.hasErrorPattern = true
           }
         }
-      })
 
-      // Scan the callback BODY only: the test name itself ("should reject …") must not satisfy the check
-      if (callback.range) {
-        const testSrc = sliceRange(source, callback)
-        if (/\b(4[0-9]{2}|throw|toThrow|\.rejects|\.catch\s*\(|fail|error)\b/i.test(testSrc)) {
+        // for (const x of list) { expect(...) } with no emptiness check on `list` passes on an empty list
+        if (inner.type === 'ForOfStatement' && inner.right.range && inner.body.range) {
+          const listText = sliceRange(source, inner.right).trim()
+          const bodyText = sliceRange(source, inner.body)
+          if (loopAssertRe.test(bodyText) && callback.range) {
+            const whole = sliceRange(source, callback)
+            const esc = listText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            const checked = new RegExp(`${esc}\\s*\\)?\\.length|expect\\(\\s*${esc}\\s*\\)\\.(?:toHaveLength|not\\.toEqual|not\\.toHaveLength|toBeGreaterThan|to\\.have\\.length)`).test(whole)
+            const rightNode = unwrapTs(inner.right)
+            let nonEmptyLiteral = isNonEmptyLiteralExpr(rightNode)
+            if (!nonEmptyLiteral && rightNode.type === 'Identifier') {
+              nonEmptyLiteral = localBindings.get(rightNode.name) === true
+            } else if (
+              !nonEmptyLiteral &&
+              rightNode.type === 'CallExpression' &&
+              rightNode.callee.type === 'MemberExpression' &&
+              rightNode.callee.object.type === 'Identifier' &&
+              rightNode.callee.object.name === 'Object' &&
+              rightNode.callee.property.type === 'Identifier' &&
+              (rightNode.callee.property.name === 'entries' || rightNode.callee.property.name === 'keys' || rightNode.callee.property.name === 'values')
+            ) {
+              const target = rightNode.arguments[0] ? unwrapTs(rightNode.arguments[0] as TSESTree.Node) : undefined
+              if (isNonEmptyLiteralExpr(target)) nonEmptyLiteral = true
+              else if (target?.type === 'Identifier') nonEmptyLiteral = localBindings.get(target.name) === true
+            }
+            if (!checked && !nonEmptyLiteral) tc.vacuousLoops.push(inner.loc?.start.line ?? 0)
+          }
+        }
+
+        // page-object style helpers that assert internally: expectFoo(), poPage.assertBar()
+        if (inner.type === 'CallExpression') {
+          const c = inner.callee
+          const leaf = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && c.property.type === 'Identifier' ? c.property.name : ''
+          const root = rootIdentifierName(inner)
+          if (HELPER_ASSERTION.test(leaf)) tc.hasHelperAssertion = true
+          else if (PAGE_OBJECT_MATCHER.test(leaf) && root !== 'expect') tc.hasHelperAssertion = true
+
+          if (leaf && root !== 'expect' && root !== 'assert' && !MODEL_BUILTIN_METHODS.has(leaf)) {
+            if (c.type === 'Identifier') {
+              if (!MODEL_BUILTIN_ROOTS.has(c.name)) {
+                helperCalls.push({ receiver: null, method: c.name })
+              }
+            } else if (c.type === 'MemberExpression' && c.property.type === 'Identifier') {
+              if (c.object.type === 'Identifier') {
+                if (!MODEL_BUILTIN_ROOTS.has(c.object.name)) {
+                  helperCalls.push({ receiver: c.object.name, method: leaf })
+                }
+              } else if (c.object.type === 'NewExpression' && c.object.callee.type === 'Identifier') {
+                helperCalls.push({ receiver: c.object.callee.name, method: leaf })
+              } else if (root && !MODEL_BUILTIN_ROOTS.has(root)) {
+                helperCalls.push({ receiver: null, method: leaf })
+              }
+            }
+          }
+        }
+
+        // .rejects accessor
+        if (
+          inner.type === 'MemberExpression' &&
+          inner.property.type === 'Identifier' &&
+          inner.property.name === 'rejects'
+        ) {
           tc.hasErrorPattern = true
         }
       }
+    })
 
-      cases.push(tc)
+    // Scan the callback BODY only: the test name itself ("should reject …") must not satisfy the check
+    if (callback.range) {
+      const testSrc = sliceRange(source, callback)
+      if (/\b(4[0-9]{2}|throw|toThrow|\.rejects|\.catch\s*\(|fail|error)\b/i.test(testSrc)) {
+        tc.hasErrorPattern = true
+      }
     }
+
+    cases.push(tc)
   })
 
   return cases

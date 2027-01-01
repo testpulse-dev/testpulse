@@ -4,9 +4,9 @@ import { analyzeDirectory } from '../analyzer.js'
 import { resolveJudgeConfig, type ResolvedJudgeConfig } from '../judge/client.js'
 import { defaultCacheDir, judgeFile, type JudgedFile } from '../judge/index.js'
 import { oneLine } from '../utils/text.js'
-import { changedSinceFilter, parseStrictArgs, reportRoot } from './shared.js'
+import { changedSinceFilter, parseStrictArgs, reportRoot, resolveDefaultTargetPath } from './shared.js'
 
-const JUDGEABLE = /\.(spec|test)\.[tj]sx?$|\.feature$/
+export const JUDGEABLE = /\.(?:spec|test|cy|e2e|pw|api|int)\.[cm]?[tj]sx?$|\.feature$/i
 
 const JUDGE_USAGE = `Usage: testpulse judge [path] [options]
 
@@ -63,7 +63,7 @@ export async function runJudge(argv: string[]): Promise<void> {
   if (!Number.isInteger(maxFiles) || maxFiles < 1) { console.error('--max-files must be a positive integer'); process.exit(2) }
   if (minScore !== undefined && !(minScore >= 1 && minScore <= 5)) { console.error('--min-score must be 1-5'); process.exit(2) }
 
-  const dir = path.resolve(process.cwd(), positionals[0] ?? './e2e')
+  const dir = path.resolve(process.cwd(), positionals[0] ?? resolveDefaultTargetPath())
   const cfg = judgeSetup('judge')
   const log = format === 'json' ? console.error : console.log
 

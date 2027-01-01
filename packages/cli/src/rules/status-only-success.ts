@@ -32,7 +32,7 @@ export function statusOnlySuccess(
   if (HEALTH_NAME.test(tc.name)) return []
   if (tc.hasErrorStatusAssertion) return [] // the test also pins an error outcome: not a bare happy-path status check
   if (ACCEPTANCE_NAME.test(tc.name)) return [] // "accepts X": the status IS the behaviour
-  if (!tc.asserts.every(a => STATUSY.test(a.subjectExpr) || a.matcher === 'toBeOK')) return []
+  if (!tc.asserts.every(a => a.isStatusSubject === true || (a.isStatusSubject !== false && (STATUSY.test(a.subjectExpr) || a.matcher === 'toBeOK')))) return []
 
   const helpers = tc.helperCalls ?? []
   if (tc.hasHelperAssertion) {

@@ -24,6 +24,8 @@ export interface JudgeClientOptions {
   provider?: JudgeProvider
   baseUrl?: string
   timeoutMs?: number
+  /** Base retry delay in milliseconds (default: 1000; delay = retryDelayMs * 2 ** attempt). */
+  retryDelayMs?: number
   /** Per-call random boundary nonce referenced in the system prompt for prompt isolation. */
   boundaryNonce?: string
 }
@@ -249,9 +251,10 @@ export async function callJudge(userContent: string, opts: JudgeClientOptions): 
         messages: [{ role: 'user', content: userContent }]
       })
 
+  const retryDelayMs = opts.retryDelayMs ?? 1000
   let lastErr = 'unknown error'
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await new Promise(r => setTimeout(r, 1000 * 2 ** attempt))
+    if (attempt > 0) await new Promise(r => setTimeout(r, retryDelayMs * 2 ** attempt))
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000)
     try {

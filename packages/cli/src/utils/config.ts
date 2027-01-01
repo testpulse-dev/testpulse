@@ -45,6 +45,14 @@ export interface ResolvedConfig {
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const VALID_SEVERITIES = new Set<IssueSeverity>(['critical', 'warning', 'info'])
+const KNOWN_CONFIG_KEYS = new Set([
+  'rules',
+  'ignoreFiles',
+  'productionDomains',
+  'requireIgnoreReason',
+  'scanUnitTests',
+  '$schema'
+])
 
 async function readJson<T>(filePath: string): Promise<T> {
   let st: Stats
@@ -64,8 +72,8 @@ async function readJson<T>(filePath: string): Promise<T> {
   }
   try {
     return JSON.parse(raw) as T
-  } catch (err) {
-    throw new Error(`Invalid JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
+  } catch {
+    throw new Error(`Invalid JSON in ${filePath}: invalid JSON syntax`)
   }
 }
 
@@ -75,6 +83,12 @@ function validateConfig(raw: unknown, filePath: string): { config: TestpulseConf
   }
   const obj = raw as Record<string, unknown>
   const warnings: string[] = []
+
+  for (const key of Object.keys(obj)) {
+    if (!KNOWN_CONFIG_KEYS.has(key)) {
+      warnings.push(`Unknown config key "${key}" in ${filePath}`)
+    }
+  }
 
   if (obj.ignoreFiles !== undefined) {
     if (!Array.isArray(obj.ignoreFiles) || !obj.ignoreFiles.every(x => typeof x === 'string')) {

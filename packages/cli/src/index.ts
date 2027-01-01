@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { readFile } from 'fs/promises'
 
-const USAGE = `Usage: testpulse <path> [options]          analyse a directory or file
+const USAGE = `Usage: testpulse [path] [options]          analyse a directory or file (defaults to ./e2e or .)
+       testpulse rules [--framework <fw>] [--category <cat>] [--format text|json]  list static analysis rules
        testpulse init [path] [--baseline] [--force]  detect tests/OpenAPI, create config & CI snippet
        testpulse baseline [path] [--prune] [--output <file>]  snapshot or prune legacy findings baseline
        testpulse mcp [--root <dir>]        start built-in MCP server over stdio
@@ -18,7 +19,9 @@ Analyse options:
   --push <api-url>            POST results to a Testpulse API
   --project <slug>            project slug (required with --push / ingest-openapi)
   --token <token>             project token (or TESTPULSE_TOKEN env var)
-  --no-exit                   don't exit 1 on critical issues
+  --min-score <0-100>         exit 1 if quality score is below threshold
+  --fail-on <critical|warning>  minimum severity that exits 1 (default: critical)
+  --no-exit                   don't exit non-zero on findings, threshold, or parse errors
   --no-ignore                 ignore .testpulse/ignores.json (show everything)
   --no-inline-ignore          ignore inline testpulse-disable-next-line comments
   --baseline [file]           apply baseline file (auto-applied when .testpulse/baseline.json exists)
@@ -30,6 +33,8 @@ Analyse options:
   --json-output <file>        additionally write JSON report to a file in the same run
   --sarif-output <file>       additionally write SARIF report to a file in the same run
   --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)
+  -v, --version               print CLI version and exit
+  -h, --help                  show this help
 
 Config files (project root):
   .testpulse/ignores.json     list of { fingerprint, rule?, reason? } to suppress
@@ -52,6 +57,11 @@ async function main(): Promise<void> {
   }
 
   switch (raw[0]) {
+    case 'rules': {
+      const { runRules } = await import('./commands/rules.js')
+      await runRules(raw.slice(1))
+      break
+    }
     case 'mcp': {
       const { runMcp } = await import('./commands/mcp.js')
       await runMcp(raw.slice(1))

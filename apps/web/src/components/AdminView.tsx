@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ensureOk } from '../api.js'
+import { createRequestScope, type RequestGuard } from '../auth.js'
 
 interface AdminProject {
   id: string
@@ -16,6 +17,17 @@ interface Token {
   createdAt: string
 }
 
+async function request<T>(url: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
+  const res = await fetch(url, {
+    method: init.method,
+    headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    signal: init.signal
+  })
+  await ensureOk(res)
+  return await res.json() as T
+}
+
 export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void }) {
   const [projects, setProjects] = useState<AdminProject[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -28,50 +40,37 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
   const [tokens, setTokens] = useState<Token[]>([])
   const [newTokenName, setNewTokenName] = useState('ci')
   const [generatedToken, setGeneratedToken] = useState<string | null>(null)
-  const tokensAbortRef = useRef<AbortController | null>(null)
-  const tokensReqIdRef = useRef(0)
-
-  async function request<T>(url: string, init: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {
-    const res = await fetch(url, {
-      method: init.method,
-      headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      signal: init.signal
-    })
-    await ensureOk(res)
-    return await res.json() as T
-  }
+  const [tokenScope] = useState(() => createRequestScope<string>())
 
   /** Every action reports its own failure; nothing is shown as done unless the server said so. */
-  async function attempt(what: string, action: () => Promise<void>) {
+  const attempt = useCallback(async (what: string, action: () => Promise<void>) => {
     setError(null)
     try { await action() } catch (e) {
       if (e instanceof Error && e.name === 'AbortError') return
       setError(`${what} failed: ${e instanceof Error ? e.message : String(e)}`)
     }
-  }
+  }, [])
 
-  async function loadProjects() {
+  const loadProjects = useCallback(async () => {
     setProjects((await request<{ projects: AdminProject[] }>('/api/admin/projects')).projects)
-  }
+  }, [])
 
-  async function fetchTokens(slug: string) {
-    tokensAbortRef.current?.abort()
-    const controller = new AbortController()
-    tokensAbortRef.current = controller
-    const reqId = ++tokensReqIdRef.current
+  const fetchTokens = useCallback(async (slug: string, guard?: RequestGuard<string>) => {
+    const { controller, isCurrent } = tokenScope.beginFetch(guard)
     const data = await request<{ tokens: Token[] }>(
       `/api/admin/projects/${encodeURIComponent(slug)}/tokens`,
       { signal: controller.signal }
     )
-    if (reqId !== tokensReqIdRef.current) return
+    if (!isCurrent()) return
     setTokens(data.tokens)
-  }
+  }, [tokenScope])
 
   useEffect(() => {
     void attempt('Loading projects', loadProjects)
-    return () => { tokensAbortRef.current?.abort() }
-  }, [])
+    return () => {
+      tokenScope.dispose()
+    }
+  }, [attempt, loadProjects, tokenScope])
 
   async function createProject() {
     if (!newSlug) return
@@ -95,9 +94,8 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
     if (!confirm(`Delete project "${slug}" and all its data? This cannot be undone.`)) return
     await attempt('Deleting the project', async () => {
       await request(`/api/admin/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' })
-      if (selectedProject === slug) {
-        tokensAbortRef.current?.abort()
-        tokensReqIdRef.current++
+      if (tokenScope.currentKey() === slug) {
+        tokenScope.select(null)
         setSelectedProject(null)
         setTokens([])
         setGeneratedToken(null)
@@ -108,27 +106,35 @@ export function AdminView({ onProjectsChanged }: { onProjectsChanged: () => void
   }
 
   async function loadTokens(slug: string) {
+    const guard = tokenScope.select(slug)
     setSelectedProject(slug)
     setTokens([])
     setGeneratedToken(null)
-    await attempt('Loading tokens', () => fetchTokens(slug))
+    await attempt('Loading tokens', () => fetchTokens(slug, guard))
   }
 
   async function generateNewToken() {
-    if (!selectedProject) return
+    const guard = tokenScope.capture()
+    const targetSlug = guard.key
+    if (!targetSlug) return
+    const tokenName = newTokenName || 'default'
     setGeneratedToken(null)
     await attempt('Generating the token', async () => {
-      const data = await request<{ token: string }>(`/api/admin/projects/${encodeURIComponent(selectedProject)}/tokens`, { method: 'POST', body: { name: newTokenName || 'default' } })
+      const data = await request<{ token: string }>(`/api/admin/projects/${encodeURIComponent(targetSlug)}/tokens`, { method: 'POST', body: { name: tokenName } })
+      if (!guard.isCurrent()) return
       setGeneratedToken(data.token)
-      await fetchTokens(selectedProject)
+      await fetchTokens(targetSlug, guard)
     })
   }
 
   async function revokeToken(token: Token) {
-    if (!selectedProject || !confirm(`Revoke token "${token.name}"? Pipelines using it will stop working.`)) return
+    const guard = tokenScope.capture()
+    const targetSlug = guard.key
+    if (!targetSlug || !confirm(`Revoke token "${token.name}"? Pipelines using it will stop working.`)) return
     await attempt('Revoking the token', async () => {
       await request(`/api/admin/tokens/${encodeURIComponent(token.id)}`, { method: 'DELETE' })
-      await fetchTokens(selectedProject)
+      if (!guard.isCurrent()) return
+      await fetchTokens(targetSlug, guard)
     })
   }
 

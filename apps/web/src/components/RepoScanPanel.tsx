@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ensureOk } from '../api.js'
 
 const JSON_HEADERS: Record<string, string> = { 'content-type': 'application/json' }
@@ -25,6 +25,8 @@ export function RepoScanPanel({ project }: { project: string }) {
   const [error, setError] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
+  const saveAbortRef = useRef<AbortController | null>(null)
+  const scanAbortRef = useRef<AbortController | null>(null)
 
   // `fillForm` is off after saving: the form already holds what was sent
   const loadConfig = useCallback(async (fillForm: boolean, signal?: AbortSignal) => {
@@ -52,10 +54,17 @@ export function RepoScanPanel({ project }: { project: string }) {
       if (controller.signal.aborted) return
       setLoadError(`Could not load the repo config: ${String(e)}`)
     })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      saveAbortRef.current?.abort()
+      scanAbortRef.current?.abort()
+    }
   }, [loadConfig])
 
   async function saveConfig() {
+    saveAbortRef.current?.abort()
+    const controller = new AbortController()
+    saveAbortRef.current = controller
     setSaving(true); setError(null); setMessage(null)
     try {
       // an empty string clears the stored value; leaving a field out would keep it
@@ -67,28 +76,50 @@ export function RepoScanPanel({ project }: { project: string }) {
         junitPath: form.junitPath
       }
       if (form.repoToken) body.repoToken = form.repoToken
-      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { method: 'PATCH', headers: JSON_HEADERS, body: JSON.stringify(body) })
+      const res = await fetch(`/api/projects/${encodeURIComponent(project)}/repo`, { method: 'PATCH', headers: JSON_HEADERS, body: JSON.stringify(body), signal: controller.signal })
       await ensureOk(res)
+      if (controller.signal.aborted) return
       setMessage('Repo config saved.')
       setForm(prev => ({ ...prev, repoToken: '' }))
-      await loadConfig(false)
-    } catch (e) { setError(String(e)) }
-    finally { setSaving(false) }
+      await loadConfig(false, controller.signal)
+    } catch (e) {
+      if (!controller.signal.aborted) setError(String(e))
+    } finally {
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null
+        setSaving(false)
+      }
+    }
   }
 
   async function runScan() {
+    scanAbortRef.current?.abort()
+    const controller = new AbortController()
+    scanAbortRef.current = controller
     setScanning(true); setScanLog([]); setError(null); setMessage(null)
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(project)}/scan`, {
         method: 'POST', headers: JSON_HEADERS,
-        body: JSON.stringify({ scanCodebase: true })
+        body: JSON.stringify({ scanCodebase: true }),
+        signal: controller.signal
       })
       const data = await res.json().catch(() => ({})) as { runId?: string; score?: number; log?: string[]; error?: string }
+      if (controller.signal.aborted) return
       if (data.log) setScanLog(data.log)
-      if (!res.ok || data.error) setError(data.error ?? `Scan failed (API ${res.status})`)
-      else setMessage(`Scan complete. Run ${data.runId?.slice(0, 8)} — score ${data.score}/100`)
-    } catch (e) { setError(String(e)) }
-    finally { setScanning(false) }
+      if (!res.ok || data.error) {
+        setError(data.error ?? `Scan failed (API ${res.status})`)
+      } else {
+        setMessage(`Scan complete. Run ${data.runId?.slice(0, 8)} — score ${data.score}/100`)
+        await loadConfig(false, controller.signal).catch(() => {})
+      }
+    } catch (e) {
+      if (!controller.signal.aborted) setError(String(e))
+    } finally {
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null
+        setScanning(false)
+      }
+    }
   }
 
   return (

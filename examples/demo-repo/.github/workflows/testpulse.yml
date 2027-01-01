@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: testpulse-dev/testpulse@v0.6.1
+      - uses: testpulse-dev/testpulse@v0.6.2
         with:
           path: ./tests
           openapi: ./openapi.yaml

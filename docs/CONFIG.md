@@ -90,6 +90,7 @@ Create a starter config automatically with `npx testpulse init` (or `npx testpul
 ```
 
 - `scanUnitTests` defaults to `false`: plain Vitest/Jest unit tests that do not make HTTP calls (`supertest`, `fetch`, `axios`, `ky`) are skipped unless `scanUnitTests: true` is configured.
+- Unknown top-level keys (such as typos like `"ignoreFile"`) and unknown rule IDs emit a warning during analysis instead of failing silently; `"$schema"` is allowed as a recognized top-level key for editor autocomplete.
 - Some rules are **off by default** because they measured as noise on real suites (marked in [RULES.md](RULES.md)); enable one with `"karate-endpoint-coverage-overlap": {}` or `{ "off": false }`.
 
 ---

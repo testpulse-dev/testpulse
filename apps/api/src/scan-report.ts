@@ -1,5 +1,5 @@
-import path from 'path'
-import type { CliEngine } from './cli-modules.js'
+import path from 'node:path'
+import { redactSecrets as defaultRedactSecrets, type CliEngine } from './cli-modules.js'
 
 type Outcome = Awaited<ReturnType<CliEngine['analyzeDirectory']>>
 
@@ -7,16 +7,21 @@ type Outcome = Awaited<ReturnType<CliEngine['analyzeDirectory']>>
  * What a repository scan stores. Paths are relative to the repository (the clone lives in a temporary directory),
  * and the score comes from the CLI's own formula, so scanned and pushed runs are comparable.
  */
-export function summarizeScan(outcome: Outcome, repoRoot: string, computeScore: CliEngine['computeScore']) {
+export function summarizeScan(
+  outcome: Outcome,
+  repoRoot: string,
+  computeScore: CliEngine['computeScore'],
+  redact: CliEngine['redactSecrets'] = defaultRedactSecrets
+) {
   const relative = (file: string) => path.relative(repoRoot, file).replace(/\\/g, '/')
   const issues = outcome.results.flatMap(r => r.issues.map(i => ({
     file: relative(r.file),
     line: i.line,
     rule: i.rule,
     severity: i.severity,
-    message: i.message,
+    message: redact(i.message),
     fingerprint: i.fingerprint ?? null,
-    scenarioName: i.scenarioName ?? null
+    scenarioName: i.scenarioName ? redact(i.scenarioName) : null
   })))
   const count = (severity: string) => issues.filter(i => i.severity === severity).length
   const critical = count('critical')
@@ -31,10 +36,10 @@ export function summarizeScan(outcome: Outcome, repoRoot: string, computeScore: 
   })
   const endpoints = (outcome.endpoints ?? []).map(e => ({
     verb: e.verb,
-    path: e.path,
+    path: redact(e.path),
     file: e.file ? relative(e.file) : e.file,
     line: e.line,
-    scenarioName: e.scenarioName
+    scenarioName: e.scenarioName !== undefined ? redact(e.scenarioName) : e.scenarioName
   }))
   return { issues, endpoints, critical, score, filesScanned: outcome.results.length }
 }

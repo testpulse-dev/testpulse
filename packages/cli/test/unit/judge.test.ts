@@ -74,7 +74,7 @@ test('judge client: structured result, out-of-range scores dropped', async () =>
 
 test('judge client: retries transient 5xx/529, fails fast on 401 without echoing the request', async () => {
   mode = 'flaky'; hits = 0
-  assert.equal((await callJudge('- "t" (line 1)', opts())).length, 1)
+  assert.equal((await callJudge('- "t" (line 1)', { ...opts(), retryDelayMs: 5 })).length, 1)
   assert.equal(hits, 3)
   mode = 'unauthorized'; hits = 0
   await assert.rejects(() => callJudge('SECRET-TEST-CODE-TOKEN', opts()), (e: Error) => /401/.test(e.message) && !e.message.includes('SECRET-TEST-CODE-TOKEN'))
@@ -333,7 +333,7 @@ test('judge hardening: Anthropic /v1 dedup, Azure query preservation, HTTPS/loop
         }]
       }), { status: 200 })
     }, async () => {
-      const res = await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com' })
+      const res = await callJudge('x', { apiKey: 'k', model: 'm', baseUrl: 'https://api.anthropic.com', retryDelayMs: 5 })
       assert.equal(res.length, 1)
       assert.equal(retryAttempts, 2)
       assert.equal(retryCanceled, true)

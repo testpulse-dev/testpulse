@@ -8,7 +8,7 @@ All commands validate flags strictly using Node's built-in `util.parseArgs`: unk
 npx testpulse [path] [options]
 ```
 
-`<path>` can be a directory (default `./e2e`) or a single test file.
+`<path>` can be a directory (defaults to `./e2e` if present, otherwise `.`) or a single test file. Pass `-v` / `--version` to print the CLI version.
 
 | Flag | Description |
 |------|-------------|
@@ -16,7 +16,9 @@ npx testpulse [path] [options]
 | `--project <slug>` | Project slug (required with `--push`) |
 | `--token <token>` | Bearer token (or `TESTPULSE_TOKEN` env var) |
 | `--junit <glob>` | Parse JUnit XML for pass/fail per scenario |
-| `--no-exit` | Don't exit 1 on critical issues |
+| `--min-score <0-100>` | Exit 1 when the quality score is below this threshold |
+| `--fail-on <critical\|warning>` | Minimum severity that causes exit 1 (default: `critical`) |
+| `--no-exit` | Don't exit non-zero on findings, score gates, or parse errors |
 | `--no-ignore` | Skip `.testpulse/ignores.json` |
 | `--no-inline-ignore` | Skip inline `testpulse-disable-next-line` comments |
 | `--baseline [file]` | Apply a baseline file (auto-applied when `.testpulse/baseline.json` exists) |
@@ -29,11 +31,17 @@ npx testpulse [path] [options]
 | `--changed-since <ref>` | Only report files changed vs a git ref (CI: `fetch-depth: 0`) |
 
 `node_modules`, `dist`, `build`, `target` and Playwright report directories are not analysed. A file that cannot be parsed is listed under
-"Could not be analysed" and does not count as clean; it does not change the exit code.
+"Could not be analysed" and does not count as clean; if 100% of scanned files fail to parse (and `--no-exit` is not set), the CLI exits with code `2`.
+
+### Listing registered rules
+
+```bash
+npx testpulse rules [--framework playwright|cypress|vitest|jest|karate|cucumber|selenium] [--category <cat>] [--format text|json]
+```
 
 ### Supported frameworks
 
-- **Playwright** (`*.spec.ts`, `*.spec.tsx`, or `@playwright/test` imports) with cross-file TypeScript/JavaScript Page Object & helper resolution
+- **Playwright** (`@playwright/test` imports, custom-fixture specs, and Playwright cues such as `page.*`, `locator()`, or `{ page, request, context, browser }` across `*.{spec,test,e2e,pw,api,int}.{ts,tsx,js,jsx}` files; plain Jest/Vitest `.spec.ts` unit tests without HTTP calls or Playwright cues are skipped unless `scanUnitTests: true`) with cross-file TypeScript/JavaScript Page Object & helper resolution
 - **Cypress** (`*.cy.{ts,tsx,js,jsx}`, `'cypress'` imports, or `cy.*` inside `it`/`describe`)
 - **Vitest / Jest API tests** (`supertest`, `fetch`, `axios`, `ky`); plain unit tests without an HTTP layer are skipped unless `scanUnitTests: true` is set in `.testpulse/config.json` (see [docs/CONFIG.md](CONFIG.md))
 - **Karate** (`.feature`), **Cucumber** (TS & Java steps), **Selenium** (Java), and **REST Assured** (Java, extracted for `security-coverage`)
@@ -43,8 +51,8 @@ For GitLab CI and Azure DevOps Pipelines templates (HTML report artifacts, exit 
 ### Exit codes
 
 - `0` — no blocking findings (or `--no-exit` passed)
-- `1` — critical findings (new findings when a baseline is active) or a configured subcommand gate (`security-coverage --min-coverage`, `judge --min-score`, `--fail-on`) did not pass
-- `2` — invalid arguments, runtime failure, or failed HTTP upload (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`)
+- `1` — findings at/above `--fail-on` (default `critical`; new findings only when a baseline is active), `--min-score` not met, or a subcommand gate (`security-coverage --min-coverage`, `judge --min-score`, `--fail-on`) did not pass
+- `2` — invalid arguments, 100% parse failure (without `--no-exit`), corrupt config/baseline, runtime failure, or failed HTTP upload (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`)
 
 Uploads (`--push`, `ingest-openapi`, `ingest-docs`, `scan-codebase`, and `judge` via `TESTPULSE_JUDGE_BASE_URL`) require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`), even without an authentication token; set `TESTPULSE_ALLOW_INSECURE_HTTP=1` only on a trusted private network.
 
@@ -130,7 +138,7 @@ npx testpulse judge-eval labels.json ./e2e        # agreement with your own huma
 
 Reviews each test against the behaviour its name promises (score 1–5, missing cases, a suggested test for weak ones),
 using the static findings and locally imported modules as context. Test code is sent **only when you run `judge`**,
-with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation; LLM responses are strictly validated against the evaluation schema. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`); pass `--no-cache` to bypass the cache. `--min-score <1-5>` applies to `judge` only (the GitHub Action exposes a 0–100 `min-score` input for overall quality score).
+with credentials redacted first and untrusted code wrapped in per-call random boundary markers for prompt isolation; LLM responses are strictly validated against the evaluation schema. Local imports are followed only within the git repository. Results are cached by content hash in your user cache directory (`~/.cache/testpulse/judge`, or `TESTPULSE_CACHE_DIR`); pass `--no-cache` to bypass the cache. On `judge`, `--min-score <1-5>` scores the 1–5 judge average (on `analyse`, `--min-score <0-100>` checks the 0–100 static quality score).
 
 ### Testing AI apps and auditing MCP servers
 

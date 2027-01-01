@@ -6,7 +6,7 @@ import { decryptIfNeeded, decryptStoredSecret } from '../crypto.js'
 import { postWebhook, slackText } from '../webhook.js'
 import { sanitizeError } from '../scan-safety.js'
 import { intParam } from '../stats.js'
-import { diffScenarioStatuses, findPreviousScenarios } from './scenarios.js'
+import { diffScenarioStatuses, findPreviousScenarios, perRunScenarioStatusCte } from './scenarios.js'
 
 export type DigestSummaryRow = {
   runs_in_window: number
@@ -78,13 +78,10 @@ export function buildDigestFlakyTopQuery(
 ) {
   const startIso = windowStart.toISOString()
   return sql`
-    WITH recent_window_runs AS (
-      SELECT r.id
-      FROM runs r
-      WHERE r.project_id = ${projectId} AND r.created_at >= ${startIso}::timestamptz
-      ORDER BY r.created_at DESC, r.id DESC
-      LIMIT ${maxRuns}
-    )
+    WITH ${perRunScenarioStatusCte(projectId, {
+      maxRuns,
+      runFilter: sql`r.created_at >= ${startIso}::timestamptz`
+    })}
     SELECT
       sr.suite,
       MIN(sr.classname) AS classname,
@@ -94,9 +91,8 @@ export function buildDigestFlakyTopQuery(
         NULLIF(count(*) FILTER (WHERE sr.status IN ('pass', 'fail', 'error')), 0)
       ) * 100)::int AS pass_rate,
       count(*)::int AS appearances
-    FROM scenario_runs sr
-    INNER JOIN recent_window_runs rr ON rr.id = sr.run_id
-    GROUP BY sr.suite, COALESCE(sr.classname, ''), sr.name
+    FROM per_run sr
+    GROUP BY sr.suite, sr.classname_key, sr.name
     HAVING count(*) >= 3
       AND count(*) FILTER (WHERE sr.status = 'pass') > 0
       AND count(*) FILTER (WHERE sr.status IN ('fail', 'error')) > 0

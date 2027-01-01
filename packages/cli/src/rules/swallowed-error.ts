@@ -1,5 +1,7 @@
+import { simpleTraverse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import type { Issue } from '../types.js'
+import { rootIdentifierName, unwrapExpectPropertyAssertion } from '../parsers/ts-ast-utils.js'
 
 function isEmptyBlock(block: TSESTree.BlockStatement): boolean {
   return block.body.every(s => s.type === 'EmptyStatement')
@@ -18,14 +20,34 @@ function trailingComment(block: TSESTree.Node, source: string): boolean {
   return /\/\/|\/\*/.test(source.slice(block.range[1], end === -1 ? undefined : end))
 }
 
+/** AST check for actual `expect(...)` / `assert(...)` / `assert.*(...)` calls (ignores strings, selectors, comments). */
+function containsAssertionCall(root: TSESTree.Node | undefined): boolean {
+  if (!root) return false
+  let found = false
+  simpleTraverse(root, {
+    enter(n) {
+      if (found) return
+      if (n.type === 'MemberExpression' && unwrapExpectPropertyAssertion(n)) {
+        found = true
+        return
+      }
+      if (n.type !== 'CallExpression') return
+      const rootName = rootIdentifierName(n)
+      if (rootName === 'expect' || rootName === 'assert') {
+        found = true
+      }
+    }
+  })
+  return found
+}
+
 export function swallowedError(node: TSESTree.Node, parent: TSESTree.Node | undefined, source: string): Issue[] {
   // try { … } catch (e) {}
   if (node.type === 'CatchClause' && isEmptyBlock(node.body)) {
     // a comment inside the block means the author documented the intent ("ignore 404")
     if (/\/\/|\/\*/.test(text(node.body, source))) return []
     if (trailingComment(node.body, source)) return [] // `} catch {} // eslint-disable-line no-empty`: deliberate and tool-acknowledged
-    const tryBlock = parent?.type === 'TryStatement' ? text(parent.block, source) : ''
-    const guardsAssertion = /\bexpect\b|\bassert\b/.test(tryBlock)
+    const guardsAssertion = parent?.type === 'TryStatement' && containsAssertionCall(parent.block)
     return [{
       rule: 'swallowed-error',
       severity: guardsAssertion ? 'critical' : 'warning',
@@ -53,9 +75,10 @@ export function swallowedError(node: TSESTree.Node, parent: TSESTree.Node | unde
       isEmptyBlock(arg.body as TSESTree.BlockStatement)
     ) {
       if (/\/\/|\/\*/.test(text(arg.body as TSESTree.Node, source))) return []
-      const receiver = text(node.callee.object as TSESTree.Node, source)
-      if (CLEANUP_CALL.test(receiver)) return []
-      const guardsAssertion = /\bexpect\b/.test(receiver)
+      const receiverNode = node.callee.object as TSESTree.Node
+      const guardsAssertion = containsAssertionCall(receiverNode)
+      const receiver = text(receiverNode, source)
+      if (!guardsAssertion && CLEANUP_CALL.test(receiver)) return []
       return [{
         rule: 'swallowed-error',
         severity: guardsAssertion ? 'critical' : 'warning',

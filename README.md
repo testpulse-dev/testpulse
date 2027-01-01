@@ -81,7 +81,7 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: testpulse-dev/testpulse@v0.6.1
+  - uses: testpulse-dev/testpulse@v0.6.2
     with:
       path: ./e2e
       min-score: 60

@@ -1,10 +1,10 @@
-import { parse, simpleTraverse } from '@typescript-eslint/typescript-estree'
+import { parse } from '@typescript-eslint/typescript-estree'
 import type { EndpointCoverage, Issue } from '../types.js'
 import { noHardWait } from '../rules/no-hard-wait.js'
 import { noAssertion } from '../rules/no-assertion.js'
 import { noCssSelector } from '../rules/no-css-selector.js'
 import { noGenericName } from '../rules/no-generic-name.js'
-import { missingAwait } from '../rules/missing-await.js'
+import { createMissingAwaitContext, missingAwait } from '../rules/missing-await.js'
 import { playwrightTestOnly } from '../rules/playwright-test-only.js'
 import { playwrightConditionalInTest } from '../rules/playwright-conditional-in-test.js'
 import { playwrightHardcodedTimeout } from '../rules/playwright-hardcoded-timeout.js'
@@ -23,6 +23,7 @@ import { overmockedE2e } from '../rules/overmocked-e2e.js'
 import { countPlaywrightTests, extractReceiverTypes, extractTestCases } from './playwright-model.js'
 import { extractPlaywrightEndpoints } from './playwright-api.js'
 import { isJsxFile } from './jsx.js'
+import { traverseActiveAst, walkActiveTests } from './ts-ast-utils.js'
 import type { TsProjectIndex } from './ts-project.js'
 
 export interface PlaywrightParseOutput {
@@ -43,24 +44,27 @@ export function parsePlaywrightDetailed(
   })
 
   const fileReceiverTypes = extractReceiverTypes(ast)
+  const missingAwaitCtx = createMissingAwaitContext(ast)
   const issues: Issue[] = []
 
-  // Per-node rules — run on every AST node
-  simpleTraverse(ast, {
-    enter(node, parent) {
-      issues.push(...noHardWait(node))
-      issues.push(...noAssertion(node, tsIndex, fileReceiverTypes))
-      issues.push(...noCssSelector(node))
-      issues.push(...noGenericName(node))
-      issues.push(...missingAwait(node, parent))
-      issues.push(...playwrightTestOnly(node))
-      issues.push(...playwrightConditionalInTest(node))
-      issues.push(...playwrightHardcodedTimeout(node))
-      issues.push(...tautologicalAssertion(node))
-      issues.push(...broadStatusAssertion(node))
-      issues.push(...overmockedE2e(node))
-      issues.push(...swallowedError(node, parent as import('@typescript-eslint/typescript-estree').TSESTree.Node | undefined, source))
-    }
+  // Per-node rules — run on every active AST node, pruning entire skipped-describe subtrees
+  traverseActiveAst(ast, (node, parent) => {
+    issues.push(...noHardWait(node))
+    issues.push(...noCssSelector(node))
+    issues.push(...noGenericName(node))
+    issues.push(...missingAwait(node, parent, missingAwaitCtx))
+    issues.push(...playwrightTestOnly(node))
+    issues.push(...playwrightHardcodedTimeout(node))
+    issues.push(...tautologicalAssertion(node))
+    issues.push(...broadStatusAssertion(node))
+    issues.push(...overmockedE2e(node))
+    issues.push(...swallowedError(node, parent, source))
+  })
+
+  // Per-active-test rules — invoke stateless rules directly on each active test call
+  walkActiveTests(ast, { includeSpecify: false }, callNode => {
+    issues.push(...noAssertion(callNode, tsIndex, fileReceiverTypes))
+    issues.push(...playwrightConditionalInTest(callNode))
   })
 
   // Source-level rules (regex on raw text)

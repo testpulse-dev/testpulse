@@ -1,14 +1,19 @@
+import { stripCommentsPreservingLines } from '../security/classify.js'
 import type { Issue } from '../types.js'
-import { isCommentLine, stripBlockCommentsFromLine } from './security-hygiene.js'
+import { isCommentLine } from './security-hygiene.js'
 
 /** Strong signals that the code under test is (or talks to) an LLM. Deliberately avoids bare "prompt" and bare "completion". */
 export const LLM_SIGNAL = /\b(openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex|llm|chatbot|copilot|chat\/completions|createCompletion|textCompletion|completion\.choices|completions\.create|embeddings?)\b|system[_ ]prompt/i
 export const TOOL_SIGNAL = /\b(tool_use|tool_calls?|function_call|tools\/call|mcp|agent(ic)?|function[-_ ]calling)\b/i
 
+const LLM_SDK_IMPORT = /\b(?:from[ \t]+['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex|cohere|mistral|google\/generative-ai)[^'"\n]{0,40}['"]|require\([ \t]*['"][^'"\n]{0,80}(?:openai|anthropic|langchain|llamaindex)[^'"\n]{0,40}['"][ \t]*\)|import[ \t]+(?:com\.openai|com\.anthropic|dev\.langchain4j|org\.springframework\.ai)\b)/i
+const LLM_APP_RUNTIME_SIGNAL = /\b(?:llm|chatbot|copilot|openaiClient|anthropicClient|llmClient|chat\/completions|api\/chat|createCompletion|textCompletion|generateText|streamText|completion\.choices|completions\.create|messages\.create|api\.openai\.com|api\.anthropic\.com)\b|\/v1\/(?:messages|responses)\b|system[_ ]prompt/i
+const LLM_CODE_IDENTIFIER = /\b(?:openai|anthropic|claude|gpt-?\d|gemini|llama|mistral|langchain|llamaindex)\b/i
+
 const MAX_LINE_LENGTH = 4000
 const FLOOR_PROXIMITY_LINES = 25
-const LLM_OUTPUT_SUBJECT = /(content|text|answer|completion|message|output|reply|response\.?body|result)/i
-const KARATE_SUBJECT = /(content|text|answer|completion|message|output|reply)/i
+const LLM_OUTPUT_SUBJECT = /(?:content|text|answer|completion|output|reply|\bresponse\.?body[ \t]*$|\bchoices\b[^)\n]{0,40}\bmessage\b|\b(?:assistant|ai|bot|chat|llm|model|completion)[._-]?(?:message|result|response)\b)/i
+const KARATE_SUBJECT = /(?:content|text|answer|completion|output|reply|\bchoices\b[^)\n]{0,40}\bmessage\b|\b(?:assistant|ai|bot|chat|llm|model|completion)[._-]?message\b)/i
 const SCORE_SUBJECT = /(score|accuracy|similarity|f1|rouge|bleu)/i
 const EXACT_LLM_STRING = /expect\(([^)]{1,200})\)\s{0,20}\.(toBe|toEqual|toStrictEqual)\(\s{0,20}(['"`])((?:(?!\3).){20,})\3/g
 const CHAI_EXACT_STRING = /expect\(([^)]{1,200})\)\s{0,20}\.to\.(?:be\.)?(?:eq|equal|eql)\(\s{0,20}(['"`])((?:(?!\2).){20,})\2/g
@@ -25,25 +30,47 @@ function normalizeScoreSubject(raw: string): string {
   return raw.trim().replace(/\s*\.\s*/g, '.').replace(/\s+/g, ' ')
 }
 
+function stripQuotedStrings(line: string): string {
+  let out = ''
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i++
+      while (i < line.length) {
+        if (line[i] === '\\' && i + 1 < line.length) { i += 2; continue }
+        if (line[i] === ch) { i++; break }
+        i++
+      }
+      out += ' '
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+function hasLlmRuntimeSignal(lines: string[]): boolean {
+  for (const line of lines) {
+    if (line.length === 0) continue
+    if (LLM_SDK_IMPORT.test(line) || LLM_APP_RUNTIME_SIGNAL.test(line)) return true
+    if (LLM_CODE_IDENTIFIER.test(stripQuotedStrings(line))) return true
+  }
+  return false
+}
+
 function stripCommentLines(source: string): string[] {
-  const rawLines = source.split(/\r?\n/)
-  const codeLines: string[] = new Array(rawLines.length)
-  let inBlockComment = false
-  for (let i = 0; i < rawLines.length; i++) {
-    const raw = rawLines[i]
-    if (raw.length > MAX_LINE_LENGTH) {
+  const strippedLines = stripCommentsPreservingLines(source).split(/\r?\n/)
+  const codeLines: string[] = new Array(strippedLines.length)
+  for (let i = 0; i < strippedLines.length; i++) {
+    const code = strippedLines[i]
+    if (code.length > MAX_LINE_LENGTH) {
       codeLines[i] = ''
       continue
     }
-    const rawTrimmed = raw.trim()
-    if (!inBlockComment && (rawTrimmed.startsWith('//') || rawTrimmed.startsWith('#') || (rawTrimmed.startsWith('*') && isCommentLine(rawTrimmed)))) {
-      codeLines[i] = ''
-      continue
-    }
-    const stripped = stripBlockCommentsFromLine(raw, inBlockComment)
-    inBlockComment = stripped.inBlockComment
-    const codeTrimmed = stripped.code.trim()
-    codeLines[i] = codeTrimmed.length === 0 || isCommentLine(codeTrimmed) ? '' : stripped.code
+    const codeTrimmed = code.trim()
+    codeLines[i] = codeTrimmed.length === 0 || isCommentLine(codeTrimmed) ? '' : code
   }
   return codeLines
 }
@@ -77,14 +104,17 @@ function hasLocalFloor(floors: Map<string, number[]>, subject: string, lineIndex
 }
 
 export function scanAiApp(source: string): Issue[] {
+  if (!LLM_SIGNAL.test(source)) return []
   const lines = stripCommentLines(source)
   if (!lines.some(line => line.length > 0 && LLM_SIGNAL.test(line))) return []
+  if (!hasLlmRuntimeSignal(lines)) return []
   const issues: Issue[] = []
   const floors = collectNumericFloors(lines)
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     if (line.length === 0) continue
+
     let exactMatched = false
     for (const m of line.matchAll(EXACT_LLM_STRING)) {
       if (LLM_OUTPUT_SUBJECT.test(m[1])) { exactMatched = true; break }

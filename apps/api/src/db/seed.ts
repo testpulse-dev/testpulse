@@ -5,15 +5,35 @@ import {
   runs,
   issues,
   runEndpoints,
+  scenarioRuns,
   coverageTargets,
   gapSuggestions
 } from './schema.js'
 import { scoreHealthComponents } from '../services/health.js'
+import { diffScenarioStatuses, type ScenarioStatusRow } from '../services/scenarios.js'
 
 const PROJECT_SLUG = 'demo-acme-bank'
 const PROJECT_NAME = 'Acme demo data'
 
-interface DemoRun {
+interface DemoIssue {
+  file: string
+  line: number
+  rule: string
+  severity: 'critical' | 'warning' | 'info'
+  message: string
+  scenarioName?: string
+}
+
+interface DemoScenario {
+  suite: string
+  classname: string | null
+  name: string
+  status: 'pass' | 'fail' | 'skip' | 'error'
+  durationMs: number
+  failureMessage?: string | null
+}
+
+export interface DemoRun {
   daysAgo: number
   score: number
   critical: number
@@ -23,7 +43,8 @@ interface DemoRun {
   commitSha: string
   branch: string
   endpointsCovered: Array<{ verb: string; path: string; scenarioName: string }>
-  exampleIssues: Array<{ file: string; line: number; rule: string; severity: 'critical' | 'warning' | 'info'; message: string }>
+  exampleIssues: DemoIssue[]
+  scenarioResults: DemoScenario[]
 }
 
 const DEMO_TARGETS = [
@@ -38,32 +59,66 @@ const DEMO_TARGETS = [
   { verb: 'GET', path: '/users/me', domain: 'user', summary: 'Current user profile' }
 ]
 
-const RUNS: DemoRun[] = [
-  {
-    daysAgo: 21, score: 34, critical: 8, warning: 22, info: 4, filesScanned: 58, commitSha: 'a1b2c3d', branch: 'main',
+function makeDemoRun(spec: Omit<DemoRun, 'critical' | 'warning' | 'info'>): DemoRun {
+  return {
+    ...spec,
+    critical: spec.exampleIssues.filter(i => i.severity === 'critical').length,
+    warning: spec.exampleIssues.filter(i => i.severity === 'warning').length,
+    info: spec.exampleIssues.filter(i => i.severity === 'info').length
+  }
+}
+
+export const DEMO_RUNS: DemoRun[] = [
+  makeDemoRun({
+    daysAgo: 21, score: 34, filesScanned: 58, commitSha: 'a1b2c3d', branch: 'main',
     endpointsCovered: [
       { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
       { verb: 'POST', path: '/auth/login', scenarioName: 'valid login returns token' }
     ],
     exampleIssues: [
-      { file: 'tests/booking/listBookings.feature', line: 12, rule: 'karate-no-assertion', severity: 'critical', message: 'Scenario has no Then, no match/status/assert' },
-      { file: 'tests/auth/login.feature', line: 20, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry' }
+      { file: 'tests/booking/listBookings.feature', line: 12, rule: 'karate-no-assertion', severity: 'critical', message: 'Scenario has no Then, no match/status/assert', scenarioName: 'list bookings as admin' },
+      { file: 'e2e/bookings/checkout.spec.ts', line: 34, rule: 'tautological-assertion', severity: 'critical', message: 'Assertion expect(true).toBe(true) can never fail', scenarioName: 'create booking with valid inputs' },
+      { file: 'e2e/transfers/settle.spec.ts', line: 51, rule: 'swallowed-error', severity: 'critical', message: 'Empty catch block silences transfer assertion failure', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'tests/auth/login.feature', line: 20, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry', scenarioName: 'valid login returns token' },
+      { file: 'e2e/bookings/checkout.spec.ts', line: 19, rule: 'no-hard-wait', severity: 'warning', message: 'page.waitForTimeout(3000) — use auto-waiting locators', scenarioName: 'create booking with valid inputs' },
+      { file: 'e2e/users/profile.spec.ts', line: 28, rule: 'weak-assertion-only', severity: 'warning', message: 'Only toBeDefined() assertions — response payload values are not verified', scenarioName: 'returns current user profile' },
+      { file: 'e2e/bookings/summary.spec.ts', line: 41, rule: 'snapshot-only', severity: 'info', message: 'Test relies solely on snapshot assertions' }
+    ],
+    scenarioResults: [
+      { suite: 'bookings', classname: 'BookingFeature', name: 'list bookings as admin', status: 'pass', durationMs: 310 },
+      { suite: 'bookings', classname: 'e2e/bookings/checkout.spec.ts', name: 'create booking with valid inputs', status: 'pass', durationMs: 1420 },
+      { suite: 'transfers', classname: 'TransferFeature', name: 'transfer status progresses to SETTLED', status: 'fail', durationMs: 2890, failureMessage: 'expected status SETTLED after 2000ms sleep, got PENDING' },
+      { suite: 'transfers', classname: 'e2e/transfers/settle.spec.ts', name: 'creates transfer', status: 'pass', durationMs: 1750 },
+      { suite: 'auth', classname: 'AuthFeature', name: 'valid login returns token', status: 'pass', durationMs: 220 },
+      { suite: 'users', classname: 'e2e/users/profile.spec.ts', name: 'returns current user profile', status: 'pass', durationMs: 490 }
     ]
-  },
-  {
-    daysAgo: 14, score: 48, critical: 5, warning: 18, info: 3, filesScanned: 60, commitSha: 'b2c3d4e', branch: 'main',
+  }),
+  makeDemoRun({
+    daysAgo: 14, score: 48, filesScanned: 60, commitSha: 'b2c3d4e', branch: 'main',
     endpointsCovered: [
       { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
       { verb: 'POST', path: '/bookings', scenarioName: 'create booking with valid inputs' },
       { verb: 'POST', path: '/auth/login', scenarioName: 'valid login returns token' }
     ],
     exampleIssues: [
-      { file: 'tests/booking/createBooking.feature', line: 18, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(3000) — use retry' },
-      { file: 'tests/auth/login.feature', line: 20, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry' }
+      { file: 'e2e/transfers/settle.spec.ts', line: 51, rule: 'swallowed-error', severity: 'critical', message: 'Empty catch block silences transfer assertion failure', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'e2e/bookings/checkout.spec.ts', line: 44, rule: 'no-assertion', severity: 'critical', message: 'Test submits booking form without verifying the outcome', scenarioName: 'create booking with valid inputs' },
+      { file: 'tests/booking/createBooking.feature', line: 18, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(3000) — use retry', scenarioName: 'create booking with valid inputs' },
+      { file: 'tests/transfers/createTransfer.feature', line: 33, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'e2e/users/profile.spec.ts', line: 28, rule: 'weak-assertion-only', severity: 'warning', message: 'Only toBeTruthy() assertions — user fields are not verified', scenarioName: 'returns current user profile' },
+      { file: 'e2e/bookings/summary.spec.ts', line: 41, rule: 'snapshot-only', severity: 'info', message: 'Test relies solely on snapshot assertions' }
+    ],
+    scenarioResults: [
+      { suite: 'bookings', classname: 'BookingFeature', name: 'list bookings as admin', status: 'pass', durationMs: 325 },
+      { suite: 'bookings', classname: 'e2e/bookings/checkout.spec.ts', name: 'create booking with valid inputs', status: 'fail', durationMs: 3150, failureMessage: 'Timed out waiting for booking confirmation banner' },
+      { suite: 'transfers', classname: 'TransferFeature', name: 'transfer status progresses to SETTLED', status: 'pass', durationMs: 2410 },
+      { suite: 'transfers', classname: 'e2e/transfers/settle.spec.ts', name: 'creates transfer', status: 'pass', durationMs: 1810 },
+      { suite: 'auth', classname: 'AuthFeature', name: 'valid login returns token', status: 'pass', durationMs: 205 },
+      { suite: 'users', classname: 'e2e/users/profile.spec.ts', name: 'returns current user profile', status: 'pass', durationMs: 470 }
     ]
-  },
-  {
-    daysAgo: 7, score: 61, critical: 3, warning: 14, info: 5, filesScanned: 64, commitSha: 'c3d4e5f', branch: 'main',
+  }),
+  makeDemoRun({
+    daysAgo: 7, score: 61, filesScanned: 64, commitSha: 'c3d4e5f', branch: 'main',
     endpointsCovered: [
       { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
       { verb: 'POST', path: '/bookings', scenarioName: 'create booking with valid inputs' },
@@ -72,11 +127,23 @@ const RUNS: DemoRun[] = [
       { verb: 'GET', path: '/users/me', scenarioName: 'returns current user profile' }
     ],
     exampleIssues: [
-      { file: 'tests/transfers/createTransfer.feature', line: 25, rule: 'karate-no-assertion', severity: 'critical', message: 'Scenario "happy path" has no assertions' }
+      { file: 'tests/transfers/createTransfer.feature', line: 25, rule: 'karate-no-assertion', severity: 'critical', message: 'Scenario "happy path" has no assertions', scenarioName: 'creates transfer' },
+      { file: 'tests/transfers/createTransfer.feature', line: 33, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'e2e/bookings/checkout.spec.ts', line: 22, rule: 'no-hard-wait', severity: 'warning', message: 'page.waitForTimeout(1500) — use auto-waiting locators', scenarioName: 'create booking with valid inputs' },
+      { file: 'e2e/transfers/settle.spec.ts', line: 17, rule: 'broad-status-assertion', severity: 'warning', message: 'expect(res.status()).toBeLessThan(500) accepts 4xx errors as passing' },
+      { file: 'e2e/bookings/summary.spec.ts', line: 41, rule: 'snapshot-only', severity: 'info', message: 'Test relies solely on snapshot assertions' }
+    ],
+    scenarioResults: [
+      { suite: 'bookings', classname: 'BookingFeature', name: 'list bookings as admin', status: 'pass', durationMs: 300 },
+      { suite: 'bookings', classname: 'e2e/bookings/checkout.spec.ts', name: 'create booking with valid inputs', status: 'pass', durationMs: 1380 },
+      { suite: 'transfers', classname: 'TransferFeature', name: 'transfer status progresses to SETTLED', status: 'fail', durationMs: 2940, failureMessage: 'expected status SETTLED after 2000ms sleep, got PENDING' },
+      { suite: 'transfers', classname: 'e2e/transfers/settle.spec.ts', name: 'creates transfer', status: 'pass', durationMs: 1840 },
+      { suite: 'auth', classname: 'AuthFeature', name: 'valid login returns token', status: 'pass', durationMs: 215 },
+      { suite: 'users', classname: 'e2e/users/profile.spec.ts', name: 'returns current user profile', status: 'pass', durationMs: 460 }
     ]
-  },
-  {
-    daysAgo: 2, score: 72, critical: 1, warning: 9, info: 6, filesScanned: 66, commitSha: 'd4e5f6a', branch: 'main',
+  }),
+  makeDemoRun({
+    daysAgo: 2, score: 72, filesScanned: 66, commitSha: 'd4e5f6a', branch: 'main',
     endpointsCovered: [
       { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
       { verb: 'POST', path: '/bookings', scenarioName: 'create booking with valid inputs' },
@@ -88,9 +155,46 @@ const RUNS: DemoRun[] = [
       { verb: 'GET', path: '/users/me', scenarioName: 'returns current user profile' }
     ],
     exampleIssues: [
-      { file: 'tests/transfers/createTransfer.feature', line: 42, rule: 'karate-hardcoded-uuid', severity: 'warning', message: 'Hardcoded UUID a1b2... use karate.uuid()' }
+      { file: 'e2e/transfers/settle.spec.ts', line: 47, rule: 'swallowed-error', severity: 'critical', message: 'Promise .catch(() => {}) silences settlement verification error', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'tests/transfers/createTransfer.feature', line: 42, rule: 'karate-hardcoded-uuid', severity: 'warning', message: 'Hardcoded UUID a1b2... use karate.uuid()' },
+      { file: 'tests/transfers/createTransfer.feature', line: 54, rule: 'karate-explicit-sleep', severity: 'warning', message: 'helpers.sleep(2000) — use retry', scenarioName: 'transfer status progresses to SETTLED' },
+      { file: 'e2e/bookings/checkout.spec.ts', line: 27, rule: 'broad-status-assertion', severity: 'warning', message: 'expect([200, 201, 400]).toContain(res.status()) mixes 2xx and 4xx outcomes' },
+      { file: 'e2e/bookings/summary.spec.ts', line: 41, rule: 'snapshot-only', severity: 'info', message: 'Test relies solely on snapshot assertions' }
+    ],
+    scenarioResults: [
+      { suite: 'bookings', classname: 'BookingFeature', name: 'list bookings as admin', status: 'pass', durationMs: 315 },
+      { suite: 'bookings', classname: 'e2e/bookings/checkout.spec.ts', name: 'create booking with valid inputs', status: 'pass', durationMs: 1320 },
+      { suite: 'transfers', classname: 'TransferFeature', name: 'transfer status progresses to SETTLED', status: 'fail', durationMs: 2860, failureMessage: 'expected status SETTLED after 2000ms sleep, got PENDING' },
+      { suite: 'transfers', classname: 'e2e/transfers/settle.spec.ts', name: 'creates transfer', status: 'pass', durationMs: 1860 },
+      { suite: 'auth', classname: 'AuthFeature', name: 'valid login returns token', status: 'pass', durationMs: 210 },
+      { suite: 'users', classname: 'e2e/users/profile.spec.ts', name: 'returns current user profile', status: 'pass', durationMs: 480 }
     ]
-  }
+  }),
+  makeDemoRun({
+    daysAgo: 1, score: 88, filesScanned: 68, commitSha: 'e5f6a7b', branch: 'feat/security-checks',
+    endpointsCovered: [
+      { verb: 'GET', path: '/bookings', scenarioName: 'list bookings as admin' },
+      { verb: 'POST', path: '/bookings', scenarioName: 'create booking with valid inputs' },
+      { verb: 'GET', path: '/bookings/:id', scenarioName: 'retrieves booking by id' },
+      { verb: 'POST', path: '/transfers', scenarioName: 'creates transfer' },
+      { verb: 'GET', path: '/transfers/:id', scenarioName: 'transfer status progresses to SETTLED' },
+      { verb: 'POST', path: '/auth/login', scenarioName: 'valid login returns token' },
+      { verb: 'POST', path: '/auth/refresh', scenarioName: 'refresh with valid refresh token' },
+      { verb: 'GET', path: '/users/me', scenarioName: 'returns current user profile' }
+    ],
+    exampleIssues: [
+      { file: 'tests/transfers/createTransfer.feature', line: 42, rule: 'karate-hardcoded-uuid', severity: 'warning', message: 'Hardcoded UUID a1b2... use karate.uuid()' },
+      { file: 'e2e/bookings/summary.spec.ts', line: 41, rule: 'snapshot-only', severity: 'info', message: 'Test relies solely on snapshot assertions' }
+    ],
+    scenarioResults: [
+      { suite: 'bookings', classname: 'BookingFeature', name: 'list bookings as admin', status: 'pass', durationMs: 295 },
+      { suite: 'bookings', classname: 'e2e/bookings/checkout.spec.ts', name: 'create booking with valid inputs', status: 'pass', durationMs: 1290 },
+      { suite: 'transfers', classname: 'TransferFeature', name: 'transfer status progresses to SETTLED', status: 'pass', durationMs: 1450 },
+      { suite: 'transfers', classname: 'e2e/transfers/settle.spec.ts', name: 'creates transfer', status: 'pass', durationMs: 920 },
+      { suite: 'auth', classname: 'AuthFeature', name: 'valid login returns token', status: 'pass', durationMs: 195 },
+      { suite: 'users', classname: 'e2e/users/profile.spec.ts', name: 'returns current user profile', status: 'pass', durationMs: 455 }
+    ]
+  })
 ]
 
 const GAP_SAMPLES: Record<string, Array<{ title: string; rationale: string; severity: 'critical' | 'warning' | 'info'; steps: string[] }>> = {
@@ -147,6 +251,55 @@ const GAP_SAMPLES: Record<string, Array<{ title: string; rationale: string; seve
   ]
 }
 
+function toStatusRows(scenarios: DemoScenario[]): ScenarioStatusRow[] {
+  return scenarios.map(sr => ({
+    suite: sr.suite,
+    classname: sr.classname,
+    name: sr.name,
+    status: sr.status,
+    failureMessage: sr.failureMessage ?? null
+  }))
+}
+
+export function computeDemoRunHealthScores(
+  demoRuns: DemoRun[] = DEMO_RUNS,
+  totalTargets = DEMO_TARGETS.length
+): Array<{ healthScore: number; coveragePercent: number | null; flakyCount: number; regressionCount: number }> {
+  const coveredKeys = new Set<string>()
+  const seenHistory = new Map<string, { total: number; pass: number; fail: number }>()
+  let prevScenarios: ScenarioStatusRow[] | null = null
+
+  return demoRuns.map(r => {
+    for (const e of r.endpointsCovered) coveredKeys.add(`${e.verb} ${e.path}`)
+    for (const sr of r.scenarioResults) {
+      const key = `${sr.suite}::${sr.classname ?? ''}::${sr.name}`
+      const st = seenHistory.get(key) ?? { total: 0, pass: 0, fail: 0 }
+      st.total++
+      if (sr.status === 'pass') st.pass++
+      if (sr.status === 'fail' || sr.status === 'error') st.fail++
+      seenHistory.set(key, st)
+    }
+    const flakyCount = [...seenHistory.values()].filter(s => s.total >= 3 && s.pass > 0 && s.fail > 0).length
+    const coveragePercent = totalTargets > 0
+      ? Math.round((coveredKeys.size / totalTargets) * 100)
+      : null
+    const currScenarios = toStatusRows(r.scenarioResults)
+    const regressionCount = prevScenarios
+      ? diffScenarioStatuses(prevScenarios, currScenarios).newFailures.length
+      : 0
+    prevScenarios = currScenarios
+
+    const { score: healthScore } = scoreHealthComponents({
+      staticScore: r.score,
+      coveragePercent,
+      flakyCount,
+      regressionCount,
+      criticals: r.critical
+    })
+    return { healthScore, coveragePercent, flakyCount, regressionCount }
+  })
+}
+
 export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
   await db.transaction(async (tx) => {
     if (opts.onlyIfMissing) {
@@ -186,20 +339,11 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
       .returning()
     console.log(`✓ ${targetRows.length} coverage targets`)
 
-    console.log('⏳ seeding runs + endpoints + issues…')
-    const coveredKeys = new Set<string>()
-    for (const r of RUNS) {
-      for (const e of r.endpointsCovered) coveredKeys.add(`${e.verb} ${e.path}`)
-      const coveragePercent = DEMO_TARGETS.length > 0
-        ? Math.round((coveredKeys.size / DEMO_TARGETS.length) * 100)
-        : null
-      const { score: healthScore } = scoreHealthComponents({
-        staticScore: r.score,
-        coveragePercent,
-        flakyCount: 0,
-        regressionCount: 0,
-        criticals: r.critical
-      })
+    console.log('⏳ seeding runs + endpoints + issues + scenarios…')
+    const computedHealth = computeDemoRunHealthScores(DEMO_RUNS, DEMO_TARGETS.length)
+    for (let i = 0; i < DEMO_RUNS.length; i++) {
+      const r = DEMO_RUNS[i]
+      const { healthScore } = computedHealth[i]
       const createdAt = new Date(Date.now() - r.daysAgo * 24 * 60 * 60 * 1000)
       const totalIssues = r.critical + r.warning + r.info
       const [run] = await tx
@@ -220,14 +364,15 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
       if (!run) continue
 
       if (r.exampleIssues.length > 0) {
-        await tx.insert(issues).values(r.exampleIssues.map(i => ({
+        await tx.insert(issues).values(r.exampleIssues.map((i, idx) => ({
           runId: run.id,
           file: i.file,
           line: i.line,
           rule: i.rule,
           severity: i.severity,
           message: i.message,
-          fingerprint: `demo-${run.id.slice(0, 8)}-${i.line}`
+          scenarioName: i.scenarioName ?? null,
+          fingerprint: `demo-${run.id.slice(0, 8)}-${idx}-${i.line}`
         }))).onConflictDoNothing()
       }
 
@@ -239,8 +384,20 @@ export async function seed(opts: { onlyIfMissing?: boolean } = {}) {
           scenarioName: e.scenarioName
         }))).onConflictDoNothing()
       }
+
+      if (r.scenarioResults.length > 0) {
+        await tx.insert(scenarioRuns).values(r.scenarioResults.map(sr => ({
+          runId: run.id,
+          suite: sr.suite,
+          classname: sr.classname,
+          name: sr.name,
+          status: sr.status,
+          durationMs: sr.durationMs,
+          failureMessage: sr.failureMessage ?? null
+        }))).onConflictDoNothing()
+      }
     }
-    console.log(`✓ ${RUNS.length} runs seeded with endpoints + issues`)
+    console.log(`✓ ${DEMO_RUNS.length} runs seeded with endpoints + issues + scenario runs`)
 
     console.log('⏳ seeding gap suggestions…')
     let suggestionCount = 0

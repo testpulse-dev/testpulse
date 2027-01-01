@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.js'
 import { ignores, issues, projects, runs, scenarioRuns } from '../db/schema.js'
+import { loadCli } from '../cli-modules.js'
 import { requireAuth } from '../gate.js'
 import { isUuid } from '../ids.js'
 import { storeRun } from '../db/store-run.js'
@@ -55,8 +56,25 @@ export const intakeSchema = z.object({
   })).max(20_000).optional()
 })
 
-export async function runsRoutes(app: FastifyInstance) {
+export interface RunsDeps {
+  upsertProject?: typeof upsertProjectBySlug
+  storeRun?: typeof storeRun
+  computeHealth?: typeof computeHealthForRun
+  updateRunHealth?: (runId: string, healthScore: number) => Promise<void>
+  fireSlackWebhook?: typeof fireSlackWebhookIfNeeded
+  loadCliEngine?: typeof loadCli
+}
+
+export async function runsRoutes(app: FastifyInstance, opts: RunsDeps = {}) {
   app.addHook('preHandler', requireAuth)
+  const upsertProject = opts.upsertProject ?? upsertProjectBySlug
+  const persistRun = opts.storeRun ?? storeRun
+  const computeHealth = opts.computeHealth ?? computeHealthForRun
+  const updateRunHealth = opts.updateRunHealth ?? (async (runId: string, healthScore: number) => {
+    await db.update(runs).set({ healthScore }).where(eq(runs.id, runId))
+  })
+  const fireSlackWebhook = opts.fireSlackWebhook ?? fireSlackWebhookIfNeeded
+  const loadCliEngine = opts.loadCliEngine ?? loadCli
 
   app.post('/api/runs', { bodyLimit: 20 * 1024 * 1024 }, async (req, reply) => {
     const parsed = intakeSchema.safeParse(req.body)
@@ -65,34 +83,55 @@ export async function runsRoutes(app: FastifyInstance) {
       return { error: 'invalid payload', details: parsed.error.flatten() }
     }
     const body = parsed.data
-    const project = await upsertProjectBySlug(body.projectSlug, body.projectName)
+    const { redactSecrets } = await loadCliEngine()
+    const project = await upsertProject(body.projectSlug, body.projectName)
     const critical = body.issues.filter(i => i.severity === 'critical').length
 
-    const run = await storeRun({
+    // Defense-in-depth redaction on intake so older CLI pushers cannot persist raw secrets into Postgres.
+    const sanitizedIssues = body.issues.map(i => ({
+      ...i,
+      message: redactSecrets(i.message),
+      scenarioName: i.scenarioName !== undefined ? redactSecrets(i.scenarioName) : undefined
+    }))
+    const sanitizedEndpoints = (body.endpoints ?? []).map(({ via: _via, ...e }) => ({
+      ...e,
+      path: redactSecrets(e.path),
+      scenarioName: e.scenarioName !== undefined ? redactSecrets(e.scenarioName) : undefined
+    }))
+    const sanitizedScenarios = (body.scenarioResults ?? []).map(s => ({
+      ...s,
+      suite: redactSecrets(s.suite),
+      name: redactSecrets(s.name),
+      classname: s.classname ? redactSecrets(s.classname) : s.classname,
+      failureMessage: s.failureMessage ? redactSecrets(s.failureMessage) : s.failureMessage,
+      failureDetail: s.failureDetail ? redactSecrets(s.failureDetail) : s.failureDetail
+    }))
+
+    const run = await persistRun({
       run: {
         projectId: project.id,
         commitSha: body.commitSha,
         branch: body.branch,
         score: body.score,
-        totalIssues: body.issues.length,
+        totalIssues: sanitizedIssues.length,
         criticalIssues: critical,
         filesScanned: body.filesScanned
       },
-      issues: body.issues,
-      endpoints: (body.endpoints ?? []).map(({ via: _via, ...e }) => e),
-      scenarios: body.scenarioResults ?? []
+      issues: sanitizedIssues,
+      endpoints: sanitizedEndpoints,
+      scenarios: sanitizedScenarios
     })
 
     try {
       const runCreatedAt = run.createdAt instanceof Date ? run.createdAt : new Date(run.createdAt)
-      const health = await computeHealthForRun(project.id, run.id, runCreatedAt, run.score, critical)
-      await db.update(runs).set({ healthScore: health.score }).where(eq(runs.id, run.id))
+      const health = await computeHealth(project.id, run.id, runCreatedAt, run.score, critical)
+      await updateRunHealth(run.id, health.score)
     } catch (err) {
       req.log.error({ err, runId: run.id }, 'health computation failed')
     }
 
     void trackBackgroundTask(
-      fireSlackWebhookIfNeeded(project, run).catch(err => req.log.error({ err, runId: run.id }, 'slack webhook error'))
+      fireSlackWebhook(project, run).catch(err => req.log.error({ err, runId: run.id }, 'slack webhook error'))
     )
 
     reply.code(201)

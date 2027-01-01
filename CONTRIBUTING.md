@@ -12,7 +12,7 @@ Node 20+ and pnpm 10.
 pnpm install
 pnpm run lint                          # Biome lint (must report 0 errors)
 pnpm run typecheck                     # builds CLI, then typechecks all workspaces
-pnpm --filter testpulse run test       # builds the CLI, then 300+ unit, end-to-end and corpus-regression tests (440+ across all workspaces)
+pnpm --filter testpulse run test       # builds the CLI, then 400+ unit, end-to-end and corpus-regression tests (550+ across all workspaces)
 pnpm --filter @testpulse/api run test  # API tests; set TEST_DATABASE_URL to also run the Postgres integration tests
 pnpm run check                         # lint + typecheck + tests + Action tests + npm package gate + regenerate docs/RULES.md & playground
 ```

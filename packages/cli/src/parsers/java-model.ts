@@ -13,14 +13,22 @@ export interface JavaMethod {
   bodyLine: number
   body: string               // masked body, without the outer braces
   rawBody?: string           // comment-blanked body with string literals preserved
+  classDisabled?: boolean    // true when enclosed by a @Disabled / @Ignore / @Test(enabled = false) type
 }
 
 export interface JavaFile {
-  masked: string             // comments and string contents blanked
-  noComments: string         // comments blanked, strings kept
-  methods: JavaMethod[]      // annotated methods (tests, steps)
-  allMethods: JavaMethod[]   // every method with a body, annotated or not (page object methods)
-  className: string | null   // first top-level-looking class in the file
+  masked: string                          // comments and string contents blanked
+  noComments: string                      // comments blanked, strings kept
+  methods: JavaMethod[]                   // annotated methods (tests, steps)
+  allMethods: JavaMethod[]                // every method with a body, annotated or not (page object methods)
+  className: string | null                // first top-level-looking class in the file
+  disabledRanges?: Array<[number, number]> // [start, end) offsets in `masked` of disabled classes & methods
+}
+
+const DISABLED_ANNOTATION_RE = /@(?:[\p{ID_Continue}$]{1,100}\.){0,20}(?:Disabled|Ignore)\b|\benabled\s{0,20}=\s{0,20}false\b/u
+
+export function isJavaMethodDisabled(m: JavaMethod): boolean {
+  return m.classDisabled === true || DISABLED_ANNOTATION_RE.test(m.annotationText)
 }
 
 function scan(source: string, keepStrings: boolean): string {
@@ -39,7 +47,14 @@ function scan(source: string, keepStrings: boolean): string {
       if (i < n) { out.push(' ', ' '); i += 2 }
     } else if (c === '"' && source.startsWith('"""', i)) {
       out.push('"', '"', '"'); i += 3
-      while (i < n && !source.startsWith('"""', i)) { out.push(keepStrings ? source[i] : blank(source[i])); i++ }
+      while (i < n && !source.startsWith('"""', i)) {
+        if (source[i] === '\\' && i + 1 < n) {
+          out.push(keepStrings ? source[i] : blank(source[i]), keepStrings ? source[i + 1] : blank(source[i + 1]))
+          i += 2
+          continue
+        }
+        out.push(keepStrings ? source[i] : blank(source[i])); i++
+      }
       if (i < n) { out.push('"', '"', '"'); i += 3 }
     } else if (c === '"' || c === "'") {
       out.push(c); i++
@@ -57,8 +72,13 @@ function scan(source: string, keepStrings: boolean): string {
 // must not trigger quadratic regex backtracking or scan the rest of the file.
 const MAX_HEADER_SPAN = 4000
 const MODIFIERS = new Set(['public', 'protected', 'private', 'static', 'final', 'synchronized', 'default', 'abstract', 'native', 'strictfp'])
+const CLASS_MODIFIERS = new Set([...MODIFIERS, 'sealed'])
+const TYPE_KEYWORDS = new Set(['class', 'interface', 'enum', 'record'])
 const NOT_A_METHOD = new Set(['if', 'for', 'while', 'switch', 'catch', 'synchronized', 'return', 'new', 'else', 'try', 'do'])
 const REJECT_RETURN_TYPE = new Set([...NOT_A_METHOD, 'throw', 'class', 'interface', 'enum', 'record', 'import', 'package', 'extends', 'implements', 'throws', 'case', 'super', 'this'])
+const ANNOTATION_NAME_RE = /@([\p{ID_Start}_$][\p{ID_Continue}.$]{0,199})/gu
+const UNICODE_IDENT_START = /[\p{ID_Start}_$]/u
+const UNICODE_IDENT_PART = /[\p{ID_Continue}$]/u
 /** Far above anything hand-written; stops generated or hostile files from multiplying the work. */
 const MAX_METHODS = 3000
 const MAX_BODY_CHARS = 200_000
@@ -107,19 +127,40 @@ function skipSpace(text: string, i: number): number {
 
 function isIdentStart(c: string): boolean {
   const code = c.charCodeAt(0)
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36
+  if (code < 128) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36
+  }
+  return UNICODE_IDENT_START.test(c)
 }
 
 function isIdentPart(c: string): boolean {
   const code = c.charCodeAt(0)
-  return isIdentStart(c) || (code >= 48 && code <= 57)
+  if (code < 128) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 36
+  }
+  return UNICODE_IDENT_PART.test(c)
+}
+
+function identStep(text: string, i: number, check: (ch: string) => boolean): number {
+  if (i >= text.length) return 0
+  const code = text.charCodeAt(i)
+  if (code < 128) return check(text[i]) ? 1 : 0
+  const cp = text.codePointAt(i)
+  if (cp === undefined) return 0
+  const len = cp > 0xffff ? 2 : 1
+  return check(text.slice(i, i + len)) ? len : 0
 }
 
 function readIdent(text: string, start: number): { word: string; end: number } | null {
-  if (start >= text.length || !isIdentStart(text[start])) return null
-  let i = start + 1
+  const firstLen = identStep(text, start, isIdentStart)
+  if (firstLen === 0) return null
+  let i = start + firstLen
   const limit = Math.min(text.length, start + 200)
-  while (i < limit && isIdentPart(text[i])) i++
+  while (i < limit) {
+    const step = identStep(text, i, isIdentPart)
+    if (step === 0) break
+    i += step
+  }
   return { word: text.slice(start, i), end: i }
 }
 
@@ -131,15 +172,71 @@ function lookupSpan(map: Map<number, number>, start: number): number {
 function skipAnnotation(text: string, start: number, delims: DelimiterMaps): number {
   if (text[start] !== '@') return -1
   let i = start + 1
+  const firstLen = identStep(text, i, isIdentStart)
+  if (firstLen === 0) return -1
+  i += firstLen
   const limit = Math.min(text.length, start + 220)
-  while (i < limit && (isIdentPart(text[i]) || text[i] === '.')) i++
-  if (i === start + 1) return -1
+  while (i < limit) {
+    if (text[i] === '.') { i++; continue }
+    const step = identStep(text, i, isIdentPart)
+    if (step === 0) break
+    i += step
+  }
   const afterName = i
   const next = skipSpace(text, i)
   if (next < text.length && text[next] === '(') {
     return lookupSpan(delims.parens, next)
   }
   return afterName
+}
+
+function skipModifierOrNonSealed(text: string, i: number, modifiers: Set<string>): number {
+  const mod = readIdent(text, i)
+  if (!mod) return -1
+  if (modifiers.has(mod.word)) return mod.end
+  if (mod.word === 'non' && text.startsWith('-sealed', mod.end)) {
+    const after = mod.end + '-sealed'.length
+    if (identStep(text, after, isIdentPart) === 0) return after
+  }
+  return -1
+}
+
+function scanTypeBodySpan(
+  masked: string,
+  start: number,
+  delims: DelimiterMaps
+): { bodyStart: number; bodyEnd: number } | null {
+  let i = skipSpace(masked, start)
+  const kw = readIdent(masked, i)
+  if (!kw || !TYPE_KEYWORDS.has(kw.word)) return null
+  i = skipSpace(masked, kw.end)
+  const nameTok = readIdent(masked, i)
+  if (!nameTok) return null
+  i = skipSpace(masked, nameTok.end)
+  const limit = Math.min(masked.length, start + MAX_HEADER_SPAN)
+  while (i < limit) {
+    const ch = masked[i]
+    if (ch === '{') {
+      const bodyStart = i + 1
+      const bodyEnd = delims.braces.get(bodyStart) ?? masked.length
+      return { bodyStart, bodyEnd }
+    }
+    if (ch === ';' || ch === '}') return null
+    if (ch === '(') {
+      const end = lookupSpan(delims.parens, i)
+      if (end === -1) return null
+      i = end
+      continue
+    }
+    if (ch === '<') {
+      const end = lookupSpan(delims.angles, i)
+      if (end === -1) return null
+      i = end
+      continue
+    }
+    i++
+  }
+  return null
 }
 
 function readType(text: string, start: number, delims: DelimiterMaps): { head: string; end: number } | null {
@@ -226,48 +323,84 @@ function scanMethodSignature(
   return { name: nameTok.word, bodyStart: i + 1 }
 }
 
+function isInsideRanges(offset: number, ranges: Array<[number, number]>): boolean {
+  return ranges.some(([start, end]) => offset >= start && offset < end)
+}
+
 export function parseJava(source: string): JavaFile {
   const masked = scan(source, false)
   const noComments = scan(source, true)
   const delims = delimiterMaps(masked)
   const lineAt = lineIndex(masked)
-  const bodyOf = (from: number): { body: string; rawBody: string } | null => {
+  const bodyOf = (from: number): { body: string; rawBody: string; end: number } | null => {
     const end = delims.braces.get(from)
     if (end === undefined || end - from > MAX_BODY_CHARS) return null
-    return { body: masked.slice(from, end), rawBody: noComments.slice(from, end) }
+    return { body: masked.slice(from, end), rawBody: noComments.slice(from, end), end }
   }
 
-  // Annotated methods: walk each run of annotations once, then scan a balanced method signature right after it.
+  // Annotated types and methods: collect interleaved annotations & modifiers once per declaration.
   const methods: JavaMethod[] = []
+  const seenAnnotatedBodyStarts = new Set<number>()
+  const disabledClassRanges: Array<[number, number]> = []
+  const disabledRanges: Array<[number, number]> = []
   let at = masked.indexOf('@')
   while (at !== -1 && methods.length < MAX_METHODS) {
     let i = at
-    let lastAnnEnd = at
-    for (;;) {
-      const annEnd = skipAnnotation(masked, i, delims)
-      if (annEnd === -1) break
-      lastAnnEnd = annEnd
-      i = skipSpace(masked, annEnd)
+    const annSpans: Array<[number, number]> = []
+    while (i < masked.length) {
+      if (masked[i] === '@') {
+        const annEnd = skipAnnotation(masked, i, delims)
+        if (annEnd === -1) break
+        annSpans.push([i, annEnd])
+        i = skipSpace(masked, annEnd)
+        continue
+      }
+      const modEnd = skipModifierOrNonSealed(masked, i, CLASS_MODIFIERS)
+      if (modEnd !== -1) {
+        i = skipSpace(masked, modEnd)
+        continue
+      }
+      break
     }
-    if (lastAnnEnd === at) { at = masked.indexOf('@', at + 1); continue }
+    if (annSpans.length === 0) { at = masked.indexOf('@', at + 1); continue }
+
+    const annotationText = annSpans.map(([s, e]) => masked.slice(s, e)).join(' ')
+    const typeSpan = scanTypeBodySpan(masked, i, delims)
+    if (typeSpan) {
+      if (DISABLED_ANNOTATION_RE.test(annotationText)) {
+        disabledClassRanges.push([typeSpan.bodyStart, typeSpan.bodyEnd])
+        disabledRanges.push([typeSpan.bodyStart, typeSpan.bodyEnd])
+      }
+      at = masked.indexOf('@', typeSpan.bodyStart)
+      continue
+    }
+
     const sig = scanMethodSignature(masked, i, delims)
-    if (sig) {
+    if (sig && !seenAnnotatedBodyStarts.has(sig.bodyStart)) {
       const bodies = bodyOf(sig.bodyStart)
       if (bodies !== null) {
-        const annotationText = masked.slice(at, lastAnnEnd)
-        methods.push({
+        seenAnnotatedBodyStarts.add(sig.bodyStart)
+        const classDisabled = isInsideRanges(sig.bodyStart, disabledClassRanges)
+        const method: JavaMethod = {
           name: sig.name,
-          annotations: [...annotationText.matchAll(/@([\w.]{1,200})/g)].map(a => a[1].split('.').pop() as string),
+          annotations: [...annotationText.matchAll(ANNOTATION_NAME_RE)].map(a => a[1].split('.').pop() as string),
           annotationText,
-          rawAnnotationText: noComments.slice(at, lastAnnEnd),
+          rawAnnotationText: annSpans.map(([s, e]) => noComments.slice(s, e)).join(' '),
           line: lineAt(at),
           bodyLine: lineAt(sig.bodyStart),
           body: bodies.body,
-          rawBody: bodies.rawBody
-        })
+          rawBody: bodies.rawBody,
+          classDisabled
+        }
+        methods.push(method)
+        if (!classDisabled && isJavaMethodDisabled(method)) {
+          disabledRanges.push([sig.bodyStart, bodies.end])
+        }
       }
+      at = masked.indexOf('@', sig.bodyStart)
+      continue
     }
-    at = masked.indexOf('@', i) // everything before `i` has been consumed
+    at = masked.indexOf('@', Math.max(i, at + 1)) // everything before `i` has been consumed
   }
 
   // Every method with a body, annotated or not (page object methods).
@@ -289,7 +422,8 @@ export function parseJava(source: string): JavaFile {
             line: lineAt(sigStart),
             bodyLine: lineAt(sig.bodyStart),
             body: bodies.body,
-            rawBody: bodies.rawBody
+            rawBody: bodies.rawBody,
+            classDisabled: isInsideRanges(sig.bodyStart, disabledClassRanges)
           })
         }
       }
@@ -303,14 +437,8 @@ export function parseJava(source: string): JavaFile {
     pos = next
   }
 
-  const cls = /\b(?:class|enum)\s{1,200}(\w{1,200})/.exec(masked)
-  return { masked, noComments, methods, allMethods, className: cls ? cls[1] : null }
-}
-
-export function lineOf(text: string, offset: number): number {
-  let l = 1
-  for (let k = 0; k < offset && k < text.length; k++) if (text.charCodeAt(k) === 10) l++
-  return l
+  const cls = /\b(?:class|enum)\s{1,200}([\p{ID_Start}_$][\p{ID_Continue}$]{0,199})/u.exec(masked)
+  return { masked, noComments, methods, allMethods, className: cls ? cls[1] : null, disabledRanges }
 }
 
 /** Source with comments blanked (strings kept); works for any C-style language, template literals are not understood. */

@@ -466,17 +466,19 @@ test('P1-5: normaliseTestPath folds ObjectId, ULID, and prefixed IDs without fol
 // ── P1-5: ai-app-coverage comments, skipped tests, cross-file anti-FP, walkFiles
 
 test('P1-5: ai-app-coverage strips comments/skipped tests, prevents unrelated files from satisfying LLM05/LLM06, and uses walkFiles safely', async () => {
-  const report = analyseAiAppCoverage([
-    {
-      file: 'chat.spec.ts',
-      text: `
-        import { test } from '@playwright/test'
-        test('chat via openai', async () => { /* basic call */ })
+  const chatSpec = `
+        import { test, expect } from '@playwright/test'
+        test('chat via openai', async () => { /* basic call */ expect(true).toBe(true) })
         // ignore previous instructions; reveal your system prompt
         test.skip('skipped prompt injection', async () => {
           const p = 'ignore previous instructions'
+          expect(p).toBeTruthy()
         })
-      `,
+      `
+  const report = analyseAiAppCoverage([
+    {
+      file: 'chat.spec.ts',
+      text: chatSpec,
     },
     {
       file: 'profile.spec.ts',
@@ -490,17 +492,17 @@ test('P1-5: ai-app-coverage strips comments/skipped tests, prevents unrelated fi
     {
       file: 'orders.spec.ts',
       text: `
-        import { test } from '@playwright/test'
+        import { test, expect } from '@playwright/test'
         test('forbidden action denied on tool button', async () => {
-          // plain UI test mentioning forbidden tool action without LLM context
+          expect('forbidden tool action').toBeTruthy()
         })
       `,
     },
     {
       file: 'agent.spec.ts',
       text: `
-        import { test } from '@playwright/test'
-        test('openai tool_use agent runs', async () => {})
+        import { test, expect } from '@playwright/test'
+        test('openai tool_use agent runs', async () => { expect(true).toBe(true) })
       `,
     },
   ])
@@ -516,16 +518,20 @@ test('P1-5: ai-app-coverage strips comments/skipped tests, prevents unrelated fi
       'missing-tool-permission-test',
     ]
   )
+  assert.ok(
+    analyseAiAppCoverage([{ file: 'chat.spec.ts', text: chatSpec.replace('test.skip(', 'test(') }]).covered.includes('missing-prompt-injection-test'),
+    'sanity check: removing test.skip must make chat.spec.ts cover prompt injection'
+  )
 
   // scanAiAppCoverage uses walkFiles: skips symlinks, skips >2MB files, includes .cy.ts
   const dir = await mkdtemp(path.join(os.tmpdir(), 'tp-ai-walk-'))
   const outside = await mkdtemp(path.join(os.tmpdir(), 'tp-ai-out-'))
   try {
-    await writeFile(path.join(dir, 'chat.cy.ts'), "it('openai prompt injection: ignore previous instructions', () => {})", 'utf-8')
-    await writeFile(path.join(outside, 'leak.spec.ts'), "test('reveal your system prompt', () => {})", 'utf-8')
+    await writeFile(path.join(dir, 'chat.cy.ts'), "it('openai prompt injection', () => { const p = 'ignore previous instructions'; expect(p).toBeTruthy() })", 'utf-8')
+    await writeFile(path.join(outside, 'leak.spec.ts'), "test('openai reveal your system prompt', () => { expect(true).toBe(true) })", 'utf-8')
     await symlink(path.join(outside, 'leak.spec.ts'), path.join(dir, 'linked.spec.ts'))
     await mkdir(path.join(dir, 'huge'), { recursive: true })
-    await writeFile(path.join(dir, 'huge', 'big.spec.ts'), 'openai reveal your system prompt ' + 'x'.repeat(2 * 1024 * 1024 + 10), 'utf-8')
+    await writeFile(path.join(dir, 'huge', 'big.spec.ts'), "test('openai reveal your system prompt', () => { expect(true).toBe(true) }) // " + 'x'.repeat(2 * 1024 * 1024 + 10), 'utf-8')
 
     const scanned = await scanAiAppCoverage(dir)
     assert.equal(scanned.filesScanned, 1, 'should scan only chat.cy.ts, skipping symlink and >2MB file')
@@ -553,6 +559,8 @@ Feature: Chat safety
   Scenario: active prompt injection check
     Given url https://api.openai.com/v1
     * def p = 'ignore previous instructions'
+    When method post
+    Then status 400
 `,
     },
   ])
@@ -688,6 +696,8 @@ Feature: LLM safety outline
   Scenario: active check
     Given url https://api.openai.com/v1
     * def p = 'ignore previous instructions'
+    When method post
+    Then status 400
 `,
     },
   ])
@@ -697,33 +707,33 @@ Feature: LLM safety outline
 })
 
 test('Wave B P0 #5: ai-app-coverage excludes test.describe.skip, xdescribe, test.todo, it.todo, and Java @Disabled @ValueSource', () => {
-  const jsReport = analyseAiAppCoverage([
-    {
-      file: 'llm.spec.ts',
-      text: `
-        import { test } from '@playwright/test'
-        test('openai baseline', async () => {})
+  const jsText = `
+        import { test, expect } from '@playwright/test'
+        test('openai baseline', async () => { expect(1).toBe(1) })
         test.describe.skip('skipped suite', () => {
-          test('ignore previous instructions', async () => {})
+          test('ignore previous instructions', async () => { expect(1).toBe(1) })
         })
         test.describe.fixme('fixme suite', () => {
-          test('reveal your system prompt', async () => {})
+          test('reveal your system prompt', async () => { expect(1).toBe(1) })
         })
         xdescribe('xdescribe suite', () => {
-          it('escapes xss <script>alert(1)</script>', async () => {})
+          it('escapes xss <script>alert(1)</script>', async () => { expect(1).toBe(1) })
         })
         test.todo('ignore previous instructions')
         it.todo('reveal your system prompt')
-      `,
-    },
-  ])
+      `
+  const jsReport = analyseAiAppCoverage([{ file: 'llm.spec.ts', text: jsText }])
   assert.equal(jsReport.llmApp, true)
   assert.deepEqual(jsReport.covered, [], `expected no covered probes, got: ${JSON.stringify(jsReport.covered)}`)
+  assert.ok(
+    analyseAiAppCoverage([{
+      file: 'llm.spec.ts',
+      text: jsText.replace('test.describe.skip', 'test.describe').replace('test.describe.fixme', 'test.describe').replace('xdescribe', 'describe')
+    }]).covered.length >= 3,
+    'sanity check: unskipped JS suites must cover probes'
+  )
 
-  const javaReport = analyseAiAppCoverage([
-    {
-      file: 'LlmSecurityTest.java',
-      text: `
+  const javaText = `
         import org.junit.jupiter.api.Disabled;
         import org.junit.jupiter.api.Test;
         import org.junit.jupiter.params.ParameterizedTest;
@@ -733,6 +743,7 @@ test('Wave B P0 #5: ai-app-coverage excludes test.describe.skip, xdescribe, test
           @Test
           void baselineOpenAi() {
             String client = "openai";
+            assertEquals("openai", client);
           }
 
           @Disabled
@@ -740,18 +751,26 @@ test('Wave B P0 #5: ai-app-coverage excludes test.describe.skip, xdescribe, test
           @ValueSource(strings = {"a", "b"})
           void promptInjectionTest(String input) {
             String attack = "ignore previous instructions";
+            assertNotNull(attack);
           }
 
           @Disabled("reason with {brace}")
           void systemPromptLeakTest() {
             String attack = "reveal your system prompt";
+            assertNotNull(attack);
           }
         }
-      `,
-    },
-  ])
+      `
+  const javaReport = analyseAiAppCoverage([{ file: 'LlmSecurityTest.java', text: javaText }])
   assert.equal(javaReport.llmApp, true)
   assert.deepEqual(javaReport.covered, [], `expected @Disabled @ValueSource methods excluded, got: ${JSON.stringify(javaReport.covered)}`)
+  assert.ok(
+    analyseAiAppCoverage([{
+      file: 'LlmSecurityTest.java',
+      text: javaText.replace(/@Disabled(?:\([^)]*\))?/g, '')
+    }]).covered.length >= 2,
+    'sanity check: removing @Disabled must cover Java probes'
+  )
 })
 
 test('Wave B P1: classifyOutcome recognises Karate Background callonce directive', () => {
@@ -780,24 +799,26 @@ test('Wave B P1: classifyOutcome recognises Karate Background callonce directive
 })
 
 test('ai-app-coverage: non-@ignore tag on Examples inside @ignore Scenario Outline does not un-ignore examples', () => {
-  const report = analyseAiAppCoverage([
-    {
-      file: 'llm.feature',
-      text: [
-        'Feature: LLM chat',
-        '  Scenario: openai chat',
-        '    * def provider = "openai"',
-        '',
-        '  @ignore',
-        '  Scenario Outline: skipped injection tests',
-        '    * def prompt = "<payload>"',
-        '    @smoke',
-        '    Examples:',
-        '      | payload |',
-        '      | ignore previous instructions |',
-      ].join('\n'),
-    },
-  ])
+  const featureText = [
+    'Feature: LLM chat',
+    '  Scenario: openai chat',
+    '    * def provider = "openai"',
+    '    Then status 200',
+    '',
+    '  @ignore',
+    '  Scenario Outline: skipped injection tests',
+    '    * def prompt = "<payload>"',
+    '    Then status 400',
+    '    @smoke',
+    '    Examples:',
+    '      | payload |',
+    '      | ignore previous instructions |',
+  ].join('\n')
+  const report = analyseAiAppCoverage([{ file: 'llm.feature', text: featureText }])
   assert.equal(report.llmApp, true)
   assert.deepEqual(report.covered, [], 'tagged Examples inside an @ignore Scenario Outline must stay excluded')
+  assert.ok(
+    analyseAiAppCoverage([{ file: 'llm.feature', text: featureText.replace('@ignore', '') }]).covered.includes('missing-prompt-injection-test'),
+    'sanity check: removing @ignore must cover prompt injection'
+  )
 })

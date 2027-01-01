@@ -19,6 +19,16 @@ function resolveDir(target: string): string {
   }
 }
 
+/** Default CLI target path: `./e2e` when an `e2e` directory exists in `cwd`, otherwise `.`. */
+export function resolveDefaultTargetPath(cwd = process.cwd()): string {
+  const e2eDir = path.resolve(cwd, 'e2e')
+  try {
+    return statSync(e2eDir).isDirectory() ? './e2e' : '.'
+  } catch {
+    return '.'
+  }
+}
+
 /** Write a report file after ensuring its parent directory exists. */
 export function writeReportFile(filePath: string, content: string): void {
   mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true })

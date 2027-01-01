@@ -1,3 +1,4 @@
+import type { Stats } from 'fs'
 import { lstat, readdir, realpath } from 'fs/promises'
 import path from 'path'
 
@@ -20,6 +21,7 @@ export const DEFAULT_SKIPPED_DIRS: ReadonlySet<string> = new Set([
 export interface WalkOptions {
   skipDirs?: ReadonlySet<string>
   maxBytes?: number
+  maxFiles?: number
   rootBoundary?: string
   extensions?: readonly string[]
 }
@@ -58,6 +60,8 @@ export async function resolveRealIfInside(targetPath: string, boundaryDir: strin
 export async function walkFiles(rootDir: string, opts: WalkOptions = {}): Promise<WalkedFile[]> {
   const skipDirs = opts.skipDirs ?? DEFAULT_SKIPPED_DIRS
   const normalizedExts = opts.extensions?.map(ext => ext.toLowerCase())
+  const maxFiles = opts.maxFiles ?? Number.POSITIVE_INFINITY
+  if (maxFiles <= 0) return []
   const resolvedRoot = path.resolve(rootDir)
 
   let rootReal: string
@@ -81,6 +85,7 @@ export async function walkFiles(rootDir: string, opts: WalkOptions = {}): Promis
   const visitedDirs = new Set<string>([rootReal])
 
   async function visit(currentDir: string): Promise<void> {
+    if (results.length >= maxFiles) return
     let entries: string[]
     try {
       entries = await readdir(currentDir)
@@ -88,8 +93,9 @@ export async function walkFiles(rootDir: string, opts: WalkOptions = {}): Promis
       return
     }
     for (const entry of entries) {
+      if (results.length >= maxFiles) return
       const full = path.join(currentDir, entry)
-      let st
+      let st: Stats
       try {
         st = await lstat(full)
       } catch {
@@ -109,6 +115,7 @@ export async function walkFiles(rootDir: string, opts: WalkOptions = {}): Promis
         if (visitedDirs.has(dirReal)) continue
         visitedDirs.add(dirReal)
         await visit(full)
+        if (results.length >= maxFiles) return
       } else if (st.isFile()) {
         if (opts.maxBytes !== undefined && st.size > opts.maxBytes) continue
         if (normalizedExts && !normalizedExts.some(ext => entry.toLowerCase().endsWith(ext))) continue
@@ -123,6 +130,7 @@ export async function walkFiles(rootDir: string, opts: WalkOptions = {}): Promis
         }
         const relPath = path.relative(resolvedRoot, full).replace(/\\/g, '/')
         results.push({ absolutePath: full, relPath, size: st.size })
+        if (results.length >= maxFiles) return
       }
     }
   }

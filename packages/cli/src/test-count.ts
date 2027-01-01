@@ -1,13 +1,12 @@
 import { parse } from '@typescript-eslint/typescript-estree'
 import type { TSESTree } from '@typescript-eslint/typescript-estree'
 import { parseFeature, isIgnored, type KarateFeature } from './parsers/karate.js'
-import { parseJava, type JavaFile } from './parsers/java-model.js'
+import { isJavaMethodDisabled, parseJava, type JavaFile } from './parsers/java-model.js'
 import { countPlaywrightTests } from './parsers/playwright-model.js'
 import { countCypressTests } from './parsers/cypress.js'
 import { isJsxFile } from './parsers/jsx.js'
 
 const JAVA_TESTS = new Set(['Test', 'ParameterizedTest', 'RepeatedTest', 'TestFactory'])
-const JAVA_SKIPPED = /@(?:Disabled|Ignore)\b|enabled\s*=\s*false/
 
 export interface CountTestsCache {
   playwrightAst?: TSESTree.Program
@@ -33,7 +32,7 @@ export function countTests(framework: string | null, source: string, cache?: Cou
     }
     if (framework === 'selenium-java' || framework === 'rest-assured') {
       const parsed = cache?.javaFile ?? parseJava(source)
-      return parsed.methods.filter(m => m.annotations.some(a => JAVA_TESTS.has(a)) && !JAVA_SKIPPED.test(m.annotationText)).length
+      return parsed.methods.filter(m => m.annotations.some(a => JAVA_TESTS.has(a)) && !isJavaMethodDisabled(m)).length
     }
   } catch { /* an unparsable file simply contributes no tests */ }
   return 0

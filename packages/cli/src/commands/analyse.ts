@@ -1,4 +1,4 @@
-import { statSync } from 'fs'
+import { readFileSync, statSync } from 'fs'
 import path from 'path'
 import { analyzeDirectory } from '../analyzer.js'
 import { loadJunitResults } from '../junit.js'
@@ -11,15 +11,17 @@ import { collectFailedRelFiles, createDirectoryScopeMatcher, partitionWithBaseli
 import { redactSecrets } from '../utils/redact.js'
 import { oneLine } from '../utils/text.js'
 import { isInsideBoundary } from '../utils/walk.js'
-import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, writeReportFile } from './shared.js'
+import { canonical, changedSinceFilter, gitRoot, parseStrictArgs, reportRoot, resolveDefaultTargetPath, writeReportFile } from './shared.js'
 
-const USAGE = `Usage: testpulse <path> [options]
+const USAGE = `Usage: testpulse [path] [options]
 
 Options:
   --push <api-url>            POST results to a Testpulse API
   --project <slug>            project slug (required with --push)
   --token <token>             project token (or TESTPULSE_TOKEN env var)
-  --no-exit                   don't exit 1 on critical issues
+  --min-score <0-100>         exit 1 if quality score is below threshold
+  --fail-on <critical|warning>  minimum severity that exits 1 (default: critical)
+  --no-exit                   don't exit non-zero on findings, threshold, or parse errors
   --no-ignore                 ignore .testpulse/ignores.json
   --no-inline-ignore          ignore inline testpulse-disable-next-line comments
   --baseline [file]           apply baseline file (default: .testpulse/baseline.json; auto-applied if present)
@@ -30,7 +32,9 @@ Options:
   --output <file>             write report output to a file instead of stdout
   --json-output <file>        additionally write JSON report to a file in the same run
   --sarif-output <file>       additionally write SARIF report to a file in the same run
-  --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)`
+  --changed-since <ref>       only report files changed vs a git ref (e.g. origin/main)
+  -v, --version               print version and exit
+  -h, --help                  show this help`
 
 /**
  * Normalize optional-value `--baseline` flag so both `--baseline` (no file arg)
@@ -68,6 +72,8 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     push: { type: 'string' },
     project: { type: 'string' },
     token: { type: 'string' },
+    'min-score': { type: 'string' },
+    'fail-on': { type: 'string' },
     'no-exit': { type: 'boolean' },
     'no-ignore': { type: 'boolean' },
     'no-inline-ignore': { type: 'boolean' },
@@ -81,8 +87,15 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     'json-output': { type: 'string' },
     'sarif-output': { type: 'string' },
     'changed-since': { type: 'string' },
+    version: { type: 'boolean', short: 'v' },
     help: { type: 'boolean', short: 'h' }
   }, USAGE)
+
+  if (values.version) {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf-8')) as { version?: string }
+    console.log(pkg.version ?? '0.0.0')
+    return
+  }
 
   if (values.help) {
     console.log(USAGE)
@@ -95,6 +108,24 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     process.exit(2)
   }
   const format: 'text' | 'sarif' | 'json' | 'html' | 'markdown' = rawFormat
+
+  let minScore: number | undefined
+  if (typeof values['min-score'] === 'string') {
+    const rawMin = values['min-score'].trim()
+    const parsedMin = Number(rawMin)
+    if (!rawMin || !Number.isFinite(parsedMin) || parsedMin < 0 || parsedMin > 100) {
+      console.error('--min-score must be a number between 0 and 100')
+      process.exit(2)
+    }
+    minScore = parsedMin
+  }
+
+  const rawFailOn = typeof values['fail-on'] === 'string' ? values['fail-on'] : 'critical'
+  if (rawFailOn !== 'critical' && rawFailOn !== 'warning') {
+    console.error('--fail-on must be critical or warning')
+    process.exit(2)
+  }
+  const failOn: 'critical' | 'warning' = rawFailOn
   const output = typeof values.output === 'string' ? values.output : undefined
   const jsonOutput = typeof values['json-output'] === 'string' ? values['json-output'] : undefined
   const sarifOutput = typeof values['sarif-output'] === 'string' ? values['sarif-output'] : undefined
@@ -116,7 +147,7 @@ export async function runAnalyse(argv: string[]): Promise<void> {
     process.exit(2)
   }
 
-  const targetArg = positionals[0] ?? './e2e'
+  const targetArg = positionals[0] ?? resolveDefaultTargetPath()
   // resolved through symlinks, like the git root that report paths are made relative to
   const absolutePath = canonical(path.resolve(process.cwd(), targetArg))
 
@@ -160,9 +191,15 @@ export async function runAnalyse(argv: string[]): Promise<void> {
           ?? (explicitBaselineFlag ? path.join(gitRoot(absolutePath) ?? process.cwd(), '.testpulse', 'baseline.json') : null)
 
       if (baselinePath) {
+        const fingerprintBase = outcome.config.configDir
+          ? path.dirname(outcome.config.configDir)
+          : (gitRoot(absolutePath) ?? reportRoot(absolutePath))
         let baseline: BaselineFile | null
         try {
-          baseline = await readBaselineFile(baselinePath)
+          baseline = await readBaselineFile(
+            baselinePath,
+            explicitBaselineFile ? undefined : { rootBoundary: fingerprintBase }
+          )
         } catch (err) {
           console.error(oneLine(redactSecrets(err instanceof Error ? err.message : String(err))))
           process.exit(2)
@@ -280,7 +317,31 @@ export async function runAnalyse(argv: string[]): Promise<void> {
       }
     }
 
-    if (summary.critical > 0 && !noExit) process.exitCode = 1
+    if (!noExit) {
+      const parseErrorCount = activeResults.filter(r => Boolean(r.parseError)).length
+      if (activeResults.length > 0 && parseErrorCount >= activeResults.length) {
+        console.error(`testpulse: all ${activeResults.length} analysed file(s) failed to parse — cannot evaluate quality gate`)
+        process.exitCode = 2
+      } else {
+        const warningCount = activeResults.reduce(
+          (n, r) => n + r.issues.filter(i => i.severity === 'warning').length,
+          0
+        )
+        const failedBySeverity = failOn === 'warning'
+          ? summary.critical > 0 || warningCount > 0
+          : summary.critical > 0
+        const failedByMinScore = minScore !== undefined && summary.score < minScore
+        if (failedByMinScore) {
+          console.error(`Quality gate failed: score ${summary.score}/100 is below --min-score ${minScore}`)
+        }
+        if (failedBySeverity && failOn === 'warning' && summary.critical === 0 && warningCount > 0) {
+          console.error(`Quality gate failed: ${warningCount} warning issue(s) found (--fail-on warning)`)
+        }
+        if (failedBySeverity || failedByMinScore) {
+          process.exitCode = 1
+        }
+      }
+    }
   } finally {
     console.log = realLog
   }
