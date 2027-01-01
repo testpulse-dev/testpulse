@@ -93,13 +93,13 @@
     "prepublishOnly": "npm run build && node dist/index.js --version"
   },
   "dependencies": {
-    "@typescript-eslint/typescript-estree": "^8.74.0",
-    "fast-xml-parser": "^5.12.1",
+    "@typescript-eslint/typescript-estree": "^8.79.0",
+    "fast-xml-parser": "^5.12.2",
     "js-yaml": "^4.3.3",
     "typescript": "^5.9.3"
   },
   "optionalDependencies": {
-    "mammoth": "^1.13.0"
+    "mammoth": "^1.13.1"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
